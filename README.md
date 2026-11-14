@@ -38,6 +38,7 @@ All configuration is read from environment variables at startup.
 | `UMQ_WRITE_TIMEOUT_MS` | `5000` (5 s) | How long a single write may make no progress before the connection is dropped (bounds a stalled reader) |
 | `UMQ_MAX_SUBSCRIPTIONS` | `1024` | Maximum number of topic filters a single session may hold; further filters are rejected |
 | `UMQ_MAX_PUBLISH_RATE` | unlimited | Per-client inbound `PUBLISH` rate in messages/second; a publisher that exceeds it is disconnected |
+| `UMQ_SERVER_KEEP_ALIVE` | unset | Preferred keep alive in seconds; MQTT 5 clients asking for more (or for none) are told this value in CONNACK |
 | `UMQ_MAX_CONNECTIONS` | `1024` | Maximum number of simultaneous client connections; further connections are accepted then closed |
 | `UMQ_TLS_CERT` | unset | Server certificate (PEM); enables TLS when set together with `UMQ_TLS_KEY` |
 | `UMQ_TLS_KEY` | unset | Private key (PEM) matching `UMQ_TLS_CERT` |
@@ -300,6 +301,31 @@ UMQ_MAX_PUBLISH_RATE=500 ./umq   # at most 500 messages/second per client
 * Other clients are unaffected: the limit applies per connection and resets on
   reconnect.
 * A non-numeric, negative or zero value aborts startup naming the variable.
+
+#### Server keep alive (`UMQ_SERVER_KEEP_ALIVE`)
+
+The keep alive is a client promise: "I will send something at least this often,
+otherwise consider me dead". The broker reaps a connection after 1.5 times the
+promised interval, but a client is free to ask for `0`, meaning *no* keep alive,
+and such a connection is **never** reaped — a crashed client can hold a socket
+and a thread indefinitely. `UMQ_SERVER_KEEP_ALIVE` lets the broker impose its
+own value.
+
+```bash
+UMQ_SERVER_KEEP_ALIVE=60 ./umq   # no client may idle longer than 60 s
+```
+
+* Unset by default, which keeps the historical behaviour of honouring exactly
+  what the client asked for.
+* When set, an MQTT 5 client that asks for **more** than this value, or for
+  `0`, is answered with the `Server Keep Alive` CONNACK property and must use
+  the broker's value instead (MQTT-3.1.2-21). The broker then reaps the
+  connection at 1.5x the override.
+* A client asking for **less** than the broker's preference is left alone: a
+  shorter promise is already stricter, and the broker never loosens it.
+* MQTT 3.1.1 has no property section, so 3.1.1 clients keep their own value.
+* A non-numeric, negative, zero or greater-than-`65535` value aborts startup
+  naming the variable.
 
 #### Connection limit (`UMQ_MAX_CONNECTIONS`)
 
