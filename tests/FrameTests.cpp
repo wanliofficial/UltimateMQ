@@ -1266,9 +1266,24 @@ TEST_F(FrameTest, RejectsZeroSubscriptionIdentifierAsProtocolViolation)
 
 TEST_F(FrameTest, RejectsResponseTopicThatIsNotATopicName)
 {
+    // MQTT-3.3.2-14 is the Response Topic's only topic-shaped constraint:
+    // no wildcard characters. §3.3.2.3.5 imposes nothing else - §4.7.3-1's
+    // "at least one character" rule governs PUBLISH Topic Names and Topic
+    // Filters, not this property - so an empty Response Topic parses fine.
     Frame mqtt5(Version::MQTT5);
-    for (const std::string &topic : {std::string(), std::string("reply/#"),
-                                     std::string("reply/+")}) {
+    {
+        const std::vector<uint8_t> section = {
+            0x03,
+            static_cast<uint8_t>(PropertyID::RESPONSE_TOPIC),
+            0x00, 0x00
+        };
+        const auto [parsed, consumed] = mqtt5.parseProperties(
+            section.data(), section.size(), nullptr, Frame::PropertyContext::PUBLISH);
+        EXPECT_EQ(consumed, section.size());
+        EXPECT_EQ(std::get<std::string>(parsed.at(PropertyID::RESPONSE_TOPIC)), std::string());
+    }
+    for (const std::string &topic : {std::string("reply/#"), std::string("reply/+"),
+                                     std::string("+"), std::string("#")}) {
         std::vector<uint8_t> section = {
             static_cast<uint8_t>(topic.size() + 3),
             static_cast<uint8_t>(PropertyID::RESPONSE_TOPIC),

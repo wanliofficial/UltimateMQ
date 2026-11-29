@@ -44,6 +44,15 @@ public:
     //! more than one when overlapping subscriptions produced a single copy.
     virtual bool deliver(const Message& message, uint16_t packetId, QoS qos,
                          const SubscriptionIdentifiers& subscriptionIdentifiers) = 0;
+    //! Whether this client is in a state where a delivery can succeed right
+    //! now. A false return from deliver() is ambiguous: a connected client
+    //! refusing the packet (it exceeds the client's Maximum Packet Size,
+    //! MQTT-3.1.2-24) will never accept it, while a connection still
+    //! completing its handshake - or racing its own teardown - delivers the
+    //! message once it is ready. The session must re-queue instead of dropping
+    //! in the second case, or a concurrent publish between session hand-off
+    //! and CONNACK silently discards the queue.
+    virtual bool readyForDeliveries() const = 0;
     //! Resend a PUBREC for an inbound QoS 2 flow that is still awaiting its PUBREL.
     //! Called on resume so a client whose PUBREL was lost can complete the
     //! handshake instead of starting the QoS 2 flow over.

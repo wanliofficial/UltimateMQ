@@ -85,6 +85,12 @@ public:
     //! Maximum Packet Size), so the session can release the inflight slot.
     bool deliver(const Message& message, uint16_t packetId, QoS qos,
                  const SubscriptionIdentifiers& subscriptionIdentifiers) override;
+    //! Client interface: true once the CONNECT handshake has completed and the
+    //! connection is delivering. Anything else (handshake in progress, torn
+    //! down, superseded) makes Session::flush re-queue instead of dropping.
+    bool readyForDeliveries() const override {
+        return state.load(std::memory_order_acquire) == State::CONNECTED;
+    }
     //! Client interface: resend a PUBREC for an inbound QoS 2 flow awaiting PUBREL
     void sendPubrec(uint16_t packetId) override;
     //! Client interface: resend a PUBREL for an outgoing QoS 2 flow awaiting PUBCOMP
@@ -136,7 +142,6 @@ private:
     void armWillExpiry(Message &will) const;
     void armKeepAliveTimer();
     void scheduleReadTimeout();
-    void setDisconnectCallback(std::function<void()> callback);
 
     int sockfd;
     std::atomic<State> state;
@@ -222,7 +227,6 @@ private:
     //! the peer would never see EOF and the stalled reader would leak. Read once
     //! at teardown (closeSocket), like disconnectReason.
     std::atomic<bool> writeStallDrop{false};
-    std::function<void()> disconnectCallback;
     std::unique_ptr<ClientTransport> transport;
     static const int BUFFER_SIZE = 4096;
     uint8_t buffer[BUFFER_SIZE];

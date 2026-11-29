@@ -444,10 +444,14 @@ Properties Frame::doParseProperties(const uint8_t *buffer, size_t length,
                     throw std::runtime_error("Invalid properties: insufficient data");  
                 }  
                 responseTopic = parseString(buffer + offset, length - offset);
-                // MQTT-3.3.2-14: a Response Topic must be a valid Topic Name,
-                // so it cannot contain wildcard characters.
-                if (!Topic::isValidTopicName(responseTopic)) {
-                    throw ProtocolViolation("Invalid properties: RESPONSE_TOPIC is not a Topic Name");
+                // MQTT-3.3.2-14: a Response Topic MUST NOT contain wildcard
+                // characters. Note §3.3.2.3.5 imposes no other constraint: an
+                // *empty* Response Topic is legal (§4.7.3-1's "at least one
+                // character" governs PUBLISH Topic Names and Topic Filters,
+                // not this property), so only wildcards are refused here.
+                if (!responseTopic.empty() && (responseTopic.find('#') != std::string::npos ||
+                                               responseTopic.find('+') != std::string::npos)) {
+                    throw ProtocolViolation("Invalid properties: RESPONSE_TOPIC contains a wildcard");
                 }
                 properties[propertyId] = responseTopic;
                 offset += responseTopic.length() + 2;

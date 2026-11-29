@@ -17,10 +17,6 @@ constexpr const char *WEBSOCKET_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 //! Bound on the HTTP request a client may spend on the handshake, so an
 //! attacker cannot pin a connection thread with an endless header block.
 constexpr size_t MAX_HANDSHAKE_BYTES = 8 * 1024;
-//! Bound on one assembled WebSocket message. MQTT packets are bounded by the
-//! Frame layer anyway; this cap only stops a single frame from growing the
-//! buffer before that limit can be applied.
-constexpr size_t MAX_MESSAGE_BYTES = 16 * 1024 * 1024;
 //! How long the client may take to finish the HTTP upgrade.
 constexpr int HANDSHAKE_TIMEOUT_MS = 10 * 1000;
 
@@ -89,8 +85,9 @@ std::string base64(const uint8_t *data, size_t length) {
 
 } // namespace
 
-WebSocketTransport::WebSocketTransport(std::unique_ptr<SecureTransport> inner)
-    : inner_(std::move(inner)) {}
+WebSocketTransport::WebSocketTransport(std::unique_ptr<SecureTransport> inner,
+                                       size_t maxMessageBytes)
+    : inner_(std::move(inner)), maxMessageBytes_(maxMessageBytes) {}
 
 bool WebSocketTransport::handshake(std::string *error) {
     // WSS: the TLS handshake runs first, then the HTTP upgrade rides on top of
@@ -481,11 +478,10 @@ bool WebSocketTransport::nextFrame() {
         // Enforce the per-message byte cap before buffering the payload, so a
         // peer cannot make the broker wait for (and buffer) an advertised length
         // larger than the cap by dribbling the bytes in. Checking it only after
-        // the fill loop below left MAX_MESSAGE_BYTES unenforced.
-        if (length > MAX_MESSAGE_BYTES ||
-            message_.size() + length > MAX_MESSAGE_BYTES) {
+        // the fill loop below left the cap unenforced.
+        if (length > maxMessageBytes_ || message_.size() + length > maxMessageBytes_) {
             logDebug("websocket: message over the %zu-byte cap, closing (1009)",
-                     MAX_MESSAGE_BYTES);
+                     maxMessageBytes_);
             sendClose(1009);
             closedByPeer_ = true;
             return false;

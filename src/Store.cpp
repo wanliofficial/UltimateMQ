@@ -475,7 +475,12 @@ void Store::loop() {
         }
         waited = std::chrono::milliseconds(0);
         if (dirty.exchange(false) && snapshot) {
-            write(snapshot());
+            // A transient failure (ENOSPC, EIO) must not silently disable
+            // persistence until the *next* mutation: keep the flag set so the
+            // next interval retries the same state.
+            if (!write(snapshot())) {
+                dirty.store(true, std::memory_order_relaxed);
+            }
         }
     }
 }

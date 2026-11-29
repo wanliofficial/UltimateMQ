@@ -656,7 +656,12 @@ void Server::acceptWebSocket() {
             std::make_unique<SecureTransport>(
                 clientSocket, TLS,
                 broker ? broker->getWriteTimeoutMs()
-                       : SecureTransport::WRITE_STALL_TIMEOUT_MS));
+                       : SecureTransport::WRITE_STALL_TIMEOUT_MS),
+            // A WebSocket message carries exactly one MQTT packet, so the
+            // inbound buffer only needs the packet cap plus framing slack:
+            // a peer announcing more would otherwise dribble bytes into a
+            // buffer 16x the advertised FLOWMQ_MAX_PACKET_SIZE.
+            (broker ? broker->getMaxPacketSize() : Frame::DEFAULT_MAX_PACKET_SIZE) + 16);
         connection = std::make_shared<Connection>(clientSocket, broker,
                                                    std::move(websocket));
     } catch (...) {

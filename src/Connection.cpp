@@ -282,7 +282,7 @@ void Connection::armKeepAliveTimer() {
         readTimeout = std::chrono::milliseconds(0); // disabled
         return;
     }
-    // MQTT-3.1.2-24: the broker disconnects after 1.5 times the keep alive
+    // MQTT-3.1.2-22: the broker disconnects after 1.5 times the keep alive
     readTimeout = std::chrono::milliseconds(static_cast<int64_t>(keepAliveSeconds) * 1500);
 }
 
@@ -388,14 +388,14 @@ void Connection::runReadLoop() {
                 auto packet = frame.parse();
                 frame.reset();
                 handleIncoming(packet);
-                // MQTT-3.1.2-24: the Keep Alive timer resets only on a complete
+                // MQTT-3.1.2-22: the Keep Alive timer resets only on a complete
                 // Control Packet, not on partial bytes dribbled by the peer.
                 lastActivity = std::chrono::steady_clock::now();
             }
         }
     }
     if (keepAliveExpired) {
-        // MQTT-3.1.2-24: the server must close the connection after 1.5 times
+        // MQTT-3.1.2-22: the server must close the connection after 1.5 times
         // the Keep Alive. §3.11.3 defines 0x8D (KEEP_ALIVE_TIMEOUT) for exactly
         // this case, and an MQTT 5 client that gets no DISCONNECT cannot tell a
         // timeout from a network fault.
@@ -442,10 +442,6 @@ void Connection::closeSocket() {
         close(sockfd);
         sockfd = -1;
     }
-}
-
-void Connection::setDisconnectCallback(std::function<void()> callback) {
-    disconnectCallback = std::move(callback);
 }
 
 void Connection::onSuperseded(bool publishOldWill) {
@@ -896,14 +892,6 @@ void Connection::handleConnect(std::shared_ptr<ConnectPacket> connect) {
     clientMaxPacketSize = validatedClientMaxPacket;
     storeSession(sessionToUse);
 
-    setDisconnectCallback([weak = weak_from_this()]() {
-        if (auto connection = weak.lock()) {
-            if (connection->connected) {
-                connection->state = State::DISCONNECTED;
-            }
-        }
-    });
-
     // Publish the CONNACK before driving the session so that no delivery can
     // race ahead of it. sessionPresent is set only when an existing session is
     // actually being resumed.
@@ -1084,24 +1072,27 @@ void Connection::handlePublish(std::shared_ptr<PublishPacket> publish) {
         state = State::DISCONNECTED;
         return;
     }
-    // MQTT-3.3.2-14: the Response Topic is used as the Topic Name of a response
-    // message, so it must be a legal Topic Name - no wildcard characters, and
-    // not empty (§4.7.3 / MQTT-4.7.3-1). A violation is a Protocol Error
-    // (MQTT-4.13.1-1): PUBACK/PUBREC define no reason code for it, so every QoS
-    // is reported with DISCONNECT 0x82 rather than an ack that would be rejected
-    // as an out-of-range reason code.
+    // MQTT-3.3.2-14: the Response Topic MUST NOT contain wildcard characters.
+    // §3.3.2.3.5 imposes no other constraint - an empty Response Topic is
+    // legal (§4.7.3-1 governs PUBLISH Topic Names and Topic Filters, not this
+    // property) and is forwarded unaltered per MQTT-3.3.2-15. A wildcard is a
+    // Protocol Error (MQTT-4.13.1-1): PUBACK/PUBREC define no reason code for
+    // it, so every QoS is reported with DISCONNECT 0x82 rather than an ack
+    // that would be rejected as an out-of-range reason code.
     if (frame.getVersion() == Version::MQTT5) {
         auto responseTopic = publish->properties.find(PropertyID::RESPONSE_TOPIC);
         if (responseTopic != publish->properties.end() &&
-            std::holds_alternative<std::string>(responseTopic->second) &&
-            !Topic::isValidTopicName(std::get<std::string>(responseTopic->second))) {
-            logDebug("client %s: Response Topic %s is not a valid topic name",
-                     liveSession->getClientId().c_str(),
-                     std::get<std::string>(responseTopic->second).c_str());
-            DisconnectPacket disconnect{ReasonCode::PROTOCOL_ERROR};
-            sendPacket(disconnect);
-            state = State::DISCONNECTED;
-            return;
+            std::holds_alternative<std::string>(responseTopic->second)) {
+            const std::string &response = std::get<std::string>(responseTopic->second);
+            if (!response.empty() && (response.find('#') != std::string::npos ||
+                                      response.find('+') != std::string::npos)) {
+                logDebug("client %s: Response Topic %s contains a wildcard",
+                         liveSession->getClientId().c_str(), response.c_str());
+                DisconnectPacket disconnect{ReasonCode::PROTOCOL_ERROR};
+                sendPacket(disconnect);
+                state = State::DISCONNECTED;
+                return;
+            }
         }
     }
     // A PUBLISH topic must be a legal topic name: wildcards are never allowed

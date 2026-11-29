@@ -35,7 +35,13 @@ class WebSocketTransport : public ClientTransport {
 public:
     //! Takes ownership of the socket transport (plain or TLS). The HTTP
     //! handshake runs in handshake(), after any TLS handshake it delegates.
-    explicit WebSocketTransport(std::unique_ptr<SecureTransport> inner);
+    //! \p maxMessageBytes caps how much of one (possibly dribbled) WebSocket
+    //! message may be buffered before the peer is closed with 1009. The
+    //! server passes the broker's Maximum Packet Size plus framing slack, so
+    //! a peer cannot buffer 16x the advertised packet cap by announcing a
+    //! huge frame; the historical default keeps the 16 MiB ceiling.
+    explicit WebSocketTransport(std::unique_ptr<SecureTransport> inner,
+                                size_t maxMessageBytes = 16 * 1024 * 1024);
     ~WebSocketTransport() override = default;
     WebSocketTransport(const WebSocketTransport &) = delete;
     WebSocketTransport &operator=(const WebSocketTransport &) = delete;
@@ -98,6 +104,8 @@ private:
     void sendCloseFrame(const uint8_t *payload, size_t len);
 
     std::unique_ptr<SecureTransport> inner_;
+    //! Per-message inbound buffering cap (see the constructor comment).
+    size_t maxMessageBytes_;
     std::string subprotocol_;
     //! Raw bytes read from the socket but not yet parsed into frames
     std::vector<uint8_t> raw_;

@@ -12,12 +12,16 @@ public:
     //! When set, deliver() reports failure for an oversized packet, letting the
     //! tests exercise the flow-control release path (MQTT-3.1.2-24).
     size_t refuseLargerThan = 0;
+    //! When false, deliver() reports failure and the client reports itself not
+    //! ready, letting the tests exercise the transient re-queue path.
+    std::atomic<bool> ready{true};
 
     bool deliver(const Message &message, uint16_t packetId, QoS qos,
                  const SubscriptionIdentifiers &subscriptionIdentifiers) override {
         // Deliveries can come from any publishing thread
         std::lock_guard<std::mutex> lock(mutex);
-        if (refuseLargerThan != 0 && message.payload.size() > refuseLargerThan) {
+        if (!ready.load(std::memory_order_acquire) ||
+            (refuseLargerThan != 0 && message.payload.size() > refuseLargerThan)) {
             return false;
         }
         delivered.push_back(message);
@@ -25,6 +29,10 @@ public:
         qosValues.push_back(qos);
         identifiersPerDelivery.push_back(subscriptionIdentifiers);
         return true;
+    }
+
+    bool readyForDeliveries() const override {
+        return ready.load(std::memory_order_acquire);
     }
 
     void sendPubrec(uint16_t packetId) override {

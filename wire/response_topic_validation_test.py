@@ -1,24 +1,28 @@
 #!/usr/bin/env python3
-"""MQTT 5 Response Topic must be a legal Topic Name (§4.7.3 / MQTT-4.7.3-1).
+"""MQTT 5 Response Topic: the only wire constraint is "no wildcards"
+(MQTT-3.3.2-14, §3.3.2.3.5).
 
 The Response Topic (property 0x08) names the Topic Name a requester wants its
 response sent to. The broker treats it as a routing-relevant value, so a
-publisher that puts a wildcard in it, or leaves it empty, is making the same
-mistake as a wildcard Topic Name on the PUBLISH itself (MQTT-3.3.2-1). The spec
-is explicit that the Response Topic must be a valid Topic Name [MQTT-4.7.3-1]:
+publisher that puts a wildcard in it is making the same mistake as a wildcard
+Topic Name on the PUBLISH itself (MQTT-3.3.2-1). The property's normative
+constraints are exactly two: it must be a UTF-8 Encoded String
+[MQTT-3.3.2-13] and it MUST NOT contain wildcard characters
+[MQTT-3.3.2-14]. (An earlier version of this probe also refused an empty
+Response Topic citing §4.7.3-1, but that rule governs PUBLISH Topic Names and
+Topic Filters -- not this property -- so an empty Response Topic is legal.)
 
-  "The Topic Name in the Response Topic ... MUST NOT contain wildcard
-   characters ... and it MUST NOT be an empty string."
-
-A violation is a Protocol Error [MQTT-4.13.1-1]. Because PUBACK and PUBREC
+A wildcard is a Protocol Error [MQTT-4.13.1-1]. Because PUBACK and PUBREC
 define no reason code for "your Response Topic is illegal" (their reason code
 sets cover topic-name-of-the-PUBLISH, not the response topic), the broker
 reports it the same way for every QoS: a DISCONNECT carrying 0x82
-(PROTOCOL_ERROR), and the connection ends. The message is never routed.
+(PROTOCOL_ERROR), and the connection ends. The message is never routed. An
+empty Response Topic, by contrast, is accepted and forwarded unaltered
+[MQTT-3.3.2-15].
 
 publish_property_forward_test.py checks that a well-formed Response Topic is
 forwarded to subscribers; this probe pins the other half -- a Response Topic
-that VIOLATES the Topic Name rules is refused, regardless of QoS, and a legal
+with a wildcard is refused, regardless of QoS, and a legal (including empty)
 one is accepted.
 
 Usage: response_topic_validation_test.py <binary> <port>
@@ -225,17 +229,25 @@ def case_qos1_hash_response_topic():
 
 
 def case_empty_response_topic():
-    """An empty Response Topic is also illegal (§4.7.3: MUST NOT be empty):
-    DISCONNECT 0x82."""
+    """An empty Response Topic is legal: §3.3.2.3.5 only requires a UTF-8
+    string (MQTT-3.3.2-13) without wildcards (MQTT-3.3.2-14); §4.7.3-1's
+    "at least one character" governs PUBLISH Topic Names and Topic Filters,
+    not this property. The QoS 1 publish therefore draws a normal PUBACK 0x00,
+    and the property is forwarded unaltered (MQTT-3.3.2-15)."""
     proc, port, workdir = start()
     try:
         pub = socket.create_connection((HOST, port), timeout=5)
         try:
             pub.sendall(connect("rt-empty-pub"))
             assert read_packet(pub)[0] & 0xF0 == 0x20, "no CONNACK"
-            pub.sendall(publish(0, "rt/c", b"hi", qos=0, response_topic=""))
-            info = _expect_protocol_disconnect(pub, "empty Response Topic")
-            return info
+            pub.sendall(publish(0x52, "rt/c", b"hi", qos=1, response_topic=""))
+            header, body = read_packet(pub, 2.0)
+            assert header is not None and header & 0xF0 == 0x40, (
+                "an empty Response Topic is legal and must be accepted (a PUBACK), got %r" % (header,))
+            reason = body[2] if len(body) >= 3 else 0x00
+            assert reason == 0x00, (
+                "an empty Response Topic must get PUBACK 0x00 (Success), got 0x%02x" % reason)
+            return "empty Response Topic accepted (PUBACK 0x00)"
         finally:
             pub.close()
             stop(proc, workdir)
@@ -272,7 +284,7 @@ case("MQTT-4.7.3-1: a QoS 0 PUBLISH whose Response Topic contains a '+' wildcard
      case_qos0_wildcard_response_topic)
 case("MQTT-4.7.3-1: a QoS 1 PUBLISH whose Response Topic contains a '#' wildcard is DISCONNECT 0x82, not a PUBACK",
      case_qos1_hash_response_topic)
-case("MQTT-4.7.3-1: an empty Response Topic is a Protocol Error -> DISCONNECT 0x82",
+case("MQTT-3.3.2-14 (control): an empty Response Topic is legal (only wildcards are constrained) and accepted",
      case_empty_response_topic)
 case("MQTT 5 (control): a PUBLISH with a legal (non-wildcard, non-empty) Response Topic is accepted",
      case_legal_response_topic_accepted)

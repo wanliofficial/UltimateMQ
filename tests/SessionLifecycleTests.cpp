@@ -743,6 +743,36 @@ TEST_F(SessionLifecycleTest, RetainedMessageIsQueuedThenDeliveredByFlush)
     EXPECT_TRUE(client->delivered[0].retain);
 }
 
+//! A delivery failure against a not-ready client (a connection still inside
+//! its handshake, or racing its own teardown) must re-queue the message instead
+//! of dropping it: a concurrent publish reaching that window used to discard
+//! the session's whole pending queue, including a persistent session's
+//! restored offline buffer. A connected client refusing the packet (Maximum
+//! Packet Size, MQTT-3.1.2-24) still releases the inflight slot and drops.
+TEST_F(SessionLifecycleTest, TransientDeliveryFailureRequeuesInsteadOfDropping)
+{
+    auto session = std::make_shared<Session>(&broker, "transient");
+    session->connect(session, /*persistent=*/true);
+    auto client = test::attach(*session);
+    session->subscribe("tr/#", optionsFor(QoS::QOS_1));
+
+    client->ready.store(false, std::memory_order_release);
+    broker.publish(Message("tr/a", "a", QoS::QOS_1));
+    broker.publish(Message("tr/b", "b", QoS::QOS_0));
+    session->flush();
+    ASSERT_EQ(client->size(), 0u) << "a not-ready client must not be delivered to";
+
+    // The flush re-queued both messages in order; once the client is ready the
+    // next flush delivers them intact (the QoS 1 keeps its inflight slot and
+    // its allocated Packet Identifier).
+    client->ready.store(true, std::memory_order_release);
+    session->flush();
+    ASSERT_EQ(client->size(), 2u);
+    EXPECT_NE(client->packetIds[0], 0u) << "the queued QoS 1 keeps its Packet Identifier";
+    EXPECT_EQ(client->delivered[0].topic, "tr/a");
+    EXPECT_EQ(client->delivered[1].topic, "tr/b");
+}
+
 TEST_F(SessionLifecycleTest, CloseNotifiesExactlyOnce)
 {
     auto session = std::make_shared<Session>(&broker, "disc");
