@@ -96,6 +96,10 @@ private:
         std::string routingKey;
         bool mandatory = false;
         bool immediate = false;
+        //! Whether the content header has been seen for this publish: a second
+        //! header while the body is still incomplete is an unexpected-frame
+        //! condition (content framing §4.2.6), answered with 505.
+        bool headerSeen = false;
         uint64_t bodySize = 0;
         uint64_t received = 0;
         Message message;
@@ -123,7 +127,11 @@ private:
     uint32_t frameMax = DEFAULT_FRAME_MAX;
     uint16_t heartbeat = 60;
     std::chrono::steady_clock::time_point lastActivity;
-    std::chrono::steady_clock::time_point lastWrite;
+    //! Written by broker threads under writeMutex (sendContent/writeFrame),
+    //! read by the connection thread for heartbeat pacing without the mutex:
+    //! an atomic keeps that read a defined behaviour (a stale read merely
+    //! delays a heartbeat frame by one write).
+    std::atomic<std::chrono::steady_clock::time_point> lastWrite;
     mutable std::mutex stateMutex;
     std::map<uint16_t, Channel> channels;
     std::map<uint16_t, PendingPublish> pendingPublishes;

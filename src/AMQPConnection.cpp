@@ -149,6 +149,19 @@ void Connection::run() {
                 close();
             }
         }
+    } catch (const WireError& error) {
+        // A malformed method payload (decodeMethod throws before the channel
+        // dispatch can classify it) is a frame problem: 501 frame-error, not
+        // the generic 320 "internal connection error" that hides the cause.
+        MQTT::logError("AMQP wire error: %s", error.what());
+        if (!closed.load()) {
+            if (opened) {
+                (void)sendClose(FRAME_ERROR, error.what());
+                awaitClose();
+            } else {
+                close();
+            }
+        }
     } catch (const std::exception& error) {
         MQTT::logError("AMQP connection error: %s", error.what());
         if (!closed.load()) {
@@ -287,7 +300,7 @@ std::optional<Frame> Connection::readFrame() {
         if (now - lastActivity >= timeout) {
             throw ConnectionError(CONNECTION_FORCED, "heartbeat timeout");
         }
-        if (now - lastWrite >= std::chrono::milliseconds(static_cast<int64_t>(heartbeat) * 500)) {
+        if (now - lastWrite.load(std::memory_order_acquire) >= std::chrono::milliseconds(static_cast<int64_t>(heartbeat) * 500)) {
             if (!writeFrame(encodeFrame(FRAME_HEARTBEAT, 0, {}, frameMax))) {
                 return std::nullopt;
             }
@@ -353,7 +366,7 @@ bool Connection::writeFrame(const std::vector<uint8_t>& frame) {
         close();
         return false;
     }
-    lastWrite = std::chrono::steady_clock::now();
+    lastWrite.store(std::chrono::steady_clock::now(), std::memory_order_release);
     return true;
 }
 
@@ -396,7 +409,7 @@ bool Connection::sendContent(uint16_t channel, uint16_t classID,
         }
         offset += amount;
     }
-    lastWrite = std::chrono::steady_clock::now();
+    lastWrite.store(std::chrono::steady_clock::now(), std::memory_order_release);
     return true;
 }
 
@@ -490,6 +503,20 @@ void Connection::handleFrame(const Frame& frame) {
 }
 
 void Connection::handleMethod(const Method& method, uint16_t channel) {
+    {
+        // Content framing (§4.2.6): after basic.publish the header and body
+        // must arrive before any other method on the channel. A method frame
+        // arriving with half-staged content means the client abandoned it -
+        // drop the staging and answer unexpected-frame (505), except for
+        // channel.close itself, which must proceed to be able to clean up.
+        const bool isChannelClose = method.classID == CLASS_CHANNEL &&
+                                    method.methodID == 40;
+        std::lock_guard<std::mutex> lock(stateMutex);
+        if (!isChannelClose && pendingPublishes.erase(channel) > 0) {
+            throw ConnectionError(UNEXPECTED_FRAME,
+                                  "method frame interrupts staged content");
+        }
+    }
     try {
         if (method.classID == CLASS_CHANNEL) {
             handleChannelClass(method, channel);
@@ -527,6 +554,12 @@ void Connection::handleMethod(const Method& method, uint16_t channel) {
         failChannel(channel, error);
     } catch (const BrokerError& error) {
         failChannel(channel, ChannelError(error.code, error.what(), method.classID,
+                                         method.methodID));
+    } catch (const WireError& error) {
+        // A malformed field inside a method's arguments is a frame problem,
+        // not a channel precondition: report 501 (frame-error) so the client
+        // can tell its codec apart from a semantic rejection.
+        failChannel(channel, ChannelError(FRAME_ERROR, error.what(), method.classID,
                                          method.methodID));
     } catch (const std::exception& error) {
         failChannel(channel, ChannelError(PRECONDITION_FAILED, error.what(),
@@ -904,9 +937,29 @@ void Connection::handleBasic(const Method& method, uint16_t channel) {
         bool noWait = flag(flags, 3);
         (void)reader.table();
         reader.requireEnd();
+        // Register the tag on the connection BEFORE the broker: a concurrent
+        // dispatch (another connection's publish) can select this consumer the
+        // moment the broker registers it, and sendDelivery checks
+        // consumerQueues - with the registration the other way round the
+        // racing delivery failed and, before sendTasks requeued directly, an
+        // untracked (noAck) message was dropped. A stale entry is harmless:
+        // the broker never dispatches to an unregistered tag, and broker-side
+        // consume is the one that generates the tag when the client sent an
+        // empty one (re-registered below).
+        bool channelClosed = false;
+        {
+            std::lock_guard<std::mutex> lock(stateMutex);
+            auto it = channels.find(channel);
+            if (it == channels.end() || !it->second.open || it->second.closing) {
+                throw ChannelError(NOT_FOUND, "channel is not open", CLASS_BASIC,
+                                   method.methodID);
+            }
+            if (!tag.empty()) {
+                it->second.consumerQueues[tag] = queue;
+            }
+        }
         tag = broker->consume(shared_from_this(), channel, queue, tag, noLocal,
                               noAck, exclusive, id);
-        bool channelClosed = false;
         {
             std::lock_guard<std::mutex> lock(stateMutex);
             auto it = channels.find(channel);
@@ -1063,15 +1116,27 @@ void Connection::handleHeader(const Frame& frame) {
         if (pending == pendingPublishes.end()) {
             throw ConnectionError(UNEXPECTED_FRAME, "unexpected content header");
         }
+        if (pending->second.headerSeen) {
+            // A second header while the body is still incomplete is an
+            // unexpected-frame condition (content framing §4.2.6): silently
+            // resetting the staging let malformed clients swap content under
+            // an in-flight publish instead of getting a 505 close.
+            pendingPublishes.erase(pending);
+            throw ConnectionError(UNEXPECTED_FRAME, "second content header on channel");
+        }
         if (bodySize > maxMessageBytes) {
             pendingPublishes.erase(pending);
             throw ConnectionError(RESOURCE_ERROR, "message exceeds broker limit");
         }
+        pending->second.headerSeen = true;
         pending->second.bodySize = bodySize;
         pending->second.received = 0;
         pending->second.message.properties = std::move(properties);
         pending->second.message.headers = std::move(parsed.headers);
-        pending->second.message.body.reserve(static_cast<size_t>(bodySize));
+        // No up-front reserve(bodySize): the body grows from the bytes that
+        // actually arrive. Reserving let one connection announce bodySize on
+        // up to channelMax channels and pin ~channelMax * maxMessageBytes of
+        // address space having sent only 14-byte headers.
         pending->second.message.expires = parsed.expiration.has_value();
         if (parsed.expiration) pending->second.message.deadline = *parsed.expiration;
         if (bodySize == 0) {

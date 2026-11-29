@@ -228,6 +228,9 @@ private:
         std::shared_ptr<Message> message;
         uint64_t deliveryTag = 0;
         bool noAck = false;
+        //! The queue the message came from, so a failed send can requeue it
+        //! without going through the (noAck-blind) unacked map.
+        std::string queue;
     };
 
     MQTT::Auth* auth;

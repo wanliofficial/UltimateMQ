@@ -262,7 +262,10 @@ void Broker::unbindQueue(const std::string& queue, const std::string& exchange,
     bindings.erase(std::remove_if(bindings.begin(), bindings.end(),
                                   [&](const Binding& item) { return item == binding; }),
                    bindings.end());
-    if (bindings.size() != before) markDirtyLocked();
+    if (bindings.size() == before) {
+        throw BrokerError(NOT_FOUND, "no such binding");
+    }
+    markDirtyLocked();
     maybeAutoDeleteExchangesLocked();
 }
 
@@ -383,7 +386,10 @@ void Broker::cancel(const std::shared_ptr<Connection>& connection, uint16_t chan
     std::lock_guard<std::mutex> lock(mutex);
     auto it = consumers.find({channel, tag});
     if (it == consumers.end() || it->second.connection.lock() != connection) {
-        throw BrokerError(NOT_FOUND, "consumer not found");
+        // An unknown (already cancelled, foreign, or retried) tag is a no-op:
+        // RabbitMQ answers cancel-ok instead of killing the channel, and a
+        // cancel-retry loop must not lose the channel over it.
+        return;
     }
     std::string queue = it->second.queue;
     consumers.erase(it);
@@ -612,7 +618,7 @@ PublishResult Broker::publish(const Message& input, const std::string& username,
                               uint64_t connectionID, bool synchronize) {
     (void)mandatory;
     if (input.body.size() > maxMessageBytes) {
-        throw BrokerError(RESOURCE_LOCKED, "message exceeds broker limit");
+        throw BrokerError(RESOURCE_ERROR, "message exceeds broker limit");
     }
     if (auth && auth->isForbidden(username, input.routingKey, true)) {
         throw BrokerError(ACCESS_REFUSED, "publish denied by ACL");
@@ -701,7 +707,7 @@ PublishResult Broker::publish(const Message& input, const std::string& username,
                 }
                 queue.messages.pop_front();
                 tasks.push_back(Task{connection, selected->channel, selected->tag,
-                                     item, deliveryTag, selected->noAck});
+                                     item, deliveryTag, selected->noAck, queue.name});
                 result.immediateDeliveries += immediate && item == message ? 1 : 0;
                 progress = true;
             }
@@ -729,7 +735,7 @@ bool Broker::commitTransaction(const std::vector<TransactionPublish>& publishes,
     try {
         for (const TransactionPublish& publish : publishes) {
             if (publish.message.body.size() > maxMessageBytes) {
-                throw BrokerError(RESOURCE_LOCKED, "message exceeds broker limit");
+                throw BrokerError(RESOURCE_ERROR, "message exceeds broker limit");
             }
             if (auth && auth->isForbidden(username, publish.message.routingKey, true)) {
                 throw BrokerError(ACCESS_REFUSED, "publish denied by ACL");
@@ -862,7 +868,7 @@ void Broker::recover(const std::shared_ptr<Connection>& connection,
             if (tag != 0) {
                 delivery.message->redelivered = true;
                 tasks.push_back(Task{connection, candidate.channel, candidate.tag,
-                                     delivery.message, tag, candidate.noAck});
+                                     delivery.message, tag, candidate.noAck, delivery.queue});
                 redelivered = true;
                 break;
             }
@@ -1043,16 +1049,30 @@ std::vector<Broker::Task> Broker::dispatchLocked() {
                 }
                 Consumer selected;
                 bool found = false;
+                // Round-robin over the eligible consumers (the same policy the
+                // publish path applies): always picking the map-ordered first
+                // candidate starved everyone behind it for the bursts triggered
+                // by basic.qos / channel.flow / basic.consume dispatches.
+                std::vector<Consumer> candidates;
                 for (const auto& entry : consumers) {
                     const Consumer& candidate = entry.second;
                     auto owner = candidate.connection.lock();
                     if (candidate.queue == queue.name && owner &&
                         (!candidate.noLocal ||
-                         owner->connectionID() != item->publisherConnectionID) &&
-                        canDeliverLocked(candidate, item->body.size())) {
-                        selected = candidate;
-                        found = true;
-                        break;
+                         owner->connectionID() != item->publisherConnectionID)) {
+                        candidates.push_back(candidate);
+                    }
+                }
+                if (!candidates.empty()) {
+                    size_t start = queue.nextConsumer % candidates.size();
+                    for (size_t n = 0; n < candidates.size(); ++n) {
+                        Consumer& candidate = candidates[(start + n) % candidates.size()];
+                        if (canDeliverLocked(candidate, item->body.size())) {
+                            selected = candidate;
+                            queue.nextConsumer = (start + n + 1) % candidates.size();
+                            found = true;
+                            break;
+                        }
                     }
                 }
                 if (!found) {
@@ -1071,7 +1091,7 @@ std::vector<Broker::Task> Broker::dispatchLocked() {
                 }
                 queue.messages.pop_front();
                 tasks.push_back(Task{connection, selected.channel, selected.tag,
-                                     item, tag, selected.noAck});
+                                     item, tag, selected.noAck, queue.name});
                 markDirtyLocked();
                 progress = true;
             }
@@ -1085,7 +1105,16 @@ void Broker::sendTasks(const std::vector<Task>& tasks) {
         if (!task.connection->sendDelivery(task.channel, task.consumerTag,
                                            task.message, task.deliveryTag,
                                            CLASS_BASIC, 60)) {
-            requeueFailedDelivery(task.connection, task.channel, task.deliveryTag);
+            // The delivery never reached the client: dead connection, closed
+            // channel, or a consumer registered concurrently with this
+            // dispatch whose tag the connection has not mapped yet. Requeue
+            // straight from the task - routing through discardDelivery lost
+            // untracked (noAck) messages entirely, because they never enter
+            // the unacked map.
+            std::lock_guard<std::mutex> lock(mutex);
+            requeueLocked(Delivery{task.queue, task.message, task.consumerTag,
+                                   task.deliveryTag});
+            markDirtyLocked();
         }
     }
 }
