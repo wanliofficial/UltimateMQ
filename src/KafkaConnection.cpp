@@ -261,8 +261,19 @@ void handleFetch(Writer& writer, Broker& broker, Reader& reader,
     }
     const auto deadline = std::chrono::steady_clock::now() +
                           std::chrono::milliseconds(std::clamp(maxWait, 0, 30000));
+    // A partition error completes the delayed fetch immediately: consumers
+    // rely on a prompt OFFSET_OUT_OF_RANGE (and friends) to run
+    // auto.offset.reset, not on stalling out the full max_wait.
+    auto partitionError = [&topics]() {
+        for (const FetchTopic& topic : topics) {
+            for (const FetchPartition& partition : topic.partitions) {
+                if (partition.result.error != Error::NONE) return true;
+            }
+        }
+        return false;
+    };
     while (receivedBytes < static_cast<size_t>(std::max(minBytes, 0)) &&
-           std::chrono::steady_clock::now() < deadline) {
+           !partitionError() && std::chrono::steady_clock::now() < deadline) {
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
         receivedBytes = 0;
         for (FetchTopic& topic : topics) {
@@ -1051,8 +1062,25 @@ void Connection::run() {
         if (flexible) skipTags(reader, "request header");
         if (header.clientID.size() > 256) throw ProtocolError("Kafka client id is too long");
         if (!supported(header) && header.apiKey != API_VERSIONS) {
-            throw ProtocolError("unsupported Kafka API " + std::to_string(header.apiKey) +
-                                " version " + std::to_string(header.apiVersion));
+            // Answer UNSUPPORTED_VERSION (35) instead of dropping the
+            // connection: probing clients (AdminClient tooling) would
+            // otherwise disconnect + reconnect in a loop. The unread request
+            // body is skipped - requests are framed by their size prefix, so
+            // the next request in the stream starts at the right offset.
+            reader.readRaw(reader.remaining());
+            Writer writer;
+            writer.writeInt32(header.correlationID);
+            if (header.apiKey == ALTER_PARTITIONS) writer.writeUnsignedVarint(0);
+            writeUnsupported(writer, header);
+            const std::vector<uint8_t> response = writer.finish();
+            Writer prefix;
+            prefix.writeInt32(static_cast<int32_t>(response.size()));
+            const std::vector<uint8_t> prefixBytes = prefix.finish();
+            if (!writeAll(prefixBytes.data(), prefixBytes.size()) ||
+                !writeAll(response.data(), response.size())) {
+                return;
+            }
+            continue;
         }
         std::vector<uint8_t> response;
         try {

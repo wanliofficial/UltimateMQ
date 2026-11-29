@@ -523,17 +523,32 @@ int16_t Broker::checkSequenceLocked(const std::string& topic, int32_t partition,
     auto found = sequences.find(key);
     const auto producer = producerEpochs.find(records.front().producerID);
     if (producer == producerEpochs.end()) return Error::UNKNOWN_PRODUCER_ID;
+    // Validate the epoch BEFORE touching the map: inserting a SequenceState
+    // first and only then rejecting the epoch left a state row behind for a
+    // producer that never successfully wrote (it also re-serialised on every
+    // snapshot).
+    const int16_t expectedEpoch = found != sequences.end() ? found->second.producerEpoch
+                                                           : producer->second;
+    if (records.front().producerEpoch != expectedEpoch) return Error::INVALID_PRODUCER_EPOCH;
     if (found == sequences.end()) {
         found = sequences.emplace(key, SequenceState{producer->second, 0, {}}).first;
     }
     SequenceState& state = found->second;
-    if (records.front().producerEpoch != state.producerEpoch) return Error::INVALID_PRODUCER_EPOCH;
-    const int32_t firstSequence = records.front().sequence;
+    // Sequences are int32 with producer-side wraparound; a batch that would
+    // cross INT32_MAX cannot be a valid run. Compute in int64 so comparing
+    // near the boundary is not signed-overflow UB.
+    const int64_t firstSequence = records.front().sequence;
+    auto sequenceAt = [firstSequence](size_t index) {
+        return firstSequence + static_cast<int64_t>(index);
+    };
     if (firstSequence < state.nextSequence) {
         auto previous = state.offsets.find(firstSequence);
         if (previous == state.offsets.end()) return Error::OUT_OF_ORDER_SEQUENCE_NUMBER;
         for (size_t i = 0; i < records.size(); ++i) {
-            auto offset = state.offsets.find(firstSequence + static_cast<int32_t>(i));
+            if (sequenceAt(i) > std::numeric_limits<int32_t>::max()) {
+                return Error::INVALID_RECORD;
+            }
+            auto offset = state.offsets.find(static_cast<int32_t>(sequenceAt(i)));
             if (offset == state.offsets.end()) return Error::OUT_OF_ORDER_SEQUENCE_NUMBER;
             if (i == 0) duplicateBaseOffset = offset->second;
         }
@@ -544,7 +559,8 @@ int16_t Broker::checkSequenceLocked(const std::string& topic, int32_t partition,
         const ProducedRecord& record = records[i];
         if (record.producerID != records.front().producerID ||
             record.producerEpoch != records.front().producerEpoch ||
-            record.sequence != firstSequence + static_cast<int32_t>(i)) {
+            sequenceAt(i) > std::numeric_limits<int32_t>::max() ||
+            record.sequence != static_cast<int32_t>(sequenceAt(i))) {
             return Error::INVALID_RECORD;
         }
     }
@@ -773,6 +789,14 @@ void Broker::finishTxnLocked(const std::string& transactionalID, ProducerState& 
     if (completed.empty() || completed.size() == producer.partitionOffsets.size()) {
         for (const auto& entry : producer.pendingOffsets) {
             const std::string& group = std::get<0>(entry.first);
+            // Reject before mutating anything: addOffsetsToTxn accepts any
+            // group name, and materialising an unknown group here left a
+            // phantom behind in DescribeGroups and the snapshot forever.
+            // Kafka rejects the commit instead.
+            if (groups.find(group) == groups.end()) {
+                throw BrokerError(Error::INVALID_GROUP_ID,
+                                  "transactional offsets for unknown group");
+            }
             oldOffsets[group] = groups[group].offsets;
         }
     }
@@ -867,7 +891,7 @@ FetchResult Broker::fetch(const std::string& topicName, int32_t partitionID, int
         Topic& topic = requireTopic(topicName, username, false);
         auto found = topic.partitions.find(partitionID);
         if (found == topic.partitions.end()) {
-            return {Error::UNKNOWN_TOPIC_OR_PARTITION, 0, 0, 0, {}, {}};
+            return {Error::UNKNOWN_TOPIC_OR_PARTITION, -1, -1, -1, {}, {}};
         }
         Partition& partition = found->second;
         if (offset < partition.logStartOffset || offset > partition.nextOffset) {
@@ -880,6 +904,11 @@ FetchResult Broker::fetch(const std::string& topicName, int32_t partitionID, int
                                                 : partition.nextOffset;
         result.logStartOffset = partition.logStartOffset;
         if (readCommitted) result.abortedTransactions = partition.abortedTransactions;
+        // A fetch with maxBytes == 0 returns metadata only (Kafka semantics);
+        // the loop below always admits the first record to honour the
+        // "one record larger than maxBytes is still returned" rule, so the
+        // empty case must be handled here.
+        if (maxBytes == 0) return result;
         size_t bytes = 0;
         for (const Record& record : partition.records) {
             if (record.offset < offset || record.offset >= result.lastStableOffset) continue;
@@ -890,7 +919,9 @@ FetchResult Broker::fetch(const std::string& topicName, int32_t partitionID, int
         }
         return result;
     } catch (const BrokerError& error) {
-        return {error.code, 0, 0, 0, {}, {}};
+        // Error responses carry -1 offsets: a fabricated 0 would look like a
+        // real log-start position to the client.
+        return {error.code, -1, -1, -1, {}, {}};
     }
 }
 
@@ -906,7 +937,18 @@ OffsetResult Broker::listOffsets(const std::string& topicName, int32_t partition
         const int64_t endOffset = readCommitted ? lastStableOffsetLocked(topic, partition)
                                                  : partition.nextOffset;
         if (timestamp == -2) return {partition.logStartOffset, -1, Error::NONE};
-        if (timestamp == -1 || timestamp == -3) return {endOffset, partition.timestamp, Error::NONE};
+        if (timestamp == -1) return {endOffset, partition.timestamp, Error::NONE};
+        if (timestamp == -3) {
+            // MAX_TIMESTAMP: the offset/timestamp of the record carrying the
+            // largest timestamp, not merely the log end offset.
+            const Record* best = nullptr;
+            for (const Record& record : partition.records) {
+                if (record.offset >= endOffset) break;
+                if (!best || record.timestamp > best->timestamp) best = &record;
+            }
+            if (best) return {best->offset, best->timestamp, Error::NONE};
+            return {endOffset, -1, Error::NONE};
+        }
         for (const Record& record : partition.records) {
             if (record.offset >= endOffset) break;
             if (record.timestamp >= timestamp) return {record.offset, record.timestamp, Error::NONE};
