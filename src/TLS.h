@@ -4,6 +4,7 @@
 
 #include "Transport.h"
 #include <memory>
+#include <mutex>
 #include <string>
 #include <sys/time.h>
 
@@ -117,6 +118,18 @@ private:
     SSL *ssl_ = nullptr;
     //! Per-connection stalled-write bound (milliseconds)
     int writeTimeoutMs_;
+    /*!
+     * Serializes every SSL API call on one SSL object. OpenSSL does not
+     * support concurrent SSL_read/SSL_write on the same SSL: the fan-out
+     * path delivers to a subscriber from the *publisher's* thread (Session
+     * flush -> Connection::sendPacket -> writeAll), while the subscriber's
+     * own thread sits in readSome/SSL_read on the very same object. Without
+     * this lock the SSL record-layer state is corrupted (worst around TLS 1.3
+     * key updates). The lock scopes each SSL call, never a poll(): an idle
+     * reader waiting on the socket must not block foreign writers for the
+     * whole poll slice.
+     */
+    mutable std::mutex ioMutex_;
 };
 
 } // namespace MQTT

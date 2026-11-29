@@ -346,9 +346,14 @@ std::string SecureTransport::peerIdentity() const {
 int SecureTransport::readable(int timeoutMs) {
     // A TLS session may already hold decrypted bytes in OpenSSL's buffer even
     // when the socket itself has nothing new to read. Report those first, or a
-    // poll() would block on an already-complete record.
-    if (ssl_ && SSL_pending(ssl_) > 0) {
-        return 1;
+    // poll() would block on an already-complete record. SSL_pending reads the
+    // SSL object's state, so it takes the same lock as SSL_read/SSL_write
+    // (scoped to the call: the poll below must not hold the lock).
+    {
+        std::lock_guard<std::mutex> lock(ioMutex_);
+        if (ssl_ && SSL_pending(ssl_) > 0) {
+            return 1;
+        }
     }
     struct pollfd pfd;
     pfd.fd = fd_;
@@ -393,13 +398,18 @@ ssize_t SecureTransport::readSome(uint8_t *buf, size_t max) {
             return -1; // a real socket error
         }
         // SSL_read can write as well: alerts, renegotiation, and session
-        // tickets all go out through the same socket BIO.
+        // tickets all go out through the same socket BIO. The lock scopes the
+        // SSL calls only - the poll between retries releases it, so a foreign
+        // writer (fan-out on another client's thread) is never blocked for a
+        // whole poll slice by an idle reader.
+        std::unique_lock<std::mutex> lock(ioMutex_);
         suppressSigPipe();
         int n = SSL_read(ssl_, buf, static_cast<int>(max));
         if (n > 0) {
             return n;
         }
         int err = SSL_get_error(ssl_, n);
+        lock.unlock();
         if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) {
             // Spurious wake-up: wait for the socket and retry
             struct pollfd pfd;
@@ -435,14 +445,20 @@ bool SecureTransport::writeAll(const uint8_t *buf, size_t len) {
             continue;
         }
         // OpenSSL writes through a plain write(2), so a departed peer must be
-        // turned into EPIPE rather than SIGPIPE (see suppressSigPipe()).
+        // turned into EPIPE rather than SIGPIPE (see suppressSigPipe()). The
+        // lock scopes each SSL_write: the owning thread may concurrently sit
+        // in SSL_read on this object (fan-out writes arrive on foreign
+        // threads), and OpenSSL forbids running the two at once.
+        std::unique_lock<std::mutex> lock(ioMutex_);
         suppressSigPipe();
         int n = SSL_write(ssl_, buf + sent, static_cast<int>(len - sent));
         if (n > 0) {
+            lock.unlock();
             sent += static_cast<size_t>(n);
             continue;
         }
         int err = SSL_get_error(ssl_, n);
+        lock.unlock();
         if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) {
             // On a blocking socket SO_SNDTIMEO already bounded the preceding
             // write(2): SSL_write only returns WANT_WRITE after that timeout
@@ -497,20 +513,28 @@ ssize_t SecureTransport::writeSome(const uint8_t *buf, size_t len) {
     }
     // TLS: a single SSL_write emits exactly one record. WANT_WRITE means the
     // record did not fit yet: report would-block (0) and let the caller buffer
-    // the unit and retry on POLLOUT.
-    suppressSigPipe();
-    int n = SSL_write(ssl_, buf, static_cast<int>(len));
-    if (n > 0) {
-        return n;
+    // the unit and retry on POLLOUT. The socket is non-blocking here, so the
+    // lock hold is bounded by the single non-blocking SSL_write.
+    {
+        std::lock_guard<std::mutex> lock(ioMutex_);
+        suppressSigPipe();
+        int n = SSL_write(ssl_, buf, static_cast<int>(len));
+        if (n > 0) {
+            return n;
+        }
+        const int err = SSL_get_error(ssl_, n);
+        if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) {
+            return 0;
+        }
+        return -1;
     }
-    int err = SSL_get_error(ssl_, n);
-    if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) {
-        return 0;
-    }
-    return -1;
 }
 
 void SecureTransport::teardown() {
+    // The lock also protects against freeing the SSL object while a foreign
+    // fan-out thread is inside SSL_write, or the owning thread inside
+    // SSL_read: both take this lock around every SSL call.
+    std::lock_guard<std::mutex> lock(ioMutex_);
     if (!ssl_) {
         return;
     }

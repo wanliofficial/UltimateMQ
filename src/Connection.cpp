@@ -916,7 +916,10 @@ void Connection::handleConnect(std::shared_ptr<ConnectPacket> connect) {
         connack.properties[PropertyID::SUBSCRIPTION_IDENTIFIER_AVAILABLE] = true;
         connack.properties[PropertyID::SHARED_SUBSCRIPTION_AVAILABLE] = true;
         connack.properties[PropertyID::RETAIN_AVAILABLE] = true;
-        connack.properties[PropertyID::MAXIMUM_QOS] = static_cast<uint8_t>(QoS::QOS_2);
+        // No Maximum QoS property: the broker supports every QoS level, and
+        // §3.2.2.3.4 makes any value other than 0 or 1 (including 2) a Protocol
+        // Error that conforming clients must reject. Absence is the correct
+        // signal for "all QoS levels available".
         if (assignedClientId) {
             connack.properties[PropertyID::ASSIGNED_CLIENT_IDENTIFIER] = connect->clientId;
         }

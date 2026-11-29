@@ -8,6 +8,7 @@
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
 #include <openssl/x509v3.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
 #include <cstdio>
@@ -243,6 +244,159 @@ TEST(TLSPeerIdentityTest, AVerifiedPeerReportsItsCertificateCommonName)
     // to the peer certificate).
     EXPECT_TRUE(server.peerVerified());
     EXPECT_EQ(server.peerIdentity(), "localhost");
+
+    SSL_shutdown(clientSsl);
+    SSL_free(clientSsl);
+    SSL_CTX_free(clientContext);
+    ::close(fds[1]);
+}
+
+// Concurrent SSL_read/SSL_write on ONE transport object. The fan-out path
+// delivers to a subscriber from the *publisher's* thread (Session flush ->
+// Connection::sendPacket -> transport writeAll), while the subscriber's own
+// thread sits in readSome/SSL_read on the very same SSL object. OpenSSL does
+// not support running the two at once, so the transport serializes every SSL
+// call with an internal lock; without it this traffic pattern could corrupt
+// the SSL record layer (garbled payloads or spurious connection failures,
+// worst around TLS 1.3 key updates).
+TEST(TLSThreadSafetyTest, ConcurrentReadAndWriteOnOneTransport)
+{
+    const std::string certPath = tempPath("threads", "cert");
+    const std::string keyPath = tempPath("threads", "key");
+    ASSERT_TRUE(generatePki(certPath, keyPath));
+
+    std::string error;
+    auto context = TLSContext::load(certPath, keyPath, /*verifyClients=*/false,
+                                    std::string(), &error);
+    ASSERT_NE(context, nullptr) << error;
+
+    int fds[2];
+    ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, fds), 0);
+    // Bound every blocking wait so a broken serialization surfaces as a test
+    // failure instead of a hung suite.
+    struct timeval tv {5, 0};
+    ASSERT_EQ(::setsockopt(fds[0], SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)), 0);
+    ASSERT_EQ(::setsockopt(fds[1], SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)), 0);
+    ASSERT_EQ(::setsockopt(fds[1], SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv)), 0);
+
+    SecureTransport server(fds[0], context, /*writeTimeoutMs=*/5000);
+
+    SSL_CTX *clientContext = SSL_CTX_new(TLS_client_method());
+    ASSERT_NE(clientContext, nullptr);
+    SSL *clientSsl = SSL_new(clientContext);
+    ASSERT_NE(clientSsl, nullptr);
+    SSL_set_fd(clientSsl, fds[1]);
+
+    bool serverOk = false;
+    std::string serverError;
+    std::thread handshaker([&] { serverOk = server.handshake(&serverError); });
+    const int clientRc = SSL_connect(clientSsl);
+    handshaker.join();
+    ASSERT_EQ(clientRc, 1);
+    ASSERT_TRUE(serverOk) << serverError;
+
+    // TLS 1.3 makes SSL_write return WANT_READ when it must process
+    // post-handshake records first (session tickets, key updates), so the raw
+    // client retries WANT_READ / WANT_WRITE with a poll gate instead of
+    // treating them as failures.
+    auto clientWriteAll = [&](const std::vector<uint8_t> &data) {
+        size_t sent = 0;
+        while (sent < data.size()) {
+            const int n = SSL_write(clientSsl, data.data() + sent,
+                                    static_cast<int>(data.size() - sent));
+            if (n > 0) {
+                sent += static_cast<size_t>(n);
+                continue;
+            }
+            const int err = SSL_get_error(clientSsl, n);
+            if (err != SSL_ERROR_WANT_READ && err != SSL_ERROR_WANT_WRITE) {
+                return false;
+            }
+            struct pollfd pfd {fds[1], POLLIN | POLLOUT, 0};
+            if (poll(&pfd, 1, 5000) <= 0) {
+                return false;
+            }
+        }
+        return true;
+    };
+    auto clientReadAll = [&](std::vector<uint8_t> &data) {
+        size_t got = 0;
+        while (got < data.size()) {
+            const int n = SSL_read(clientSsl, data.data() + got,
+                                   static_cast<int>(data.size() - got));
+            if (n > 0) {
+                got += static_cast<size_t>(n);
+                continue;
+            }
+            const int err = SSL_get_error(clientSsl, n);
+            if (err != SSL_ERROR_WANT_READ && err != SSL_ERROR_WANT_WRITE) {
+                return false;
+            }
+            struct pollfd pfd {fds[1], POLLIN, 0};
+            if (poll(&pfd, 1, 5000) <= 0) {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    constexpr int kRounds = 50;
+    constexpr size_t kChunk = 4096; // fits an AF_UNIX socketpair send buffer
+    long readerErrors = 0;
+    long writerErrors = 0;
+    long clientErrors = 0;
+
+    for (int round = 0; round < kRounds && readerErrors == 0 && writerErrors == 0 &&
+                         clientErrors == 0;
+         ++round) {
+        // Round-specific patterns so a mixed-up or lost record is visible.
+        std::vector<uint8_t> ping(kChunk), pong(kChunk), pongEcho(kChunk);
+        for (size_t i = 0; i < kChunk; ++i) {
+            ping[i] = static_cast<uint8_t>('a' + ((i + round) % 26));
+            pong[i] = static_cast<uint8_t>('A' + ((i + round) % 26));
+        }
+
+        // 1. Queue one whole ping record so the server reader has data ready.
+        if (!clientWriteAll(ping)) {
+            clientErrors = round + 1;
+            break;
+        }
+        // 2. A foreign fan-out thread writes pong on the server transport
+        //    while 3. the owning thread reads ping: exactly the concurrent
+        //    SSL_write/SSL_read pair OpenSSL forbids unsynchronized.
+        std::thread writer([&] {
+            if (!server.writeAll(pong.data(), kChunk)) {
+                writerErrors = round + 1;
+            }
+        });
+        {
+            std::vector<uint8_t> pingEcho(kChunk);
+            size_t got = 0;
+            while (got < kChunk && readerErrors == 0) {
+                const ssize_t n = server.readSome(pingEcho.data() + got, kChunk - got);
+                if (n <= 0) {
+                    readerErrors = round + 1;
+                    break;
+                }
+                got += static_cast<size_t>(n);
+            }
+            if (readerErrors == 0 && pingEcho != ping) {
+                readerErrors = -(round + 1);
+            }
+        }
+        writer.join();
+        if (readerErrors != 0 || writerErrors != 0) {
+            break;
+        }
+        // 4. Drain the pong once the concurrent window is over.
+        if (!clientReadAll(pongEcho) || pongEcho != pong) {
+            clientErrors = round + 1;
+        }
+    }
+
+    EXPECT_EQ(readerErrors, 0);
+    EXPECT_EQ(writerErrors, 0);
+    EXPECT_EQ(clientErrors, 0);
 
     SSL_shutdown(clientSsl);
     SSL_free(clientSsl);
