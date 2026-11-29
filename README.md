@@ -135,6 +135,35 @@ deployments only (a broker with `UMQ_PASSWORD_FILE` refuses SN connects);
 predefined topic ids come from `UMQ_MQTT_SN_PREDEFINED_TOPICS`
 (`id=topic` pairs, comma separated).
 
+#### Kafka (`umq_kafka`)
+
+Kafka is served by a separate single-node broker binary (`umq_kafka`),
+configured through its own environment variables: `UMQ_KAFKA_PORT`
+(default 9092), `UMQ_KAFKA_BROKER_ID`, `UMQ_KAFKA_ADVERTISED_HOST` /
+`UMQ_KAFKA_ADVERTISED_PORT`, `UMQ_KAFKA_STATE_FILE` (snapshot
+persistence with fsync-failure rollback), `UMQ_KAFKA_MAX_MESSAGE_BYTES`,
+`UMQ_KAFKA_MAX_LOG_BYTES`, `UMQ_KAFKA_MAX_REQUEST_BYTES`,
+`UMQ_KAFKA_MAX_CONNECTIONS`, `UMQ_KAFKA_WRITE_TIMEOUT_MS`,
+`UMQ_KAFKA_CONNECT_PORT` (an optional Kafka Connect-compatible REST
+endpoint). It reuses `UMQ_TLS_CERT`/`UMQ_TLS_KEY`/`UMQ_TLS_CA` and
+the `UMQ_PASSWORD_FILE`/`UMQ_ACL_FILE` identity model; Kafka ACL
+operations require the password file to be configured.
+
+Supported: Produce (v0-v3, legacy message sets and v2 record batches),
+Fetch (v0-v4) with long polling, ListOffsets, OffsetCommit/OffsetFetch,
+Metadata (v0-v2), ApiVersions (v0-v2 and the v4 compact form), FindCoordinator,
+the consumer-group handshake (JoinGroup/SyncGroup/Heartbeat/LeaveGroup/
+DescribeGroups), CreateTopics/DeleteTopics/ElectLeaders, the transactional
+producer APIs (InitProducerID/AddPartitionsToTxn/AddOffsetsToTxn/
+TxnOffsetCommit/EndTxn/WriteTxnMarkers) and SASL/PLAIN.
+
+Topic auto-creation follows `auto.create.topics.enable` semantics:
+`UMQ_KAFKA_AUTO_CREATE_TOPICS` defaults to on, so an unknown (valid) topic
+name is created on the fly by Produce and Metadata, matching this broker's
+historical behaviour and Apache Kafka's classic default. Setting the variable
+to `0` or `false` refuses both with `UNKNOWN_TOPIC_OR_PARTITION` instead;
+explicitly created topics (CreateTopics or the state file) are unaffected.
+
 #### MQTT over QUIC (`UMQ_QUIC_PORT`)
 
 Built only when libmsquic is found at configure time (otherwise the feature is

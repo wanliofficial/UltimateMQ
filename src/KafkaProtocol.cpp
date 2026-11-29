@@ -46,7 +46,10 @@ ProducedRecord decodeBatchRecord(Reader& reader, int64_t baseTimestamp,
     if (length < 0) throw BrokerError(Error::CORRUPT_MESSAGE, "invalid record length");
     Reader body(reader.readRaw(static_cast<size_t>(length)));
     (void)body.readInt8();
-    const int64_t timestampDelta = body.readVarint();
+    // The v2 record format defines timestampDelta as a varlong (up to 10
+    // bytes), so records spread over more than ~24.8 days inside one batch
+    // decode correctly instead of being truncated to int32.
+    const int64_t timestampDelta = body.readVarlong();
     offsetDelta = body.readVarint();
     if (offsetDelta < 0) throw BrokerError(Error::CORRUPT_MESSAGE, "invalid record offset delta");
     ProducedRecord record;
@@ -156,8 +159,9 @@ void writeBatchRecord(Writer& writer, const Record& record, int64_t timestampDel
                       int32_t offsetDelta) {
     Writer payload;
     payload.writeInt8(0);
-    payload.writeVarint(static_cast<int32_t>(std::max<int64_t>(timestampDelta,
-                                                               std::numeric_limits<int32_t>::min())));
+    // timestampDelta is a varlong in the v2 record format: encode the full
+    // 64-bit delta (records inside one batch may span arbitrary time).
+    payload.writeVarlong(timestampDelta);
     payload.writeVarint(offsetDelta);
     if (record.control) {
         // Kafka control-record key v0: version:int16, type:int16. Coordinator epoch is v1+.

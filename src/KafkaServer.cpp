@@ -14,13 +14,13 @@ Server::Server(int port, int32_t brokerID, std::string advertisedHost,
                uint16_t advertisedPort, std::string stateFile, size_t maxMessageBytes,
                size_t maxLogBytes, size_t maxRequestBytes, size_t maxConnections,
                int writeTimeoutMs, std::shared_ptr<MQTT::TLSContext> TLS,
-               std::unique_ptr<MQTT::Auth> auth, int connectPort)
+               std::unique_ptr<MQTT::Auth> auth, int connectPort, bool allowTopicAutoCreate)
     : port(port), connectPort(connectPort), listener(std::make_unique<MQTT::Listener>(port)), TLS(std::move(TLS)),
       auth(std::move(auth)), maxRequestBytes(maxRequestBytes),
       maxConnections(maxConnections == 0 ? 1024 : maxConnections), writeTimeoutMs(writeTimeoutMs) {
     broker = std::make_unique<Broker>(this->auth.get(), brokerID, std::move(stateFile),
                                       maxMessageBytes, maxLogBytes, advertisedHost,
-                                      advertisedPort);
+                                      advertisedPort, allowTopicAutoCreate);
     if (!broker->load()) throw std::runtime_error("failed to load Kafka state");
 }
 

@@ -120,6 +120,9 @@ void writeMetadata(Writer& writer, Broker& broker, Reader& reader,
     std::vector<std::string> requested;
     for (int32_t i = 0; i < requestedCount; ++i) requested.push_back(reader.readString());
     // Kafka Metadata v0-v3 requests contain only Topics; v1 adds fields to the response.
+    // For v0 the Topics array is rigid (no null marker): an *empty* array means
+    // "metadata for all topics", the way librdkafka-era clients ask. v1 keeps
+    // the nullable form, where only the null (-1) length means all topics.
 
     writer.writeArrayLength(1);
     writer.writeInt32(broker.brokerID());
@@ -129,8 +132,8 @@ void writeMetadata(Writer& writer, Broker& broker, Reader& reader,
         writer.writeNullableString(nullptr);
     }
 
-    const std::vector<TopicMetadata> topics = broker.topics(requested, true, username,
-                                                            requestedCount < 0);
+    const bool allTopics = requestedCount < 0 || (version == 0 && requestedCount == 0);
+    const std::vector<TopicMetadata> topics = broker.topics(requested, true, username, allTopics);
     if (version >= 1) writer.writeInt32(broker.brokerID());
     writer.writeArrayLength(topics.size());
     for (const TopicMetadata& topic : topics) {

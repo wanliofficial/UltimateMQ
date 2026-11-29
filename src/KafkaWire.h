@@ -24,6 +24,10 @@ public:
     int64_t readInt64();
     uint32_t readUnsignedVarint();
     int32_t readVarint();
+    //! Signed varlong (zigzag), the encoding the v2 record format uses for
+    //! timestampDelta. Accepts at most 10 bytes and rejects an 11th
+    //! continuation byte instead of silently wrapping.
+    int64_t readVarlong();
     bool readBoolean();
     std::string readString();
     std::string readNullableString();
@@ -57,6 +61,7 @@ public:
     void writeInt64(int64_t value);
     void writeUnsignedVarint(uint32_t value);
     void writeVarint(int32_t value);
+    void writeVarlong(int64_t value);
     void writeBoolean(bool value);
     void writeString(const std::string& value);
     void writeNullableString(const std::string* value);

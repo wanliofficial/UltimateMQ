@@ -39,6 +39,27 @@ TEST(KafkaProtocolTest, RecordBatchRoundTripPreservesNullAndHeaders) {
     EXPECT_TRUE(output[1].value->empty());
 }
 
+TEST(KafkaProtocolTest, RecordBatchTimestampDeltaIsVarlong) {
+    // The v2 record format carries timestampDelta as a varlong: records whose
+    // timestamps span more than int32 milliseconds (~24.8 days) inside one
+    // batch must survive the encode/decode round trip untruncated.
+    Record first;
+    first.offset = 100;
+    first.timestamp = 0;
+    first.value = std::vector<uint8_t>{'a'};
+    Record second;
+    second.offset = 101;
+    second.timestamp = 5000000000LL; // ~58 days after the first record
+    second.value = std::vector<uint8_t>{'b'};
+    const std::vector<Record> input = {first, second};
+
+    const std::vector<uint8_t> batch = encodeMessageSet(input, 2);
+    const std::vector<ProducedRecord> output = decodeProduceRecords(batch, 3, 4096);
+    ASSERT_EQ(output.size(), input.size());
+    EXPECT_EQ(output[0].timestamp, 0);
+    EXPECT_EQ(output[1].timestamp, 5000000000LL);
+}
+
 TEST(KafkaProtocolTest, LegacyMessageRoundTrip) {
     const std::vector<Record> input = sampleRecords();
     for (int16_t version : {int16_t(0), int16_t(1)}) {

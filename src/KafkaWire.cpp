@@ -84,6 +84,24 @@ int32_t Reader::readVarint() {
     return static_cast<int32_t>((value >> 1) ^ (0U - (value & 1U)));
 }
 
+int64_t Reader::readVarlong() {
+    // Zigzag decode with the varlong bound: a varlong occupies at most 10
+    // bytes (the 10th carries a single value bit), so a continuation byte
+    // after that is malformed rather than a wrapped 64-bit value.
+    uint64_t value = 0;
+    unsigned shift = 0;
+    for (;;) {
+        const uint8_t byte = readInt8();
+        value |= static_cast<uint64_t>(byte & 0x7F) << shift;
+        if ((byte & 0x80) == 0) break;
+        shift += 7;
+        if (shift >= 70) {
+            throw ProtocolError("invalid varlong");
+        }
+    }
+    return static_cast<int64_t>((value >> 1) ^ (0ULL - (value & 1ULL)));
+}
+
 bool Reader::readBoolean() {
     return readInt8() != 0;
 }
@@ -208,6 +226,17 @@ void Writer::writeVarint(int32_t value) {
     const uint32_t encoded = (static_cast<uint32_t>(value) << 1) ^
                              static_cast<uint32_t>(value >> 31);
     writeUnsignedVarint(encoded);
+}
+
+void Writer::writeVarlong(int64_t value) {
+    // Zigzag over the full 64-bit range: a varlong needs at most 10 bytes.
+    uint64_t encoded = (static_cast<uint64_t>(value) << 1) ^
+                       static_cast<uint64_t>(value >> 63);
+    while (encoded & ~0x7FULL) {
+        bytes.push_back(static_cast<uint8_t>((encoded & 0x7F) | 0x80));
+        encoded >>= 7;
+    }
+    bytes.push_back(static_cast<uint8_t>(encoded));
 }
 
 void Writer::writeBoolean(bool value) {

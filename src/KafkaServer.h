@@ -24,7 +24,7 @@ public:
            std::string stateFile, size_t maxMessageBytes, size_t maxLogBytes,
            size_t maxRequestBytes, size_t maxConnections, int writeTimeoutMs,
            std::shared_ptr<MQTT::TLSContext> TLS, std::unique_ptr<MQTT::Auth> auth,
-           int connectPort = 0);
+           int connectPort = 0, bool allowTopicAutoCreate = true);
     ~Server();
 
     void run();
