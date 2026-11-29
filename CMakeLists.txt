@@ -1,8 +1,19 @@
 cmake_minimum_required(VERSION 3.12)
 project(FlowMQ)
 
+# CMake 4 refuses dependencies that declare an older minimum than 3.5 (the
+# pinned googletest does); without this a fresh configure fails outright.
+set(CMAKE_POLICY_VERSION_MINIMUM 3.5)
+
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+# The broker parses untrusted wire input; treat the default warning set as
+# part of the build (cleaned and kept clean). -Wno-unused-parameter: a long
+# tail of protocol handlers takes parameters some editions ignore.
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    add_compile_options(-Wall -Wextra -Wno-unused-parameter)
+endif()
 
 
 # Create a library target for FlowMQ

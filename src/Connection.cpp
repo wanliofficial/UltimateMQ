@@ -66,12 +66,13 @@ Connection::Connection(int sockfd, Broker* broker, std::shared_ptr<TLSContext> T
 
 Connection::Connection(int sockfd, Broker* broker,
                        std::unique_ptr<ClientTransport> ownedTransport)
-    : sockfd(sockfd), state(State::IDLE), broker(broker),
+    : sockfd(sockfd), state(State::IDLE),
       writeTimeoutMs(broker ? broker->getWriteTimeoutMs()
                             : SecureTransport::WRITE_STALL_TIMEOUT_MS),
+      broker(broker),
       auth(broker ? broker->getAuth() : nullptr),
-      transport(std::move(ownedTransport)),
-      lastActivity(std::chrono::steady_clock::now()) {
+      lastActivity(std::chrono::steady_clock::now()),
+      transport(std::move(ownedTransport)) {
     // The optional outbound write buffer: when enabled the socket is made
     // non-blocking so writes that the kernel cannot take immediately return
     // EAGAIN (routed into the buffer) instead of stalling the connection thread.

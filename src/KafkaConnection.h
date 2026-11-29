@@ -39,7 +39,6 @@ private:
     Broker* broker;
     std::shared_ptr<MQTT::TLSContext> TLS;
     std::unique_ptr<MQTT::SecureTransport> transport;
-    int writeTimeoutMs;
     size_t maxRequestBytes;
     MQTT::Auth* auth = nullptr;
     bool authenticationRequired;

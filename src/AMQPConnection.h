@@ -105,7 +105,6 @@ private:
     Broker* broker;
     std::shared_ptr<MQTT::TLSContext> TLS;
     std::unique_ptr<MQTT::SecureTransport> transport;
-    int writeTimeoutMs;
     size_t maxMessageBytes;
     uint64_t id = 0;
     Phase phase = Phase::PROTOCOL;

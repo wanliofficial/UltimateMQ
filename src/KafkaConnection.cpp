@@ -987,7 +987,7 @@ Connection::Connection(int socket, Broker* broker, std::shared_ptr<MQTT::TLSCont
                        bool authenticationRequired)
     : descriptor(socket), broker(broker), TLS(std::move(TLS)),
       transport(std::make_unique<MQTT::SecureTransport>(socket, TLS, writeTimeoutMs)),
-      writeTimeoutMs(writeTimeoutMs), maxRequestBytes(maxRequestBytes), auth(auth),
+      maxRequestBytes(maxRequestBytes), auth(auth),
       authenticationRequired(authenticationRequired) {}
 
 Connection::~Connection() {

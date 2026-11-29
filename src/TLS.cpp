@@ -323,13 +323,22 @@ std::string SecureTransport::peerIdentity() const {
     // OpenSSL 4 returns a const X509_NAME*; all calls below take const.
     const X509_NAME *subject = X509_get_subject_name(cert);
     if (subject) {
-        int cn = X509_NAME_get_text_by_NID(subject, NID_commonName,
-                                           nullptr, 0);
-        if (cn > 0) {
-            std::vector<char> buf(static_cast<size_t>(cn) + 1);
-            if (X509_NAME_get_text_by_NID(subject, NID_commonName, buf.data(),
-                                          static_cast<int>(buf.size())) > 0) {
-                identity = buf.data();
+        // Extract the CN entry and convert it with ASN1_STRING_to_UTF8:
+        // X509_NAME_get_text_by_NID is deprecated since OpenSSL 4.0, while
+        // this path works on every supported version.
+        const int cnIndex = X509_NAME_get_index_by_NID(subject, NID_commonName, -1);
+        if (cnIndex >= 0) {
+            // auto: OpenSSL 4 hands back const pointers, older versions do not.
+            auto *entry = X509_NAME_get_entry(subject, cnIndex);
+            if (entry) {
+                auto *value = X509_NAME_ENTRY_get_data(entry);
+                unsigned char *utf8 = nullptr;
+                const int length = ASN1_STRING_to_UTF8(&utf8, value);
+                if (length > 0 && utf8) {
+                    identity.assign(reinterpret_cast<char *>(utf8),
+                                    static_cast<size_t>(length));
+                }
+                OPENSSL_free(utf8);
             }
         }
         if (identity.empty()) {

@@ -49,13 +49,6 @@ void appendVariableByteInteger(std::vector<uint8_t> &buffer, uint32_t value) {
     } while (remaining != 0);
 }
 
-//! Encode a Variable Byte Integer on its own (for computing a length prefix).
-std::vector<uint8_t> variableByteInteger(uint32_t value) {
-    std::vector<uint8_t> encoded;
-    appendVariableByteInteger(encoded, value);
-    return encoded;
-}
-
 //! Which properties a packet type may carry (MQTT 5 §2.2.2.2, Table 2-4). The
 //! table is the normative one; MQTT-2.2.2-1 makes a property outside it a
 //! Malformed Packet rather than something to ignore silently.
@@ -354,8 +347,6 @@ Properties Frame::doParseProperties(const uint8_t *buffer, size_t length,
     std::string assignedClientId;
     std::string authenticationMethod;
     std::string authenticationData;
-    uint32_t subscriptionIdentifier;
-    size_t subscriptionIdentifierBytes;
 
     // Every property except User Property may appear at most once per packet
     // ("It is a Protocol Error to include ... more than once"), so a repeat is
@@ -1712,36 +1703,39 @@ std::vector<uint8_t> Frame::encodeRemainingLength(size_t length) {
 std::vector<uint8_t> Frame::serializeProperties(const Properties &properties) {
     std::vector<uint8_t> buffer;
     for (const auto &[id, value] : properties) {
-        std::visit([&buffer, id](auto &&arg) {
+        // A C++17 lambda cannot capture a structured binding (GCC rejects it;
+        // capturing was only standardised in C++20), so copy the id first.
+        const auto propertyId = id;
+        std::visit([&buffer, propertyId](auto &&arg) {
             using T = std::decay_t<decltype(arg)>;
             if constexpr (std::is_same_v<T, bool>) {
                 // Boolean / byte properties carry no length prefix.
-                buffer.push_back(static_cast<uint8_t>(id));
+                buffer.push_back(static_cast<uint8_t>(propertyId));
                 buffer.push_back(arg ? 1 : 0);
             } else if constexpr (std::is_same_v<T, uint8_t>) {
-                buffer.push_back(static_cast<uint8_t>(id));
+                buffer.push_back(static_cast<uint8_t>(propertyId));
                 buffer.push_back(arg);
             } else if constexpr (std::is_same_v<T, uint16_t>) {
                 // MQTT 5 Two Byte Integer (§1.5.2): the value follows the
                 // identifier directly, big-endian, with no length byte.
-                buffer.push_back(static_cast<uint8_t>(id));
+                buffer.push_back(static_cast<uint8_t>(propertyId));
                 buffer.push_back((arg >> 8) & 0xFF);
                 buffer.push_back(arg & 0xFF);
             } else if constexpr (std::is_same_v<T, uint32_t>) {
-                if (id == PropertyID::SUBSCRIPTION_IDENTIFIER) {
+                if (propertyId == PropertyID::SUBSCRIPTION_IDENTIFIER) {
                     // MQTT-3.8.2-16: zero is not a Subscription Identifier.
                     if (arg == 0) {
                         throw ProtocolViolation("Subscription Identifier must not be 0");
                     }
                     // A Variable Byte Integer: no length byte, least significant
                     // 7-bit group first with the continuation bit set (MQTT-1.5.5).
-                    buffer.push_back(static_cast<uint8_t>(id));
+                    buffer.push_back(static_cast<uint8_t>(propertyId));
                     appendVariableByteInteger(buffer, arg);
                     return;
                 }
                 // MQTT 5 Four Byte Integer (§1.5.3): the value follows the
                 // identifier directly, big-endian, with no length byte.
-                buffer.push_back(static_cast<uint8_t>(id));
+                buffer.push_back(static_cast<uint8_t>(propertyId));
                 buffer.push_back((arg >> 24) & 0xFF);
                 buffer.push_back((arg >> 16) & 0xFF);
                 buffer.push_back((arg >> 8) & 0xFF);
@@ -1750,7 +1744,7 @@ std::vector<uint8_t> Frame::serializeProperties(const Properties &properties) {
                 if (arg.size() > UINT16_MAX) {
                     throw std::length_error("MQTT UTF-8 property exceeds 65535 bytes");
                 }
-                buffer.push_back(static_cast<uint8_t>(id));
+                buffer.push_back(static_cast<uint8_t>(propertyId));
                 const auto length = static_cast<uint16_t>(arg.size());
                 buffer.push_back((length >> 8) & 0xFF);
                 buffer.push_back(length & 0xFF);
@@ -1761,7 +1755,7 @@ std::vector<uint8_t> Frame::serializeProperties(const Properties &properties) {
                     if (key.size() > UINT16_MAX || val.size() > UINT16_MAX) {
                         throw std::length_error("MQTT User Property exceeds 65535 bytes");
                     }
-                    buffer.push_back(static_cast<uint8_t>(id));
+                    buffer.push_back(static_cast<uint8_t>(propertyId));
                     const auto keyLength = static_cast<uint16_t>(key.size());
                     buffer.push_back((keyLength >> 8) & 0xFF);
                     buffer.push_back(keyLength & 0xFF);

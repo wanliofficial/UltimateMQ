@@ -17,7 +17,6 @@ namespace {
 constexpr uint8_t OPCODE_CONT = 0x00;
 constexpr uint8_t OPCODE_BINARY = 0x02;
 constexpr uint8_t OPCODE_TEXT = 0x01;
-constexpr uint8_t OPCODE_CLOSE = 0x08;
 constexpr uint8_t OPCODE_PING = 0x09;
 constexpr uint8_t OPCODE_PONG = 0x0A;
 
