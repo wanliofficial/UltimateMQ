@@ -267,6 +267,14 @@ class Client:
         self.sock.sendall(method(60, 80, struct.pack("!Q", delivery_tag) +
                                  bytes([1 if multiple else 0]), channel))
 
+    def nack(self, delivery_tag, channel=1, multiple=False, requeue=False):
+        # 0-9-1 basic.nack field order is (delivery-tag, multiple, requeue):
+        # multiple is bit 0, requeue is bit 1 - the packing every mainstream
+        # client codec writes.
+        bits = (1 if multiple else 0) | (2 if requeue else 0)
+        self.sock.sendall(method(60, 120, struct.pack("!Q", delivery_tag) +
+                                 bytes([bits]), channel))
+
     def qos(self, prefetch_count, prefetch_size=0, global_qos=False, channel=1):
         self.sock.sendall(method(60, 10, struct.pack("!IHB", prefetch_size,
                                                       prefetch_count,
@@ -512,6 +520,46 @@ def run():
         assert recovered_body == b"recover" and redelivered(recovered_args)
         resumed.ack(delivery_tag(recovered_args), 2)
         resumed.cancel("edge.recover", 2)
+
+        # basic.nack flag order (60/120): a single nack with requeue=true must
+        # redeliver - reading multiple/requeue swapped made exactly this case a
+        # silent drop.
+        resumed.qos(0, channel=2)
+        resumed.consume(edge_queue, "edge.nack", channel=2)
+        resumed.publish("", edge_queue, b"nack.requeue")
+        args, _properties, _body = resumed.delivery(2)
+        resumed.nack(delivery_tag(args), 2, requeue=True)
+        requeued_args, _properties, requeued_body = resumed.delivery(2)
+        assert requeued_body == b"nack.requeue" and redelivered(requeued_args), \
+            "a requeue nack did not redeliver the message"
+        resumed.nack(delivery_tag(requeued_args), 2, requeue=False)
+        resumed.publish("", edge_queue, b"nack.alive")
+        alive_args, _properties, alive_body = resumed.delivery(2)
+        assert alive_body == b"nack.alive", \
+            "the connection or queue broke after a requeue=false nack"
+        resumed.ack(delivery_tag(alive_args), 2)
+        resumed.cancel("edge.nack", 2)
+        assert resumed.get(edge_queue) is None, \
+            "a message dropped by a requeue=false nack reappeared"
+
+        # multiple=true/requeue=false drops the whole range up to the tag (the
+        # reversed reading made this a single-message requeue instead).
+        resumed.qos(0, channel=2)
+        resumed.consume(edge_queue, "edge.nack.multi", channel=2)
+        resumed.publish("", edge_queue, b"m1")
+        m1 = delivery_tag(resumed.delivery(2)[0])
+        resumed.publish("", edge_queue, b"m2")
+        m2 = delivery_tag(resumed.delivery(2)[0])
+        assert m2 == m1 + 1
+        resumed.nack(m2, 2, multiple=True, requeue=False)
+        time.sleep(0.2)
+        expect_no_frame(resumed)
+        resumed.publish("", edge_queue, b"m3")
+        m3_args, _properties, m3_body = resumed.delivery(2)
+        assert m3_body == b"m3", "a multiple-nack range was redelivered instead of dropped"
+        resumed.ack(delivery_tag(m3_args), 2)
+        resumed.cancel("edge.nack.multi", 2)
+        assert resumed.get(edge_queue) is None
 
         resumed.qos(0, channel=2)
         resumed.consume(edge_queue, "edge.flow", no_ack=True, channel=2)

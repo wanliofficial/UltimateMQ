@@ -4,8 +4,10 @@
 #include "AMQPWire.h"
 #include <gtest/gtest.h>
 #include <cstdio>
+#include <future>
 #include <memory>
 #include <sys/socket.h>
+#include <thread>
 #include <unistd.h>
 
 using namespace AMQP;
@@ -346,6 +348,57 @@ TEST(AMQPStoreTests, DurableTopologyBindingsAndMessagesSurviveRestart) {
         EXPECT_EQ(delivery->properties, message.properties);
         restored.publish(message, "", false, false, 1);
         EXPECT_EQ(restored.queueMessageCount("durable.queue"), 1u);
+    }
+    std::remove(path.c_str());
+    std::remove((path + ".tmp").c_str());
+}
+
+//! Regression test for the writeSnapshot lock-order rework: a snapshot whose
+//! evaluation starts before another writer's must never roll the persisted
+//! file back to older state once it finally reaches writeMutex. Before the
+//! rework this was an ABBA deadlock (background writer: writeMutex -> broker
+//! mutex; flush: broker mutex -> writeMutex); the ticket check now also keeps
+//! the file monotonic when the slow evaluation loses the race.
+TEST(AMQPStoreTests, StaleSnapshotDoesNotOverwriteNewerState) {
+    const std::string path = "/tmp/flowmq_amqp_store_gen_" + std::to_string(::getpid());
+    std::remove(path.c_str());
+    std::remove((path + ".tmp").c_str());
+    {
+        Store store(path, std::chrono::milliseconds(60000));
+
+        PersistedState stale;
+        stale.exchanges.push_back({"stale.exchange", "direct", true, false, false, {}});
+
+        PersistedState fresh;
+        fresh.exchanges.push_back({"fresh.exchange", "direct", true, false, false, {}});
+
+        // stale takes its ticket first, then stalls mid-evaluation; fresh
+        // completes a whole write in the meantime and must win the file.
+        std::promise<void> evaluationStarted;
+        std::promise<void> releaseEvaluation;
+        auto staleWrite = std::async(std::launch::async, [&]() {
+            return store.flushNow([&]() -> PersistedState {
+                evaluationStarted.set_value();
+                releaseEvaluation.get_future().wait();
+                return stale;
+            });
+        });
+        // EXPECT (not ASSERT) throughout so every failure path still releases
+        // the gate below and the async writer can never hang the suite.
+        EXPECT_EQ(evaluationStarted.get_future().wait_for(std::chrono::seconds(5)),
+                  std::future_status::ready)
+            << "stale snapshot never started evaluating";
+        EXPECT_TRUE(store.flushNow([&]() { return fresh; }));
+        releaseEvaluation.set_value();
+        EXPECT_EQ(staleWrite.wait_for(std::chrono::seconds(5)), std::future_status::ready)
+            << "stale snapshot write did not complete (deadlock?)";
+        EXPECT_TRUE(staleWrite.get());
+
+        PersistedState loaded;
+        std::string error;
+        ASSERT_TRUE(store.load(loaded, &error)) << error;
+        ASSERT_EQ(loaded.exchanges.size(), 1U);
+        EXPECT_EQ(loaded.exchanges[0].name, "fresh.exchange");
     }
     std::remove(path.c_str());
     std::remove((path + ".tmp").c_str());

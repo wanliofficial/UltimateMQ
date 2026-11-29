@@ -149,8 +149,28 @@ bool Store::flushNow(SnapshotFn fn) {
 
 bool Store::writeSnapshot(const SnapshotFn& fn) {
     if (!fn) return false;
+    // Take the ticket BEFORE evaluating: ticket order must follow the broker
+    // mutex order (both callers' fn serialises on it), not completion order -
+    // a snapshot whose evaluation is slow would otherwise draw a *newer*
+    // ticket than a flush that captured strictly later broker state.
+    const uint64_t ticket = nextSnapshotTicket.fetch_add(1, std::memory_order_relaxed);
+    // Evaluate the snapshot BEFORE taking writeMutex. The two callers have
+    // opposite lock postures: the background loop's fn (Broker::snapshotState)
+    // takes the broker mutex, while flushNow() callers already hold it and
+    // pass the *Locked variant. Taking writeMutex first inverted the order
+    // against Broker::flush (background: writeMutex -> broker mutex; flush:
+    // broker mutex -> writeMutex) and deadlocked tx.commit / publisher
+    // confirms against a due background write. With the fn evaluated first,
+    // no thread ever holds writeMutex while wanting the broker mutex.
+    const PersistedState state = fn();
     std::lock_guard<std::mutex> lock(writeMutex);
-    return writeLocked(fn());
+    // A snapshot whose ticket was drawn before an already-written newer one
+    // must not roll the file back (it would resurrect queues/messages the
+    // broker already dropped after this snapshot's evaluation started).
+    if (ticket <= writtenSnapshotTicket.load(std::memory_order_acquire)) return true;
+    if (!writeLocked(state)) return false;
+    writtenSnapshotTicket.store(ticket, std::memory_order_release);
+    return true;
 }
 
 bool Store::writeLocked(const PersistedState& state) {

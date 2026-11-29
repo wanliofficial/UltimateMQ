@@ -40,6 +40,13 @@ private:
     std::atomic<bool> running{false};
     std::thread thread;
     std::mutex writeMutex;
+    //! Monotonic tickets handed out when a snapshot is evaluated, and the
+    //! ticket of the last snapshot actually written. A writer whose state was
+    //! captured *before* another writer's must never overwrite it after losing
+    //! the writeMutex race: both evaluate fn() outside the mutex now, so the
+    //! ticket check is what keeps on-disk state monotonic.
+    std::atomic<uint64_t> nextSnapshotTicket{1};
+    std::atomic<uint64_t> writtenSnapshotTicket{0};
 };
 
 } // namespace AMQP
