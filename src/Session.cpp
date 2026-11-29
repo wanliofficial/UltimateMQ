@@ -322,11 +322,26 @@ ReasonCode Session::publish(uint16_t packetId, const Message &message, bool dupl
                 }
                 return ReasonCode::PACKET_IDENTIFIER_IN_USE;
             }
+            // Reserve the identifier BEFORE routing. Routing releases the
+            // deliveryMutex, and during a takeover the old connection's thread
+            // can be mid-publish while the new one publishes the same id: with
+            // a check-then-act gap both would pass the count above and the
+            // message would fan out twice, defeating exactly once (MQTT-4.3.3).
+            awaitingPubrel.insert(packetId);
         }
-        broker->publish(outgoing);
-        std::lock_guard<std::recursive_mutex> lock(deliveryMutex);
-        awaitingPubrel.insert(packetId);
-        notifyMutation();
+        try {
+            broker->publish(outgoing);
+        } catch (...) {
+            // The flow never started; do not strand the reservation, or the
+            // client's PUBLISH retries would be answered 0x91 forever.
+            std::lock_guard<std::recursive_mutex> lock(deliveryMutex);
+            awaitingPubrel.erase(packetId);
+            throw;
+        }
+        {
+            std::lock_guard<std::recursive_mutex> lock(deliveryMutex);
+            notifyMutation();
+        }
         return ReasonCode::SUCCESS;
     }
     broker->publish(outgoing);
@@ -972,7 +987,8 @@ void Session::flush() {
         // flush() returns and the local vector is destroyed.
         syncQueuedBytesLocked();
     }
-    for (const auto &delivery : deliveries) {
+    for (size_t index = 0; index < deliveries.size(); ++index) {
+        const auto &delivery = deliveries[index];
         // Skip messages that expired while queued offline: delivering a stale
         // message to a reconnecting client would violate MQTT-3.3.2-9.
         if (delivery.message.isExpired(std::chrono::steady_clock::now())) {
@@ -986,11 +1002,32 @@ void Session::flush() {
         }
         const bool sent = target->deliver(delivery.message, delivery.packetId, delivery.qos,
                                           delivery.subscriptionIdentifiers);
-        if (!sent && delivery.qos != QoS::QOS_0) {
-            // The client refused the packet (e.g. it exceeds its Maximum Packet
-            // Size, MQTT-3.1.2-24). Free the packet id and inflight slot now, or
-            // the un-acknowledgeable message would occupy the flow-control window
-            // forever and block every later QoS>0 delivery for this client.
+        if (sent) {
+            continue;
+        }
+        if (!target->readyForDeliveries()) {
+            // Transient: the connection is not in a deliverable state - e.g. a
+            // resumed session between prepareSession and CONNACK, or a
+            // connection racing its own teardown. A concurrent publish reaching
+            // this window used to permanently discard the whole queue,
+            // including a persistent session's restored offline buffer.
+            // Re-queue everything not yet attempted, in order, ahead of any
+            // message that arrived while the loop ran; they flush once the
+            // connection reaches CONNECTED (or on the next resume).
+            std::lock_guard<std::recursive_mutex> lock(deliveryMutex);
+            pendingDeliveries.insert(pendingDeliveries.begin(),
+                                     std::make_move_iterator(deliveries.begin() +
+                                                             static_cast<std::ptrdiff_t>(index)),
+                                     std::make_move_iterator(deliveries.end()));
+            syncQueuedBytesLocked();
+            return;
+        }
+        if (delivery.qos != QoS::QOS_0) {
+            // A connected client refused the packet: it exceeds its Maximum
+            // Packet Size (MQTT-3.1.2-24) and will never fit. Free the packet
+            // id and inflight slot now, or the un-acknowledgeable message would
+            // occupy the flow-control window forever and block every later
+            // QoS>0 delivery for this client.
             logDebug("session %s: delivery rejected, releasing packetId=%u", clientId.c_str(),
                      delivery.packetId);
             releaseInflight(delivery.packetId);

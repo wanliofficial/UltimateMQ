@@ -325,6 +325,12 @@ struct Gateway::Peer : public Client {
         return gateway->sendTo(address, encode(MsgType::PUBLISH, body));
     }
 
+    //! The UDP peer always exists while it is registered, so deliveries are
+    //! always attempted: a failed datagram (or an exhausted topic-id space)
+    //! drops the message exactly as before. Report true so Session::flush
+    //! never re-queues against a peer whose endpoint is already gone.
+    bool readyForDeliveries() const override { return true; }
+
     void sendPubrec(uint16_t packetId) override {
         std::vector<uint8_t> body;
         appendU16(body, packetId);
@@ -1077,11 +1083,20 @@ void Gateway::handleDisconnect(const sockaddr_in &addr, const Parsed &p) {
     if (peer->session) {
         if (peer->cleanSession) {
             peer->session->discard();
-        } else if (p.duration > 0) {
-            // A duration announces sleep mode: the session (and its offline
-            // buffer) is kept for that long, then expires like a session
-            // expiry interval.
-            peer->session->armExpiry(std::chrono::seconds(p.duration));
+        } else {
+            // Mirror the TCP graceful close: mark the session disconnected so
+            // delivery flushing, $SYS client counting and expiry sweeping all
+            // see the client as gone, while a persistent session keeps its
+            // offline buffer. (Leaving the session "connected" here used to
+            // strand it forever: it was never reaped, overcounted connected
+            // clients and kept flushing to the dead UDP address.)
+            peer->session->close(peer);
+            if (p.duration > 0) {
+                // A duration announces sleep mode (§5.3.15): the session (and
+                // its offline buffer) is kept for that long, then expires like
+                // a session expiry interval.
+                peer->session->armExpiry(std::chrono::seconds(p.duration));
+            }
         }
         peer->session.reset();
     }
