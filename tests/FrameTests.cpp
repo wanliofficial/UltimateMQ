@@ -674,8 +674,6 @@ TEST_F(FrameTest, ParseConnectPacketExposesInvalidFlagCombinations)
         };
         // A Will Flag needs the Will Topic/Message fields present.
         if (flags & 0x04) {
-            const char *topic = "w";
-            const char *msg = "m";
             payload.push_back(0x00); payload.push_back(0x01); payload.push_back('w');
             payload.push_back(0x00); payload.push_back(0x01); payload.push_back('m');
         }
@@ -1512,7 +1510,6 @@ TEST_F(FrameTest, ATruncatedMqtt311ConnectIsRejectedBeforeReadingPastTheBody)
 TEST_F(FrameTest, ATruncatedSubscribeIsRejectedBeforeReadingPastTheBody)
 {
     Frame mqtt5(Version::MQTT5);
-    auto parse = [&](size_t cut) { mqtt5.parseSubscribe(kFullSubscribe.data(), cut); };
     // A body that stops inside the packet identifier, the property length or the
     // filter is malformed. The one exception is a cut right after the property
     // section: there the payload is simply empty, which the parser reports as an

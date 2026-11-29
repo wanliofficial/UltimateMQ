@@ -21,7 +21,6 @@ constexpr uint16_t COMMAND_INVALID = 540;
 constexpr uint16_t NOT_IMPLEMENTED = 540;
 constexpr uint16_t ACCESS_REFUSED = 403;
 constexpr uint16_t NOT_FOUND = 404;
-constexpr uint16_t RESOURCE_LOCKED = 405;
 constexpr uint16_t PRECONDITION_FAILED = 406;
 constexpr uint16_t UNEXPECTED_FRAME = 505;
 constexpr uint16_t RESOURCE_ERROR = 506;
@@ -114,7 +113,7 @@ Connection::Connection(int socketFD, Broker* brokerHandle,
                        int writeTimeout, size_t maxMessageSize)
     : socket(socketFD), broker(brokerHandle), TLS(std::move(TLSContext)),
       transport(std::make_unique<MQTT::SecureTransport>(socket, TLS, writeTimeout)),
-      writeTimeoutMs(writeTimeout), maxMessageBytes(maxMessageSize),
+      maxMessageBytes(maxMessageSize),
       lastActivity(std::chrono::steady_clock::now()),
       lastWrite(std::chrono::steady_clock::now()) {}
 

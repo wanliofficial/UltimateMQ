@@ -352,7 +352,7 @@ struct PublishPacket : Packet {
     SubscriptionIdentifiers subscriptionIdentifiers;
     PublishPacket() : Packet(PacketType::PUBLISH), packetId(0) {};
     PublishPacket(const std::string& topic, const std::vector<uint8_t>& payload, QoS qos = QoS::QOS_0, bool retain = false, uint16_t packetId = 0)
-        : Packet(PacketType::PUBLISH), topicName(topic), payload(payload), qos(qos), retain(retain), packetId(packetId) {}
+        : Packet(PacketType::PUBLISH), topicName(topic), qos(qos), retain(retain), packetId(packetId), payload(payload) {}
     ~PublishPacket() = default;
     std::string toString() const override {
         return "Publish{topicName=" + topicName + ", qos=" + std::to_string(static_cast<int>(qos)) + ", packetId=" + std::to_string(packetId) + "}";

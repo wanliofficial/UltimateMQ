@@ -12,6 +12,7 @@
 #include <thread>
 #include <unistd.h>
 #include <cerrno>
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <vector>
 #include <functional>
@@ -111,10 +112,26 @@ struct EphemeralCertificate {
             }
             certPath = std::string(base) + "/cert.pem";
             keyPath = std::string(base) + "/key.pem";
-            certFile = fopen(certPath.c_str(), "wb");
-            keyFile = fopen(keyPath.c_str(), "wb");
+            // Create both files with 0600 from the start: an fopen("wb") file
+            // is world-readable under the default umask until a later chmod,
+            // leaving the private key exposed for a window. fdopen wraps the
+            // descriptor for the PEM writers, and fclose then closes the fd.
+            const int certFd = open(certPath.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0600);
+            const int keyFd = open(keyPath.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0600);
+            if (certFd < 0 || keyFd < 0) {
+                if (certFd >= 0) close(certFd);
+                if (keyFd >= 0) close(keyFd);
+                logError("QUIC cert: open failed: %s", std::strerror(errno));
+                break;
+            }
+            certFile = fdopen(certFd, "wb");
+            keyFile = fdopen(keyFd, "wb");
             if (!certFile || !keyFile) {
-                logError("QUIC cert: fopen failed");
+                if (certFile) fclose(certFile); else close(certFd);
+                if (keyFile) fclose(keyFile); else close(keyFd);
+                certFile = nullptr;
+                keyFile = nullptr;
+                logError("QUIC cert: fdopen failed");
                 break;
             }
             if (PEM_write_X509(certFile, x509) <= 0) {
@@ -130,8 +147,6 @@ struct EphemeralCertificate {
             fclose(keyFile);
             certFile = nullptr;
             keyFile = nullptr;
-            chmod(certPath.c_str(), 0600);
-            chmod(keyPath.c_str(), 0600);
             ok = true;
         } while (false);
         if (certFile) {

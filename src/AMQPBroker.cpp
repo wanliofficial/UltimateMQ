@@ -27,11 +27,11 @@ Broker::Broker(MQTT::Auth* authHandle, size_t maxQueuesValue,
                size_t maxMessageBytesValue, Store* persistence)
     : auth(authHandle), store(persistence), maxQueues(maxQueuesValue),
       maxMessageBytes(maxMessageBytesValue) {
-    exchanges.emplace("", Exchange{"", "direct", true, false, false, false});
-    exchanges.emplace("amq.direct", Exchange{"amq.direct", "direct", true, false, false, false});
-    exchanges.emplace("amq.fanout", Exchange{"amq.fanout", "fanout", true, false, false, false});
-    exchanges.emplace("amq.topic", Exchange{"amq.topic", "topic", true, false, false, false});
-    exchanges.emplace("amq.headers", Exchange{"amq.headers", "headers", true, false, false, false});
+    exchanges.emplace("", Exchange{"", "direct", true, false, false, false, {}});
+    exchanges.emplace("amq.direct", Exchange{"amq.direct", "direct", true, false, false, false, {}});
+    exchanges.emplace("amq.fanout", Exchange{"amq.fanout", "fanout", true, false, false, false, {}});
+    exchanges.emplace("amq.topic", Exchange{"amq.topic", "topic", true, false, false, false, {}});
+    exchanges.emplace("amq.headers", Exchange{"amq.headers", "headers", true, false, false, false, {}});
 }
 
 void Broker::markDirtyLocked() {
@@ -972,11 +972,11 @@ PersistedState Broker::snapshotStateLocked(const std::set<const Message*>* exclu
 void Broker::restoreState(const PersistedState& state) {
     std::lock_guard<std::mutex> lock(mutex);
     exchanges.clear();
-    exchanges.emplace("", Exchange{"", "direct", true, false, false, false});
-    exchanges.emplace("amq.direct", Exchange{"amq.direct", "direct", true, false, false, false});
-    exchanges.emplace("amq.fanout", Exchange{"amq.fanout", "fanout", true, false, false, false});
-    exchanges.emplace("amq.topic", Exchange{"amq.topic", "topic", true, false, false, false});
-    exchanges.emplace("amq.headers", Exchange{"amq.headers", "headers", true, false, false, false});
+    exchanges.emplace("", Exchange{"", "direct", true, false, false, false, {}});
+    exchanges.emplace("amq.direct", Exchange{"amq.direct", "direct", true, false, false, false, {}});
+    exchanges.emplace("amq.fanout", Exchange{"amq.fanout", "fanout", true, false, false, false, {}});
+    exchanges.emplace("amq.topic", Exchange{"amq.topic", "topic", true, false, false, false, {}});
+    exchanges.emplace("amq.headers", Exchange{"amq.headers", "headers", true, false, false, false, {}});
     queues.clear();
     bindings.clear();
     for (const auto& stored : state.exchanges) {
