@@ -48,6 +48,13 @@ int main() {
         const int connectPort = static_cast<int>(
             integer("FLOWMQ_KAFKA_CONNECT_PORT", 0, 0, 65535));
 
+        // auto.create.topics.enable (Kafka classic default: on). "0"/"false"
+        // turn auto-creation off, matching the repo's env-bool convention:
+        // any other value (or leaving the variable unset) keeps it enabled.
+        const char* autoCreate = setting("FLOWMQ_KAFKA_AUTO_CREATE_TOPICS");
+        const bool allowTopicAutoCreate =
+            std::strcmp(autoCreate, "0") != 0 && std::strcmp(autoCreate, "false") != 0;
+
         auto auth = std::make_unique<MQTT::Auth>();
         std::string error;
         const char* users = setting("FLOWMQ_PASSWORD_FILE");
@@ -74,7 +81,8 @@ int main() {
         Kafka::Server server(port, brokerID, setting("FLOWMQ_KAFKA_ADVERTISED_HOST", "localhost"),
                              advertisedPort, setting("FLOWMQ_KAFKA_STATE_FILE"),
                              maxMessageBytes, maxLogBytes, maxRequestBytes, maxConnections,
-                             writeTimeoutMs, TLS, std::move(auth), connectPort);
+                             writeTimeoutMs, TLS, std::move(auth), connectPort,
+                             allowTopicAutoCreate);
         server.run();
     } catch (const std::exception& error) {
         std::cerr << "Error: " << error.what() << '\n';

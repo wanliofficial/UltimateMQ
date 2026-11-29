@@ -477,8 +477,39 @@ TEST(KafkaBrokerTest, OffsetDeletionAndDedicatedGroupACL) {
     EXPECT_EQ(broker.describeGroups({"workers"}, "intruder").at(0).error,
               Error::GROUP_AUTHORIZATION_FAILED);
     broker.commitOffset("workers", -1, "", "events", 0, -1, "consumer");
-    EXPECT_EQ(broker.fetchOffsets("workers", {{"events", 0}}, "consumer").at({"events", 0}).offset, 0);
+    // A tombstoned (or never-committed) partition reports offset = -1 with
+    // error NONE so the consumer applies its own auto.offset.reset policy;
+    // substituting logStartOffset would present "earliest" as a real commit.
+    EXPECT_EQ(broker.fetchOffsets("workers", {{"events", 0}}, "consumer").at({"events", 0}).offset,
+              -1);
     std::remove(aclPath.c_str());
+}
+
+TEST(KafkaBrokerTest, TopicAutoCreateKnob) {
+    // Default: auto-create on, the historical behaviour of this broker and
+    // Apache Kafka's classic auto.create.topics.enable default.
+    Broker defaultBroker;
+    std::vector<ProducedRecord> records(1);
+    records[0].value = std::vector<uint8_t>{'x'};
+    records[0].timestamp = 1;
+    EXPECT_EQ(defaultBroker.produce("fresh.topic", 0, records, 1, "").error, Error::NONE);
+    EXPECT_FALSE(defaultBroker.partitions("fresh.topic").empty());
+
+    // With the knob off, Produce and Metadata both answer
+    // UNKNOWN_TOPIC_OR_PARTITION instead of creating the topic.
+    Broker strict(nullptr, 1, {}, 1024 * 1024, 1024LL * 1024 * 1024, "localhost", 9092, false);
+    EXPECT_EQ(strict.produce("fresh.topic", 0, records, 1, "").error,
+              Error::UNKNOWN_TOPIC_OR_PARTITION);
+    EXPECT_EQ(strict.topics({"fresh.topic"}, true, "", false).at(0).error,
+              Error::UNKNOWN_TOPIC_OR_PARTITION);
+    EXPECT_TRUE(strict.partitions("fresh.topic").empty());
+
+    // Explicit creation (CreateTopics / the state file) still works with the
+    // knob off: only *implicit* creation is gated.
+    Broker explicitBroker(nullptr, 1, {}, 1024 * 1024, 1024LL * 1024 * 1024,
+                          "localhost", 9092, false);
+    explicitBroker.createTopic("managed", 1, 1, {}, "");
+    EXPECT_EQ(explicitBroker.produce("managed", 0, records, 1, "").error, Error::NONE);
 }
 
 TEST(KafkaBrokerTest, EmptyOffsetFetchChecksTopicACL) {

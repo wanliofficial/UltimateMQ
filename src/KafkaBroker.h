@@ -131,7 +131,8 @@ public:
                     std::string stateFile = {}, size_t maxMessageBytes = 1024 * 1024,
                     size_t maxLogBytes = 1024LL * 1024 * 1024,
                     const std::string& advertisedHost = "localhost",
-                    uint16_t advertisedPort = 9092);
+                    uint16_t advertisedPort = 9092,
+                    bool allowTopicAutoCreate = true);
 
     int32_t brokerID() const { return id; }
     const std::string& advertisedHost() const { return host; }
@@ -269,6 +270,12 @@ private:
     size_t maxLogSize;
     std::string host;
     uint16_t port;
+    //! auto.create.topics.enable: whether an unknown topic name is created on
+    //! the fly by Produce/Metadata. On by default (matching the historical
+    //! behaviour of this broker and Apache Kafka's classic default); setting
+    //! FLOWMQ_KAFKA_AUTO_CREATE_TOPICS=0 makes both requests answer
+    //! UNKNOWN_TOPIC_OR_PARTITION for unknown topics instead.
+    bool allowTopicAutoCreate;
     mutable std::mutex mutex;
     std::condition_variable groupChanged;
     std::map<std::string, Topic> topicMap;

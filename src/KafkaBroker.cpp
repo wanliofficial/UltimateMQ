@@ -145,10 +145,12 @@ std::vector<uint8_t> emptyAssignment() {
 
 Broker::Broker(MQTT::Auth* auth, int32_t brokerID, std::string stateFile,
                size_t maxMessageBytes, size_t maxLogBytes,
-               const std::string& advertisedHost, uint16_t advertisedPort)
+               const std::string& advertisedHost, uint16_t advertisedPort,
+               bool allowTopicAutoCreate)
     : auth(auth), id(brokerID), stateFile(std::move(stateFile)),
       maxMessageSize(std::max<size_t>(maxMessageBytes, 1)),
-      maxLogSize(std::max<size_t>(maxLogBytes, 1)), host(advertisedHost), port(advertisedPort) {}
+      maxLogSize(std::max<size_t>(maxLogBytes, 1)), host(advertisedHost), port(advertisedPort),
+      allowTopicAutoCreate(allowTopicAutoCreate) {}
 
 void Broker::checkWritePermission(const std::string& topic, const std::string& username) const {
     if (auth && auth->isForbidden(username, topic, true)) {
@@ -318,8 +320,9 @@ std::vector<TopicMetadata> Broker::topics(const std::vector<std::string>& reques
     }
     for (const std::string& name : requested) {
         auto found = topicMap.find(name);
-        if (found == topicMap.end() && allowAutoCreate && validTopicName(name) &&
-            topicMap.size() < MAX_TOPICS && (!auth || !auth->isForbidden(username, name, true))) {
+        if (found == topicMap.end() && allowAutoCreate && allowTopicAutoCreate &&
+            validTopicName(name) && topicMap.size() < MAX_TOPICS &&
+            (!auth || !auth->isForbidden(username, name, true))) {
             Topic topic;
             topic.name = name;
             topic.partitions[0];
@@ -355,7 +358,10 @@ Broker::Topic& Broker::requireTopic(const std::string& name, const std::string& 
     else checkReadPermission(name, username);
     auto found = topicMap.find(name);
     if (found == topicMap.end()) {
-        if (write && validTopicName(name) && topicMap.size() < MAX_TOPICS) {
+        // auto.create.topics.enable: gated by allowTopicAutoCreate (see the
+        // member comment). With the knob off, Produce to an unknown topic
+        // answers UNKNOWN_TOPIC_OR_PARTITION instead of creating it.
+        if (write && allowTopicAutoCreate && validTopicName(name) && topicMap.size() < MAX_TOPICS) {
             Topic topic;
             topic.name = name;
             topic.partitions[0];
@@ -998,7 +1004,11 @@ Broker::fetchOffsets(const std::string& group,
                 auto committed = groupFound->second.offsets.find(partition);
                 if (committed != groupFound->second.offsets.end()) offset = committed->second;
             }
-            if (offset < 0) offset = topic->second.partitions.at(partition.second).logStartOffset;
+            // A partition with no committed offset (none was ever stored, or a
+            // -1 tombstone was committed) reports offset = -1 with error NONE:
+            // the consumer then applies its own auto.offset.reset policy.
+            // Substituting logStartOffset here would present "earliest" as a
+            // real committed position and defeat auto.offset.reset=latest.
             result[partition] = {offset, -1, Error::NONE};
         } catch (const BrokerError& error) {
             result[partition] = {-1, -1, error.code};

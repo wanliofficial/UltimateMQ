@@ -50,6 +50,31 @@ TEST(KafkaWireTest, VarintsUseZigZagEncoding) {
     EXPECT_EQ(reader.readVarint(), std::numeric_limits<int32_t>::max());
 }
 
+TEST(KafkaWireTest, VarlongRoundTripsFullRangeAndRejectsOverlong) {
+    Writer writer;
+    writer.writeVarlong(0);
+    writer.writeVarlong(-1);
+    writer.writeVarlong(1);
+    writer.writeVarlong(std::numeric_limits<int64_t>::min());
+    writer.writeVarlong(std::numeric_limits<int64_t>::max());
+    writer.writeVarlong(5000000000LL); // beyond int32, the timestampDelta case
+
+    Reader reader(writer.finish());
+    EXPECT_EQ(reader.readVarlong(), 0);
+    EXPECT_EQ(reader.readVarlong(), -1);
+    EXPECT_EQ(reader.readVarlong(), 1);
+    EXPECT_EQ(reader.readVarlong(), std::numeric_limits<int64_t>::min());
+    EXPECT_EQ(reader.readVarlong(), std::numeric_limits<int64_t>::max());
+    EXPECT_EQ(reader.readVarlong(), 5000000000LL);
+    EXPECT_EQ(reader.remaining(), 0);
+
+    // A varlong occupies at most 10 bytes: an 11th continuation byte is
+    // malformed, not a wrapped value.
+    const std::vector<uint8_t> overlong(11, 0x80);
+    Reader malformed(overlong);
+    EXPECT_THROW(malformed.readVarlong(), ProtocolError);
+}
+
 TEST(KafkaWireTest, CRC32CMatchesKnownVector) {
     const std::vector<uint8_t> bytes = {'1', '2', '3', '4', '5', '6', '7', '8', '9'};
     EXPECT_EQ(crc32c(bytes), 0xE3069283U);

@@ -207,12 +207,14 @@ def free_port():
     return port
 
 
-def launch(binary, port, connect_port, state):
+def launch(binary, port, connect_port, state, extra_env=None):
     env = os.environ.copy()
     env.update(FLOWMQ_KAFKA_PORT=str(port),
                FLOWMQ_KAFKA_ADVERTISED_HOST="127.0.0.1",
                FLOWMQ_KAFKA_STATE_FILE=state,
                FLOWMQ_KAFKA_CONNECT_PORT=str(connect_port))
+    if extra_env:
+        env.update(extra_env)
     process = subprocess.Popen([binary], env=env, stdout=subprocess.DEVNULL)
     wait_ready(process, port)
     return process
@@ -241,6 +243,42 @@ def check_connect(port):
     assert response.status == 204
     response.read()
     connection.close()
+
+
+def run_autocreate_off(binary):
+    # FLOWMQ_KAFKA_AUTO_CREATE_TOPICS=0: Produce and Metadata must answer
+    # UNKNOWN_TOPIC_OR_PARTITION (6) for an unknown topic instead of creating
+    # it on the fly; only explicit CreateTopics may add topics.
+    port = free_port()
+    connect_port = free_port()
+    with tempfile.TemporaryDirectory(prefix="flowmq-kafka-noautocreate-") as directory:
+        state = os.path.join(directory, "state")
+        process = launch(binary, port, connect_port, state,
+                         {"FLOWMQ_KAFKA_AUTO_CREATE_TOPICS": "0"})
+        try:
+            client = Kafka(port)
+            record = legacy_record(b"no-create")
+            produce = client.request(0, 1, i16(1) + i32(5000) + i32(1) +
+                                     string("absent") + i32(1) + i32(0) +
+                                     i32(len(record)) + record)
+            assert produce.i32() == 1 and produce.string() == "absent"
+            assert produce.array() == 1 and produce.i32() == 0
+            assert produce.i16() == 6, \
+                "produce to an unknown topic must answer UNKNOWN_TOPIC_OR_PARTITION"
+            assert produce.i64() == -1 and produce.i32() == 0
+            produce.done()
+
+            metadata = client.request(3, 0, i32(1) + string("absent"))
+            assert metadata.i32() == 1 and metadata.string() == "127.0.0.1"
+            assert metadata.i32() == port
+            assert metadata.array() == 1 and metadata.i16() == 6
+            assert metadata.string() == "absent" and metadata.array() == 0
+            metadata.done()
+            client.close()
+        finally:
+            process.terminate()
+            process.wait(timeout=5)
+            assert process.returncode == 0
 
 
 def run(binary, port):
@@ -353,6 +391,37 @@ def run(binary, port):
             assert produce_v3.i64() == -1 and produce_v3.i32() == 0
             produce_v3.done()
 
+            # Metadata v0 has no null marker for the Topics array: an *empty*
+            # array means "metadata for all topics" (the librdkafka-era form),
+            # not "no topics".
+            metadata_empty = client.request(3, 0, i32(0))
+            assert metadata_empty.i32() == 1 and metadata_empty.string() == "127.0.0.1"
+            assert metadata_empty.i32() == port
+            names = set()
+            for _ in range(metadata_empty.array()):
+                assert metadata_empty.i16() == 0
+                names.add(metadata_empty.string())
+                for _ in range(metadata_empty.array()):
+                    assert metadata_empty.i16() == 0
+                    assert metadata_empty.i32() == 0 and metadata_empty.i32() == 1
+                    assert metadata_empty.array() == 1 and metadata_empty.i32() == 1
+                    assert metadata_empty.array() == 1 and metadata_empty.i32() == 1
+            assert "events" in names, \
+                "v0 empty topics array must return all topics, got %r" % names
+            metadata_empty.done()
+
+            # OffsetFetch for a partition with no committed offset must report
+            # offset = -1 (the consumer then applies its own auto.offset.reset
+            # policy), not a logStartOffset masquerading as a real commit.
+            fetch_offsets = client.request(9, 0, string("probe-group") + i32(1) +
+                                           string("events") + i32(1) + i32(0))
+            assert fetch_offsets.array() == 1 and fetch_offsets.string() == "events"
+            assert fetch_offsets.array() == 1 and fetch_offsets.i32() == 0
+            assert fetch_offsets.i64() == -1, fetch_offsets.data.hex()
+            fetch_offsets.string(nullable=True)
+            assert fetch_offsets.i16() == 0
+            fetch_offsets.done()
+
             alter_body = (uvarint(2) + compact_string("events") + uvarint(2) +
                           i32(0) + i32(1) + uvarint(2) + i32(1) +
                           uvarint(0) + uvarint(0) + i32(5000) + uvarint(0))
@@ -399,6 +468,8 @@ def run(binary, port):
             process.terminate()
             process.wait(timeout=5)
             assert process.returncode == 0
+
+        run_autocreate_off(binary)
     print("Kafka wire probe passed")
 
 

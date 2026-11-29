@@ -135,6 +135,35 @@ deployments only (a broker with `FLOWMQ_PASSWORD_FILE` refuses SN connects);
 predefined topic ids come from `FLOWMQ_MQTT_SN_PREDEFINED_TOPICS`
 (`id=topic` pairs, comma separated).
 
+#### Kafka (`flowmq_kafka`)
+
+Kafka is served by a separate single-node broker binary (`flowmq_kafka`),
+configured through its own environment variables: `FLOWMQ_KAFKA_PORT`
+(default 9092), `FLOWMQ_KAFKA_BROKER_ID`, `FLOWMQ_KAFKA_ADVERTISED_HOST` /
+`FLOWMQ_KAFKA_ADVERTISED_PORT`, `FLOWMQ_KAFKA_STATE_FILE` (snapshot
+persistence with fsync-failure rollback), `FLOWMQ_KAFKA_MAX_MESSAGE_BYTES`,
+`FLOWMQ_KAFKA_MAX_LOG_BYTES`, `FLOWMQ_KAFKA_MAX_REQUEST_BYTES`,
+`FLOWMQ_KAFKA_MAX_CONNECTIONS`, `FLOWMQ_KAFKA_WRITE_TIMEOUT_MS`,
+`FLOWMQ_KAFKA_CONNECT_PORT` (an optional Kafka Connect-compatible REST
+endpoint). It reuses `FLOWMQ_TLS_CERT`/`FLOWMQ_TLS_KEY`/`FLOWMQ_TLS_CA` and
+the `FLOWMQ_PASSWORD_FILE`/`FLOWMQ_ACL_FILE` identity model; Kafka ACL
+operations require the password file to be configured.
+
+Supported: Produce (v0-v3, legacy message sets and v2 record batches),
+Fetch (v0-v4) with long polling, ListOffsets, OffsetCommit/OffsetFetch,
+Metadata (v0-v2), ApiVersions (v0-v2 and the v4 compact form), FindCoordinator,
+the consumer-group handshake (JoinGroup/SyncGroup/Heartbeat/LeaveGroup/
+DescribeGroups), CreateTopics/DeleteTopics/ElectLeaders, the transactional
+producer APIs (InitProducerID/AddPartitionsToTxn/AddOffsetsToTxn/
+TxnOffsetCommit/EndTxn/WriteTxnMarkers) and SASL/PLAIN.
+
+Topic auto-creation follows `auto.create.topics.enable` semantics:
+`FLOWMQ_KAFKA_AUTO_CREATE_TOPICS` defaults to on, so an unknown (valid) topic
+name is created on the fly by Produce and Metadata, matching this broker's
+historical behaviour and Apache Kafka's classic default. Setting the variable
+to `0` or `false` refuses both with `UNKNOWN_TOPIC_OR_PARTITION` instead;
+explicitly created topics (CreateTopics or the state file) are unaffected.
+
 #### MQTT over QUIC (`FLOWMQ_QUIC_PORT`)
 
 Built only when libmsquic is found at configure time (otherwise the feature is
