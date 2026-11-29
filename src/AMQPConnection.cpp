@@ -1015,8 +1015,13 @@ void Connection::handleBasic(const Method& method, uint16_t channel) {
     case 120: {
         uint64_t tag = reader.u64();
         uint8_t flags = packedBits(reader, 2, "basic.nack");
-        bool multiple = flag(flags, 1);
-        bool requeue = flag(flags, 0);
+        // 0-9-1 field order for basic.nack is (delivery-tag, multiple,
+        // requeue): bit 0 is `multiple`, bit 1 is `requeue` (the same packing
+        // every mainstream client codec - pika's spec.py included - writes).
+        // Reading them the other way round turned "drop this range" into
+        // "requeue one message" and vice versa.
+        bool multiple = flag(flags, 0);
+        bool requeue = flag(flags, 1);
         reader.requireEnd();
         handleAcknowledgement(channel, tag, multiple, requeue);
         return;
