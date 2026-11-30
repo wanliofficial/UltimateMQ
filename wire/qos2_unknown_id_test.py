@@ -1,21 +1,21 @@
 #!/usr/bin/env python3
-"""MQTT 4.3.3-5: a QoS 2 PUBREL/PUBREC for an identifier that never started a
-flow is answered with PACKET_IDENTIFIER_NOT_FOUND (0x92), not silently accepted.
+"""MQTT-4.3.3-5 and the QoS acknowledgement state machine: unknown or
+wrong-phase acknowledgements must not consume an unrelated inflight delivery.
 
-The QoS 2 four-way handshake pairs each PUBREL with the PUBREC the broker sent,
-and each PUBCOMP with the PUBREL it sent. A client that sends a PUBREL (or a
-PUBCOMP) for an identifier the broker never associated with an outstanding QoS 2
-delivery -- a stale retransmit after a restart, a duplicated datagram, or a
-plain bug -- must not be told the flow completed. MQTT-4.3.3-5 expects the broker
-to report PACKET_IDENTIFIER_NOT_FOUND (0x92) for such an unrecognised identifier
-rather than answering SUCCESS as if a real flow had been there.
+A PUBREL/PUBREC for an identifier that never started a QoS 2 flow is answered
+with PACKET_IDENTIFIER_NOT_FOUND (0x92). A PUBACK belongs to QoS 1, a PUBREC to
+the first leg of QoS 2, and a PUBCOMP to the PUBREL/PUBCOMP leg only
+(MQTT-3.4.2, MQTT-3.5.2, MQTT-3.7.2, MQTT-4.3.2-3, MQTT-4.3.3-3/-5).
+Sending one in the wrong state must leave the real delivery outstanding.
 
-Two directions are pinned:
+Pinned over a real connection:
 
-  * an inbound PUBREL with no matching awaiting-PUBREL slot -> PUBCOMP carrying
-    0x92 (Connection::handlePubrel -> Session::pubrel);
-  * an inbound PUBREC for an id that is not an outstanding inflight delivery ->
-    PUBREL carrying 0x92 (Connection::handlePubrec -> Session::pubrec).
+  * unknown PUBREL -> PUBCOMP 0x92; unknown PUBREC -> PUBREL 0x92;
+  * PUBACK for QoS 2 leaves the PUBLISH awaiting PUBREC;
+  * PUBREC for QoS 1 leaves the PUBLISH awaiting PUBACK;
+  * PUBCOMP for QoS 1 does not complete it, proven by DUP retransmission after
+    reconnecting the persistent session;
+  * control: a real QoS 2 flow still completes with SUCCESS.
 
 On MQTT 5 the broker serialises a non-SUCCESS reason as
 Packet Id (2) + Reason Code (1) + Property Length (1) = Remaining Length 4, so
@@ -38,9 +38,12 @@ BIN = sys.argv[1]
 PORT = [int(sys.argv[2])]
 
 PUBLISH_QOS2 = 0x34   # PUBLISH, QoS 2 (0x30 | (2 << 1))
+PUBACK = 0x40
 PUBREC = 0x50
 PUBREL = 0x62         # PUBREL, reserved bits 0010 (0x40 | 0x02)
 PUBCOMP = 0x70
+
+PROP_SESSION_EXPIRY_INTERVAL = 0x11
 
 REASON_SUCCESS = 0x00
 REASON_PACKET_ID_NOT_FOUND = 0x92
@@ -64,14 +67,22 @@ def utf8(x):
     return struct.pack("!H", len(x)) + x
 
 
-def connect(cid):
-    body = utf8("MQTT") + bytes([5, 0x02]) + struct.pack("!H", 60) + enc_len(0) + utf8(cid)
+def connect(cid, clean_start=True, session_expiry=None):
+    props = b""
+    if session_expiry is not None:
+        props = bytes([PROP_SESSION_EXPIRY_INTERVAL]) + struct.pack("!I", session_expiry)
+    body = (utf8("MQTT") + bytes([5, 0x02 if clean_start else 0x00]) +
+            struct.pack("!H", 60) + enc_len(len(props)) + props + utf8(cid))
     return bytes([0x10]) + enc_len(len(body)) + body
 
 
 def subscribe(pid, filt, qos=2):
     body = struct.pack("!H", pid) + enc_len(0) + utf8(filt) + bytes([qos])
     return bytes([0x82]) + enc_len(len(body)) + body
+
+
+def puback(pid):
+    return bytes([PUBACK]) + enc_len(2) + struct.pack("!H", pid)
 
 
 def pubrec(pid, reason=REASON_SUCCESS):
@@ -88,6 +99,19 @@ def pubrel(pid):
 
 def pubcomp(pid):
     return bytes([PUBCOMP]) + enc_len(2) + struct.pack("!H", pid)
+
+
+def publish(pid, topic, payload, qos):
+    body = utf8(topic) + struct.pack("!H", pid) + enc_len(0) + payload
+    return bytes([0x30 | (qos << 1)]) + enc_len(len(body)) + body
+
+
+def expect_no_packet(sock, timeout=0.35):
+    try:
+        packet = read_packet(sock, timeout)
+    except socket.timeout:
+        return
+    raise AssertionError("unexpected response to wrong-phase ACK: %r" % (packet,))
 
 
 def recv_exact(sock, n):
@@ -217,6 +241,120 @@ def case_unknown_pubrec_answers_pubrel_not_found():
         stop(proc, workdir)
 
 
+def case_puback_does_not_complete_qos2():
+    """PUBACK is QoS 1 only; a QoS 2 PUBLISH must still accept PUBREC."""
+    proc, port, workdir = start()
+    pub = socket.create_connection((HOST, port), timeout=5)
+    sub = socket.create_connection((HOST, port), timeout=5)
+    try:
+        pub.sendall(connect("ack-q2-pub"))
+        assert read_packet(pub)[0] & 0xF0 == 0x20, "no CONNACK for publisher"
+        sub.sendall(connect("ack-q2-sub"))
+        assert read_packet(sub)[0] & 0xF0 == 0x20, "no CONNACK for subscriber"
+        sub.sendall(subscribe(1, "ack/q2", qos=2))
+        assert read_packet(sub)[0] & 0xF0 == 0x90, "no SUBACK"
+
+        pub.sendall(publish(0x31, "ack/q2", b"qos2", qos=2))
+        assert read_packet(pub)[0] == PUBREC, "no PUBREC for publisher"
+        h, body = read_packet(sub)
+        assert h == PUBLISH_QOS2, "expected QoS 2 PUBLISH, got 0x%02X" % h
+        _, pid, payload = _parse_publish(body)
+        assert payload == b"qos2", "payload altered"
+
+        sub.sendall(puback(pid))
+        expect_no_packet(sub)
+        sub.sendall(pubrec(pid))
+        h, body = read_packet(sub)
+        assert h == PUBREL, "PUBACK consumed the QoS 2 PUBREC state"
+        reason = body[2] if len(body) > 2 else REASON_SUCCESS
+        assert reason == REASON_SUCCESS, "real QoS 2 flow got PUBREL 0x%02X" % reason
+        sub.sendall(pubcomp(pid))
+        return "PUBACK left QoS 2 outstanding; PUBREC/PUBREL/PUBCOMP still succeeds"
+    finally:
+        pub.close()
+        sub.close()
+        stop(proc, workdir)
+
+
+def case_pubrec_does_not_consume_qos1():
+    """PUBREC for QoS 1 reports an unknown id and leaves it awaiting PUBACK."""
+    proc, port, workdir = start()
+    pub = socket.create_connection((HOST, port), timeout=5)
+    sub = socket.create_connection((HOST, port), timeout=5)
+    try:
+        pub.sendall(connect("ack-q1-pub"))
+        assert read_packet(pub)[0] & 0xF0 == 0x20, "no CONNACK for publisher"
+        sub.sendall(connect("ack-q1-sub"))
+        assert read_packet(sub)[0] & 0xF0 == 0x20, "no CONNACK for subscriber"
+        sub.sendall(subscribe(1, "ack/q1", qos=1))
+        assert read_packet(sub)[0] & 0xF0 == 0x90, "no SUBACK"
+
+        pub.sendall(publish(0x41, "ack/q1", b"first", qos=1))
+        assert read_packet(pub)[0] == PUBACK, "no PUBACK for publisher"
+        h, body = read_packet(sub)
+        assert h == 0x32, "expected QoS 1 PUBLISH, got 0x%02X" % h
+        _, pid, _ = _parse_publish(body)
+
+        sub.sendall(pubrec(pid))
+        h, body = read_packet(sub)
+        assert h == PUBREL, "expected PUBREL/PACKET_IDENTIFIER_NOT_FOUND"
+        reason = body[2] if len(body) > 2 else REASON_SUCCESS
+        assert reason == REASON_PACKET_ID_NOT_FOUND, (
+            "PUBREC must not accept a QoS 1 delivery, got 0x%02X" % reason)
+        sub.sendall(puback(pid))
+
+        pub.sendall(publish(0x42, "ack/q1", b"second", qos=1))
+        assert read_packet(pub)[0] == PUBACK, "no PUBACK for second publish"
+        h, body = read_packet(sub)
+        assert h == 0x32, "connection did not remain usable after wrong PUBREC"
+        _, _, payload = _parse_publish(body)
+        assert payload == b"second", "wrong PUBREC disturbed later delivery"
+        return "PUBREC returned 0x92 for QoS 1; the real PUBACK and later delivery succeeded"
+    finally:
+        pub.close()
+        sub.close()
+        stop(proc, workdir)
+
+
+def case_pubcomp_does_not_complete_qos1_across_resume():
+    """A wrong PUBCOMP must not erase a persistent QoS 1 delivery."""
+    proc, port, workdir = start()
+    pub = socket.create_connection((HOST, port), timeout=5)
+    sub = socket.create_connection((HOST, port), timeout=5)
+    try:
+        pub.sendall(connect("ack-q1-resume-pub"))
+        assert read_packet(pub)[0] & 0xF0 == 0x20, "no CONNACK for publisher"
+        sub.sendall(connect("ack-q1-resume-sub", session_expiry=3600))
+        connack = read_packet(sub)
+        assert connack[0] & 0xF0 == 0x20, "no CONNACK for subscriber"
+        sub.sendall(subscribe(1, "ack/resume", qos=1))
+        assert read_packet(sub)[0] & 0xF0 == 0x90, "no SUBACK"
+
+        pub.sendall(publish(0x51, "ack/resume", b"persistent", qos=1))
+        assert read_packet(pub)[0] == PUBACK, "no PUBACK for publisher"
+        h, body = read_packet(sub)
+        assert h == 0x32, "expected QoS 1 PUBLISH, got 0x%02X" % h
+        _, pid, _ = _parse_publish(body)
+        sub.sendall(pubcomp(pid))
+        expect_no_packet(sub)
+        sub.close()
+
+        sub = socket.create_connection((HOST, port), timeout=5)
+        sub.sendall(connect("ack-q1-resume-sub", clean_start=False, session_expiry=3600))
+        h, body = read_packet(sub)
+        assert h & 0xF0 == 0x20 and body[0] & 1, "persistent session was not resumed"
+        h, body = read_packet(sub)
+        assert h == 0x3A, "wrong PUBCOMP erased the QoS 1 retransmission"
+        topic, retransmitted_id, payload = _parse_publish(body)
+        assert topic == "ack/resume" and retransmitted_id == pid and payload == b"persistent"
+        sub.sendall(puback(pid))
+        return "wrong PUBCOMP preserved the QoS 1 delivery across reconnect"
+    finally:
+        pub.close()
+        sub.close()
+        stop(proc, workdir)
+
+
 def case_known_flow_still_completes():
     """Control: once a QoS 2 PUBLISH really starts a flow, its PUBREL gets
     PUBCOMP/SUCCESS, so the 0x92 path is not simply taken for every PUBREL."""
@@ -284,6 +422,12 @@ case("MQTT 4.3.3-5: a PUBREL for an identifier that started no QoS 2 flow is ans
      case_unknown_pubrel_answers_pubcomp_not_found)
 case("MQTT 4.3.3-5: a PUBREC for an id that is not an outstanding delivery is answered PUBREL 0x92 (PACKET_IDENTIFIER_NOT_FOUND)",
      case_unknown_pubrec_answers_pubrel_not_found)
+case("MQTT-4.3.2-3 / MQTT-4.3.3-3: PUBACK does not complete a QoS 2 delivery",
+     case_puback_does_not_complete_qos2)
+case("MQTT-4.3.2-3 / MQTT-4.3.3-8: PUBREC does not consume a QoS 1 delivery",
+     case_pubrec_does_not_consume_qos1)
+case("MQTT-3.7.2 / MQTT-4.3.2-3: PUBCOMP does not complete a QoS 1 delivery across resume",
+     case_pubcomp_does_not_complete_qos1_across_resume)
 case("MQTT 4.3.3-5 (control): a PUBREL completing a real QoS 2 flow is still answered PUBCOMP/SUCCESS",
      case_known_flow_still_completes)
 

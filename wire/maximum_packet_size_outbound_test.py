@@ -18,6 +18,9 @@ delivery releases its inflight slot). Pinned here on the live path:
     (a 200-byte payload), while it IS still sent a small one on the same
     connection -- so the drop is size-specific and the connection stays healthy,
     not torn down;
+  * with Receive Maximum = 1, rejecting an oversized queued QoS 1 head delivery
+    releases the slot and sends the blocked small PUBLISH in the same reconnect
+    flush (MQTT-3.1.2-24 / MQTT-4.9.0-2);
   * control: a subscriber that declares no Maximum Packet Size receives the same
     large PUBLISH intact.
 
@@ -38,6 +41,8 @@ BIN = sys.argv[1]
 PORT = [int(sys.argv[2])]
 
 PROP_MAXIMUM_PACKET_SIZE = 0x27
+PROP_SESSION_EXPIRY_INTERVAL = 0x11
+PROP_RECEIVE_MAXIMUM = 0x21
 
 
 def vbi(value):
@@ -58,11 +63,17 @@ def utf8(x):
     return struct.pack("!H", len(x)) + x
 
 
-def connect(cid, max_packet_size=None):
+def connect(cid, max_packet_size=None, clean_start=True, session_expiry=None,
+            receive_maximum=None):
     props = b""
+    if session_expiry is not None:
+        props += bytes([PROP_SESSION_EXPIRY_INTERVAL]) + struct.pack("!I", session_expiry)
+    if receive_maximum is not None:
+        props += bytes([PROP_RECEIVE_MAXIMUM]) + struct.pack("!H", receive_maximum)
     if max_packet_size is not None:
-        props = bytes([PROP_MAXIMUM_PACKET_SIZE]) + struct.pack("!I", max_packet_size)
-    body = utf8("MQTT") + bytes([5, 0x02]) + struct.pack("!H", 60) + vbi(len(props)) + props + utf8(cid)
+        props += bytes([PROP_MAXIMUM_PACKET_SIZE]) + struct.pack("!I", max_packet_size)
+    body = (utf8("MQTT") + bytes([5, 0x02 if clean_start else 0x00]) +
+            struct.pack("!H", 60) + vbi(len(props)) + props + utf8(cid))
     return bytes([0x10]) + vbi(len(body)) + body
 
 
@@ -74,6 +85,19 @@ def subscribe(pid, filt, qos=0):
 def publish_qos0(topic, payload):
     body = utf8(topic) + b"\x00" + payload
     return bytes([0x30]) + vbi(len(body)) + body
+
+
+def publish_qos1(pid, topic, payload):
+    body = utf8(topic) + struct.pack("!H", pid) + b"\x00" + payload
+    return bytes([0x32]) + vbi(len(body)) + body
+
+
+def disconnect():
+    return bytes([0xE0, 0x00])
+
+
+def puback(pid):
+    return bytes([0x40]) + vbi(2) + struct.pack("!H", pid)
 
 
 def read_packet(sock, timeout=3.0):
@@ -107,9 +131,11 @@ def _recv_exact(sock, n):
     return buf
 
 
-def parse_publish_payload(body):
+def parse_publish_payload(body, qos=0):
     tlen = struct.unpack("!H", body[0:2])[0]
     off = 2 + tlen
+    if qos > 0:
+        off += 2
     plen = 0
     mult = 1
     while True:
@@ -214,6 +240,49 @@ def case_oversized_dropped_small_delivered():
         pass
 
 
+def case_rejected_head_releases_receive_maximum_slot():
+    """An oversized head delivery must not strand the blocked small one."""
+    proc, port, workdir = start()
+    sub = socket.create_connection((HOST, port), timeout=5)
+    pub = socket.create_connection((HOST, port), timeout=5)
+    try:
+        sub.sendall(connect("mps-window-sub", session_expiry=3600))
+        assert read_packet(sub)[0] & 0xF0 == 0x20, "no CONNACK for subscriber"
+        sub.sendall(subscribe(1, "mpsw/t", qos=1))
+        assert read_packet(sub)[0] & 0xF0 == 0x90, "no SUBACK"
+        sub.sendall(disconnect())
+        sub.settimeout(3)
+        assert sub.recv(1) == b"", "broker did not close the graceful DISCONNECT"
+        sub.close()
+
+        pub.sendall(connect("mps-window-pub"))
+        assert read_packet(pub)[0] & 0xF0 == 0x20, "no CONNACK for publisher"
+        pub.sendall(publish_qos1(1, "mpsw/t", b"B" * 200))
+        assert read_packet(pub)[0] == 0x40, "no PUBACK for oversized publish"
+        pub.sendall(publish_qos1(2, "mpsw/t", b"ok"))
+        assert read_packet(pub)[0] == 0x40, "no PUBACK for small publish"
+
+        sub = socket.create_connection((HOST, port), timeout=5)
+        sub.sendall(connect("mps-window-sub", max_packet_size=50, clean_start=False,
+                            session_expiry=3600, receive_maximum=1))
+        h, body = read_packet(sub)
+        assert h & 0xF0 == 0x20 and body[0] & 1, "persistent session was not resumed"
+        pkt = read_packet(sub, 2.0)
+        assert pkt is not None and pkt[0] == 0x32, (
+            "rejecting the oversized head must release the blocked small PUBLISH "
+            "in the same reconnect flush, got %r" % (pkt,))
+        payload = parse_publish_payload(pkt[1], qos=1)
+        assert payload == b"ok", "unexpected payload after size rejection: %r" % payload
+        tlen = struct.unpack("!H", pkt[1][0:2])[0]
+        pid = struct.unpack("!H", pkt[1][2 + tlen:4 + tlen])[0]
+        sub.sendall(puback(pid))
+        return "oversized QoS 1 head released Receive Maximum and delivered the blocked small message"
+    finally:
+        sub.close()
+        pub.close()
+        stop(proc, workdir)
+
+
 def case_no_cap_receives_large():
     """Control: a subscriber with no Maximum Packet Size receives the same large
     PUBLISH intact, so the drop above is about the declared cap."""
@@ -248,6 +317,8 @@ def case_no_cap_receives_large():
 
 case("MQTT-3.1.2-24: a PUBLISH larger than the client's Maximum Packet Size is dropped, while a small one still arrives",
      case_oversized_dropped_small_delivered)
+case("MQTT-3.1.2-24 / MQTT-4.9.0-2: rejecting an oversized QoS 1 head delivery sends the blocked small message in the same reconnect flush",
+     case_rejected_head_releases_receive_maximum_slot)
 case("MQTT 5 (control): a subscriber with no Maximum Packet Size receives the same large PUBLISH intact",
      case_no_cap_receives_large)
 
