@@ -652,6 +652,97 @@ TEST_F(SessionLifecycleTest, PubrecAcceptanceStillSendsAPubrel)
     EXPECT_EQ(*reason, ReasonCode::SUCCESS);
 }
 
+TEST_F(SessionLifecycleTest, PubackDoesNotCompleteQos2Delivery)
+{
+    auto session = std::make_shared<Session>(&broker, "q2-wrong-puback");
+    session->connect(session, /*persistent=*/false);
+    auto client = test::attach(*session);
+    session->subscribe("ack/q2", optionsFor(QoS::QOS_2));
+
+    broker.publish(Message("ack/q2", "qos2", QoS::QOS_2));
+    ASSERT_EQ(client->size(), 1u);
+    const uint16_t packetId = client->packetIds[0];
+
+    session->puback(packetId);
+    auto state = session->snapshot();
+    ASSERT_EQ(state.inflight.size(), 1u);
+    EXPECT_EQ(state.inflight.front().first, packetId);
+    EXPECT_EQ(state.inflight.front().second.qos, QoS::QOS_2);
+    EXPECT_TRUE(state.pendingPubrel.empty());
+
+    EXPECT_EQ(session->pubrec(packetId), ReasonCode::SUCCESS);
+    session->pubcomp(packetId);
+    EXPECT_EQ(session->getInflightCount(), 0u);
+}
+
+TEST_F(SessionLifecycleTest, PubrecDoesNotConsumeQos1Delivery)
+{
+    auto session = std::make_shared<Session>(&broker, "q1-wrong-pubrec");
+    session->connect(session, /*persistent=*/false);
+    auto client = test::attach(*session);
+    session->subscribe("ack/q1", optionsFor(QoS::QOS_1));
+
+    broker.publish(Message("ack/q1", "qos1", QoS::QOS_1));
+    ASSERT_EQ(client->size(), 1u);
+    const uint16_t packetId = client->packetIds[0];
+
+    EXPECT_EQ(session->pubrec(packetId), ReasonCode::PACKET_IDENTIFIER_NOT_FOUND);
+    EXPECT_FALSE(session->pubrec(packetId, ReasonCode::QUOTA_EXCEEDED).has_value());
+    auto state = session->snapshot();
+    ASSERT_EQ(state.inflight.size(), 1u);
+    EXPECT_EQ(state.inflight.front().first, packetId);
+    EXPECT_EQ(state.inflight.front().second.qos, QoS::QOS_1);
+    EXPECT_TRUE(state.pendingPubrel.empty());
+
+    session->puback(packetId);
+    EXPECT_EQ(session->getInflightCount(), 0u);
+}
+
+TEST_F(SessionLifecycleTest, PubcompDoesNotCompleteQos1Delivery)
+{
+    auto session = std::make_shared<Session>(&broker, "q1-wrong-pubcomp");
+    session->connect(session, /*persistent=*/false);
+    auto client = test::attach(*session);
+    session->subscribe("ack/q1c", optionsFor(QoS::QOS_1));
+
+    broker.publish(Message("ack/q1c", "qos1", QoS::QOS_1));
+    ASSERT_EQ(client->size(), 1u);
+    const uint16_t packetId = client->packetIds[0];
+
+    session->pubcomp(packetId);
+    auto state = session->snapshot();
+    ASSERT_EQ(state.inflight.size(), 1u);
+    EXPECT_EQ(state.inflight.front().first, packetId);
+    EXPECT_EQ(state.inflight.front().second.qos, QoS::QOS_1);
+    EXPECT_TRUE(state.pendingPubrel.empty());
+
+    session->puback(packetId);
+    EXPECT_EQ(session->getInflightCount(), 0u);
+}
+
+TEST_F(SessionLifecycleTest, EarlyPubcompDoesNotConsumeQos2PublishState)
+{
+    auto session = std::make_shared<Session>(&broker, "q2-early-pubcomp");
+    session->connect(session, /*persistent=*/false);
+    auto client = test::attach(*session);
+    session->subscribe("ack/q2c", optionsFor(QoS::QOS_2));
+
+    broker.publish(Message("ack/q2c", "qos2", QoS::QOS_2));
+    ASSERT_EQ(client->size(), 1u);
+    const uint16_t packetId = client->packetIds[0];
+
+    session->pubcomp(packetId);
+    auto state = session->snapshot();
+    ASSERT_EQ(state.inflight.size(), 1u);
+    EXPECT_EQ(state.inflight.front().first, packetId);
+    EXPECT_EQ(state.inflight.front().second.qos, QoS::QOS_2);
+    EXPECT_TRUE(state.pendingPubrel.empty());
+
+    EXPECT_EQ(session->pubrec(packetId), ReasonCode::SUCCESS);
+    session->pubcomp(packetId);
+    EXPECT_EQ(session->getInflightCount(), 0u);
+}
+
 TEST_F(SessionLifecycleTest, ResumeResendsEveryPendingInboundQos2Pubrec)
 {
     auto session = std::make_shared<Session>(&broker, "q2multi");
@@ -998,6 +1089,57 @@ TEST_F(SessionLifecycleTest, RejectedDeliveryReleasesInflightSlot)
               "ok");
 }
 
+TEST_F(SessionLifecycleTest, ExpiredDeliveryPromotesBlockedMessageInSameFlush)
+{
+    auto session = std::make_shared<Session>(&broker, "rcv-expired");
+    session->connect(session, /*persistent=*/true);
+    auto client = test::attach(*session);
+    session->subscribe("re/t", optionsFor(QoS::QOS_1));
+    session->setReceiveMaximum(1);
+
+    client->ready = false;
+    Message stale{"re/t", std::string("stale"), QoS::QOS_1};
+    stale.hasExpiry = true;
+    stale.expiryDeadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(250);
+    broker.publish(stale);
+    broker.publish(Message("re/t", "live", QoS::QOS_1));
+    ASSERT_EQ(session->blockedCountForTest(), 1u);
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    client->ready = true;
+    session->flush();
+
+    ASSERT_EQ(client->size(), 1u);
+    EXPECT_EQ(std::string(client->delivered[0].payload.begin(), client->delivered[0].payload.end()),
+              "live");
+    EXPECT_EQ(session->blockedCountForTest(), 0u);
+    EXPECT_EQ(session->getInflightCount(), 1u);
+}
+
+TEST_F(SessionLifecycleTest, RejectedDeliveryPromotesBlockedMessageInSameFlush)
+{
+    auto session = std::make_shared<Session>(&broker, "rcv-reject-blocked");
+    session->connect(session, /*persistent=*/true);
+    auto client = test::attach(*session);
+    session->subscribe("rb/t", optionsFor(QoS::QOS_1));
+    session->setReceiveMaximum(1);
+
+    client->ready = false;
+    broker.publish(Message("rb/t", "too-big-payload", QoS::QOS_1));
+    broker.publish(Message("rb/t", "ok", QoS::QOS_1));
+    ASSERT_EQ(session->blockedCountForTest(), 1u);
+
+    client->refuseLargerThan = 4;
+    client->ready = true;
+    session->flush();
+
+    ASSERT_EQ(client->size(), 1u);
+    EXPECT_EQ(std::string(client->delivered[0].payload.begin(), client->delivered[0].payload.end()),
+              "ok");
+    EXPECT_EQ(session->blockedCountForTest(), 0u);
+    EXPECT_EQ(session->getInflightCount(), 1u);
+}
+
 TEST_F(SessionLifecycleTest, SmallerReceiveMaximumAlsoBoundsRetransmissions)
 {
     auto session = std::make_shared<Session>(&broker, "rcv-resume");
@@ -1060,9 +1202,9 @@ TEST_F(SessionLifecycleTest, ReceiveMaximumWindowReleasesOnPubcomp)
     ASSERT_EQ(client->size(), 1u);
     EXPECT_EQ(std::string(client->delivered[0].payload.begin(), client->delivered[0].payload.end()), "a");
 
-    // The PUBREC the broker sent is acked by the client's PUBREL; the flow
-    // completes with PUBCOMP, which frees the window slot.
-    session->pubrel(client->packetIds[0]);
+    // The client acknowledges the outbound QoS 2 PUBLISH with PUBREC, then
+    // completes the PUBREL/PUBCOMP leg, which frees the window slot.
+    ASSERT_EQ(session->pubrec(client->packetIds[0]), ReasonCode::SUCCESS);
     session->pubcomp(client->packetIds[0]);
     session->flush();
 

@@ -350,14 +350,18 @@ ReasonCode Session::publish(uint16_t packetId, const Message &message, bool dupl
 
 void Session::puback(uint16_t packetId) {
     std::lock_guard<std::recursive_mutex> lock(deliveryMutex);
-    if (inflightMessages.erase(packetId) > 0) {
-        inflightIdentifiers.erase(packetId);
-        // The acknowledged message's bytes left the inflight set; reconcile the
-        // gauge (its queued copy was already handed to the client by flush()).
-        syncQueuedBytesLocked();
-        notifyMutation();
-        releaseBlocked();
+    const auto it = inflightMessages.find(packetId);
+    // PUBACK completes only the QoS 1 exchange (MQTT-3.4.2 / MQTT-4.3.2-3).
+    if (it == inflightMessages.end() || it->second->qos != QoS::QOS_1) {
+        return;
     }
+    inflightMessages.erase(it);
+    inflightIdentifiers.erase(packetId);
+    // The acknowledged message's bytes left the inflight set; reconcile the
+    // gauge (its queued copy was already handed to the client by flush()).
+    syncQueuedBytesLocked();
+    notifyMutation();
+    releaseBlocked();
 }
 
 std::optional<ReasonCode> Session::pubrec(uint16_t packetId, ReasonCode clientReason) {
@@ -367,32 +371,32 @@ std::optional<ReasonCode> Session::pubrec(uint16_t packetId, ReasonCode clientRe
     // never be retransmitted, so the identifier is released at once, no PUBREL is
     // sent, and nothing is remembered for a resume (MQTT-4.3.3 / MQTT-4.4.0-2).
     const bool rejected = static_cast<uint8_t>(clientReason) >= 0x80;
-    if (inflightMessages.erase(packetId) > 0) {
-        inflightIdentifiers.erase(packetId);
-        // The PUBLISH is acknowledged; from now on only the PUBREL/PUBCOMP leg
-        // of the QoS 2 flow is outstanding. Remember it so a resume can re-send
-        // the PUBREL if the connection drops before the PUBCOMP (MQTT-4.4.0-1).
-        // A rejected message has no such leg, so its id is not remembered.
-        // Either way the inflight copy's bytes left the held set; reconcile.
-        syncQueuedBytesLocked();
-        if (!rejected) {
-            pendingPubrel.insert(packetId);
-        }
-        notifyMutation();
-        releaseBlocked();
+    const auto it = inflightMessages.find(packetId);
+    // PUBREC acknowledges receipt only in the QoS 2 exchange (MQTT-3.5.2 /
+    // MQTT-4.3.3-8); it must not consume a QoS 1 delivery with the same id.
+    if (it == inflightMessages.end() || it->second->qos != QoS::QOS_2) {
         if (rejected) {
             return std::nullopt;
         }
-        return ReasonCode::SUCCESS;
+        return ReasonCode::PACKET_IDENTIFIER_NOT_FOUND;
     }
-    // No such outstanding QoS 2 delivery: MQTT-4.3.3-5 expects
-    // PACKET_IDENTIFIER_NOT_FOUND. The PUBREL is still sent so the client can
-    // complete (or abandon) its flow; a client that sent a stale PUBREC simply
-    // gets the matching PUBCOMP below. A rejected stale PUBREC needs no answer.
+    inflightMessages.erase(it);
+    inflightIdentifiers.erase(packetId);
+    // The PUBLISH is acknowledged; from now on only the PUBREL/PUBCOMP leg
+    // of the QoS 2 flow is outstanding. Remember it so a resume can re-send
+    // the PUBREL if the connection drops before the PUBCOMP (MQTT-4.4.0-1).
+    // A rejected message has no such leg, so its id is not remembered.
+    // Either way the inflight copy's bytes left the held set; reconcile.
+    syncQueuedBytesLocked();
+    if (!rejected) {
+        pendingPubrel.insert(packetId);
+    }
+    notifyMutation();
+    releaseBlocked();
     if (rejected) {
         return std::nullopt;
     }
-    return ReasonCode::PACKET_IDENTIFIER_NOT_FOUND;
+    return ReasonCode::SUCCESS;
 }
 
 ReasonCode Session::pubrel(uint16_t packetId) {
@@ -407,23 +411,15 @@ ReasonCode Session::pubrel(uint16_t packetId) {
 
 void Session::pubcomp(uint16_t packetId) {
     std::lock_guard<std::recursive_mutex> lock(deliveryMutex);
-    // The PUBCOMP completes the outgoing QoS 2 flow. It normally follows the
-    // PUBREC that moved the id into pendingPubrel, but a client that skips
-    // straight to PUBCOMP (or sends a duplicate) must still clear both.
-    bool freed = false;
-    if (pendingPubrel.erase(packetId) > 0) {
-        freed = true;
+    // PUBCOMP responds to PUBREL, so only the QoS 2 PUBREL-wait state may be
+    // completed (MQTT-3.7.2 / MQTT-4.3.3-5). An early PUBCOMP must not consume
+    // either a QoS 1 delivery or the original QoS 2 PUBLISH state.
+    if (pendingPubrel.erase(packetId) == 0) {
+        return;
     }
-    if (inflightMessages.erase(packetId) > 0) {
-        inflightIdentifiers.erase(packetId);
-        freed = true;
-    }
-    if (freed) {
-        // The completed QoS 2 message's bytes left the inflight set; reconcile.
-        syncQueuedBytesLocked();
-        notifyMutation();
-        releaseBlocked();
-    }
+    syncQueuedBytesLocked();
+    notifyMutation();
+    releaseBlocked();
 }
 
 void Session::retransmitInflight(uint16_t packetId) {
@@ -971,67 +967,73 @@ void Session::releaseBlocked() {
 
 void Session::flush() {
     std::vector<Delivery> deliveries;
-    std::shared_ptr<Client> target;
-    {
-        std::lock_guard<std::recursive_mutex> lock(deliveryMutex);
-        target = client;
-        if (!target || pendingDeliveries.empty()) {
-            // No client bound (offline persistent session): keep the queue so
-            // it can be delivered when the client reconnects
-            return;
+    while (true) {
+        std::shared_ptr<Client> target;
+        {
+            std::lock_guard<std::recursive_mutex> lock(deliveryMutex);
+            target = client;
+            if (!target || pendingDeliveries.empty()) {
+                // No client bound (offline persistent session): keep the queue so
+                // it can be delivered when the client reconnects
+                return;
+            }
+            deliveries.swap(pendingDeliveries);
+            // The queued messages are now handed to the client: their bytes leave the
+            // in-memory held set regardless of whether the socket takes them now. Sync
+            // here (still under deliveryMutex) so the gauge drops at hand-off, not when
+            // flush() returns and the local vector is destroyed.
+            syncQueuedBytesLocked();
         }
-        deliveries.swap(pendingDeliveries);
-        // The queued messages are now handed to the client: their bytes leave the
-        // in-memory held set regardless of whether the socket takes them now. Sync
-        // here (still under deliveryMutex) so the gauge drops at hand-off, not when
-        // flush() returns and the local vector is destroyed.
-        syncQueuedBytesLocked();
-    }
-    for (size_t index = 0; index < deliveries.size(); ++index) {
-        const auto &delivery = deliveries[index];
-        // Skip messages that expired while queued offline: delivering a stale
-        // message to a reconnecting client would violate MQTT-3.3.2-9.
-        if (delivery.message.isExpired(std::chrono::steady_clock::now())) {
-            logDebug("session %s: dropping expired queued message", clientId.c_str());
-            // A stale QoS>0 message must not keep its inflight slot; release it
-            // so the flow-control window (Receive Maximum) does not leak.
+        for (size_t index = 0; index < deliveries.size(); ++index) {
+            const auto &delivery = deliveries[index];
+            // Skip messages that expired while queued offline: delivering a stale
+            // message to a reconnecting client would violate MQTT-3.3.2-9.
+            if (delivery.message.isExpired(std::chrono::steady_clock::now())) {
+                logDebug("session %s: dropping expired queued message", clientId.c_str());
+                // A stale QoS>0 message must not keep its inflight slot; release it
+                // so the flow-control window (Receive Maximum) does not leak.
+                if (delivery.qos != QoS::QOS_0) {
+                    releaseInflight(delivery.packetId);
+                }
+                continue;
+            }
+            const bool sent = target->deliver(delivery.message, delivery.packetId, delivery.qos,
+                                              delivery.subscriptionIdentifiers);
+            if (sent) {
+                continue;
+            }
+            if (!target->readyForDeliveries()) {
+                // Transient: the connection is not in a deliverable state - e.g. a
+                // resumed session between prepareSession and CONNACK, or a
+                // connection racing its own teardown. A concurrent publish reaching
+                // this window used to permanently discard the whole queue,
+                // including a persistent session's restored offline buffer.
+                // Re-queue everything not yet attempted, in order, ahead of any
+                // message that arrived while the loop ran; they flush once the
+                // connection reaches CONNECTED (or on the next resume).
+                std::lock_guard<std::recursive_mutex> lock(deliveryMutex);
+                pendingDeliveries.insert(pendingDeliveries.begin(),
+                                         std::make_move_iterator(deliveries.begin() +
+                                                                 static_cast<std::ptrdiff_t>(index)),
+                                         std::make_move_iterator(deliveries.end()));
+                syncQueuedBytesLocked();
+                return;
+            }
             if (delivery.qos != QoS::QOS_0) {
+                // A connected client refused the packet: it exceeds its Maximum
+                // Packet Size (MQTT-3.1.2-24) and will never fit. Free the packet
+                // id and inflight slot now, or the un-acknowledgeable message would
+                // occupy the flow-control window forever and block every later
+                // QoS>0 delivery for this client.
+                logDebug("session %s: delivery rejected, releasing packetId=%u", clientId.c_str(),
+                         delivery.packetId);
                 releaseInflight(delivery.packetId);
             }
-            continue;
         }
-        const bool sent = target->deliver(delivery.message, delivery.packetId, delivery.qos,
-                                          delivery.subscriptionIdentifiers);
-        if (sent) {
-            continue;
-        }
-        if (!target->readyForDeliveries()) {
-            // Transient: the connection is not in a deliverable state - e.g. a
-            // resumed session between prepareSession and CONNACK, or a
-            // connection racing its own teardown. A concurrent publish reaching
-            // this window used to permanently discard the whole queue,
-            // including a persistent session's restored offline buffer.
-            // Re-queue everything not yet attempted, in order, ahead of any
-            // message that arrived while the loop ran; they flush once the
-            // connection reaches CONNECTED (or on the next resume).
-            std::lock_guard<std::recursive_mutex> lock(deliveryMutex);
-            pendingDeliveries.insert(pendingDeliveries.begin(),
-                                     std::make_move_iterator(deliveries.begin() +
-                                                             static_cast<std::ptrdiff_t>(index)),
-                                     std::make_move_iterator(deliveries.end()));
-            syncQueuedBytesLocked();
-            return;
-        }
-        if (delivery.qos != QoS::QOS_0) {
-            // A connected client refused the packet: it exceeds its Maximum
-            // Packet Size (MQTT-3.1.2-24) and will never fit. Free the packet
-            // id and inflight slot now, or the un-acknowledgeable message would
-            // occupy the flow-control window forever and block every later
-            // QoS>0 delivery for this client.
-            logDebug("session %s: delivery rejected, releasing packetId=%u", clientId.c_str(),
-                     delivery.packetId);
-            releaseInflight(delivery.packetId);
-        }
+        // Expiry and rejected deliveries can promote blocked messages while this
+        // batch is being sent. Drain those promotions in the same flush cycle
+        // instead of waiting for an unrelated publish or acknowledgement.
+        deliveries.clear();
     }
 }
 

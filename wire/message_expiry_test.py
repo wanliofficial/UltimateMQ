@@ -22,6 +22,9 @@ skips an expired retained message) but no wire probe drove them. Pinned here:
     100 (it has started counting down) but still positive;
   * a retained PUBLISH with a 1 s expiry, read again after it has lapsed, is not
     delivered to a new subscriber;
+  * with Receive Maximum = 1, an expired queued QoS 1 PUBLISH releases the only
+    slot and the next blocked live PUBLISH is delivered in that same reconnect
+    flush (MQTT-3.3.2-9 / MQTT-4.9.0-2);
   * control: a retained PUBLISH with no expiry is still delivered to a new
     subscriber, so the suppression above is about expiry, not about retained
     delivery being broken.
@@ -43,6 +46,8 @@ BIN = sys.argv[1]
 PORT = [int(sys.argv[2])]
 
 PROP_MESSAGE_EXPIRY_INTERVAL = 0x02
+PROP_SESSION_EXPIRY_INTERVAL = 0x11
+PROP_RECEIVE_MAXIMUM = 0x21
 
 
 def vbi(value):
@@ -75,9 +80,23 @@ def utf8(x):
     return struct.pack("!H", len(x)) + x
 
 
-def connect(cid):
-    body = utf8("MQTT") + bytes([5, 0x02]) + struct.pack("!H", 60) + b"\x00" + utf8(cid)
+def connect(cid, clean_start=True, session_expiry=None, receive_maximum=None):
+    props = b""
+    if session_expiry is not None:
+        props += bytes([PROP_SESSION_EXPIRY_INTERVAL]) + struct.pack("!I", session_expiry)
+    if receive_maximum is not None:
+        props += bytes([PROP_RECEIVE_MAXIMUM]) + struct.pack("!H", receive_maximum)
+    body = (utf8("MQTT") + bytes([5, 0x02 if clean_start else 0x00]) +
+            struct.pack("!H", 60) + vbi(len(props)) + props + utf8(cid))
     return bytes([0x10]) + vbi(len(body)) + body
+
+
+def disconnect():
+    return bytes([0xE0, 0x00])
+
+
+def puback(pid):
+    return bytes([0x40]) + vbi(2) + struct.pack("!H", pid)
 
 
 def subscribe(pid, filt, qos=0):
@@ -238,6 +257,50 @@ def case_forwarded_expiry_counts_down():
         pass
 
 
+def case_expired_delivery_releases_receive_maximum_slot():
+    """An expired head message must unblock the next QoS 1 message in one flush."""
+    proc, port, workdir = start()
+    sub = socket.create_connection((HOST, port), timeout=5)
+    pub = socket.create_connection((HOST, port), timeout=5)
+    try:
+        sub.sendall(connect("exp-window-sub", session_expiry=3600))
+        assert read_packet(sub)[0] & 0xF0 == 0x20, "no CONNACK for subscriber"
+        sub.sendall(subscribe(1, "exp/window", qos=1))
+        assert read_packet(sub)[0] & 0xF0 == 0x90, "no SUBACK"
+        sub.sendall(disconnect())
+        sub.settimeout(3)
+        assert sub.recv(1) == b"", "broker did not close the graceful DISCONNECT"
+        sub.close()
+
+        pub.sendall(connect("exp-window-pub"))
+        assert read_packet(pub)[0] & 0xF0 == 0x20, "no CONNACK for publisher"
+        pub.sendall(publish(1, "exp/window", b"stale", qos=1, expiry=1))
+        assert read_packet(pub)[0] == 0x40, "no PUBACK for stale publish"
+        pub.sendall(publish(2, "exp/window", b"live", qos=1))
+        assert read_packet(pub)[0] == 0x40, "no PUBACK for live publish"
+        time.sleep(2.2)
+
+        sub = socket.create_connection((HOST, port), timeout=5)
+        sub.sendall(connect("exp-window-sub", clean_start=False,
+                            session_expiry=3600, receive_maximum=1))
+        h, body = read_packet(sub)
+        assert h & 0xF0 == 0x20 and body[0] & 1, "persistent session was not resumed"
+        pkt = read_packet(sub, 2.0)
+        assert pkt is not None and pkt[0] == 0x32, (
+            "expiring the head delivery must release the blocked live PUBLISH "
+            "in the same reconnect flush, got %r" % (pkt,))
+        topic, expiry, payload = parse_publish_expiry(pkt[1], qos=1)
+        assert topic == "exp/window" and payload == b"live" and expiry is None
+        tlen = struct.unpack("!H", pkt[1][0:2])[0]
+        pid = struct.unpack("!H", pkt[1][2 + tlen:4 + tlen])[0]
+        sub.sendall(puback(pid))
+        return "expired QoS 1 head released Receive Maximum and delivered the blocked live message"
+    finally:
+        sub.close()
+        pub.close()
+        stop(proc, workdir)
+
+
 def case_expired_retained_not_delivered():
     """A retained message with a 1 s expiry is not delivered to a subscriber that
     connects after it has lapsed."""
@@ -308,6 +371,8 @@ def case_unexpired_retained_delivered():
 
 case("MQTT-3.3.2-9: a forwarded PUBLISH carries the remaining Message Expiry Interval (below the published 100 s)",
      case_forwarded_expiry_counts_down)
+case("MQTT-3.3.2-9 / MQTT-4.9.0-2: an expired QoS 1 head delivery releases the blocked live message in the same reconnect flush",
+     case_expired_delivery_releases_receive_maximum_slot)
 case("MQTT-3.3.1-11: a retained message whose Message Expiry has elapsed is not delivered to a new subscriber",
      case_expired_retained_not_delivered)
 case("MQTT 5 (control): a retained message with no expiry is still delivered to a new subscriber",
