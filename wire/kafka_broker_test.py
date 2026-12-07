@@ -369,8 +369,59 @@ def run(binary, port):
                                      i32(0) + i64(0) + i32(65536))
             assert limited.i32() == 0 and limited.array() == 1 and limited.string() == "events"
             assert limited.array() == 1 and limited.i32() == 0 and limited.i16() == 0
+            # max_bytes=1 cannot even hold the records length prefix: the
+            # partition answers metadata only, with no records.
             assert limited.i64() == 1 and limited.take(limited.i32()) == b""
             limited.done()
+
+            # Produce two records so the partition holds two (offsets 0 and
+            # 1, 44 bytes each encoded), then fetch from offset 0 with a
+            # response-level max_bytes that fits only the first. The broker
+            # must return that record instead of dropping the whole
+            # partition: the previous behaviour starved every partition that
+            # followed a large record, because its high watermark kept
+            # advancing while the consumer received nothing. A dedicated
+            # topic keeps the restart-recovery assertion below (which expects
+            # "events" to hold exactly one record) unchanged.
+            second = legacy_record(b"wire-more!")
+            produce_two = client.request(0, 1, i16(1) + i32(5000) + i32(1) +
+                                         string("trunc") + i32(1) + i32(0) +
+                                         i32(len(second)) + second)
+            assert produce_two.i32() == 1 and produce_two.string() == "trunc"
+            assert produce_two.array() == 1
+            assert produce_two.i32() == 0 and produce_two.i16() == 0
+            assert produce_two.i64() == 0
+            assert produce_two.i32() == 0
+            produce_two.done()
+            more = legacy_record(b"wire-more2")
+            produce_three = client.request(0, 1, i16(1) + i32(5000) + i32(1) +
+                                           string("trunc") + i32(1) + i32(0) +
+                                           i32(len(more)) + more)
+            assert produce_three.i32() == 1 and produce_three.string() == "trunc"
+            assert produce_three.array() == 1
+            assert produce_three.i32() == 0 and produce_three.i16() == 0
+            assert produce_three.i64() == 1
+            assert produce_three.i32() == 0
+            produce_three.done()
+            truncated = client.request(1, 1, i32(-1) + i32(5000) + i32(1) +
+                                       i32(1) + string("trunc") + i32(1) +
+                                       i32(0) + i64(0) + i32(44))
+            assert truncated.i32() == 0 and truncated.array() == 1
+            assert truncated.string() == "trunc"
+            assert truncated.array() == 1 and truncated.i32() == 0
+            assert truncated.i16() == 0 and truncated.i64() == 2
+            message_set = truncated.take(truncated.i32())
+            assert len(message_set) == 44, "exactly the first record fits the quota"
+            messages = Reader(message_set)
+            message_offset = messages.i64()
+            message = Reader(messages.take(messages.i32()))
+            assert message_offset == 0
+            assert message.i32() == (zlib.crc32(message.data[4:]) & 0xffffffff)
+            assert message.i8() == 1 and message.i8() == 0
+            assert message.i64() == 1700000000000
+            assert message.i32() == -1
+            assert message.take(message.i32()) == b"wire-more!"
+            assert messages.done() is None and truncated.done() is None
 
             record_v2 = record_batch(b"wire-v2")
             produce_v2 = client.request(0, 2, i16(1) + i32(5000) + i32(1) +

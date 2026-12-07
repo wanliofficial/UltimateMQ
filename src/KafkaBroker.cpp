@@ -852,7 +852,12 @@ std::map<std::pair<std::string, int32_t>, int16_t> Broker::writeTxnMarkers(
     checkClusterPermission(username);
     std::lock_guard<std::mutex> lock(mutex);
     expireTransactionsLocked();
-    if (coordinatorEpoch != 0) throw BrokerError(Error::INVALID_TXN_STATE, "invalid coordinator epoch");
+    // KIP-480 increments the coordinator epoch on every coordinator failover.
+    // This single-node broker never fails over, so there is no epoch to
+    // check against; any non-negative value is accepted (a negative epoch is
+    // malformed) instead of pinning the API to epoch 0, which rejected the
+    // markers real coordinators send once their epoch has moved on.
+    if (coordinatorEpoch < 0) throw BrokerError(Error::INVALID_TXN_STATE, "invalid coordinator epoch");
     auto producer = producerEpochs.find(producerID);
     if (producer == producerEpochs.end()) throw BrokerError(Error::UNKNOWN_PRODUCER_ID, "unknown producer");
     if (producer->second != producerEpoch) throw BrokerError(Error::INVALID_PRODUCER_EPOCH, "producer epoch mismatch");
@@ -1072,12 +1077,29 @@ JoinGroupResult Broker::joinGroup(const std::string& group,
                                   int32_t rebalanceTimeout,
                                   const std::vector<uint8_t>& metadata,
                                   const std::string& username) {
+    return joinGroupWith(group, requestedMemberID, clientID, clientHost, sessionTimeout,
+                         heartbeatInterval, protocolType, protocol, rebalanceTimeout,
+                         metadata, username, std::chrono::milliseconds(0));
+}
+
+JoinGroupResult Broker::joinGroupWith(const std::string& group,
+                                      const std::string& requestedMemberID,
+                                      const std::string& clientID,
+                                      const std::string& clientHost,
+                                      int32_t sessionTimeout,
+                                      int32_t heartbeatInterval,
+                                      const std::string& protocolType,
+                                      const std::string& protocol,
+                                      int32_t rebalanceTimeout,
+                                      const std::vector<uint8_t>& metadata,
+                                      const std::string& username,
+                                      std::chrono::milliseconds delayedJoin) {
     checkGroupPermission(group, username, MQTT::Auth::KafkaOperation::GROUP_WRITE);
     if (sessionTimeout < 6000 || sessionTimeout > 1800000 || heartbeatInterval < 1000 ||
         rebalanceTimeout < 0 || rebalanceTimeout > 2147483647) {
         throw BrokerError(Error::INVALID_SESSION_TIMEOUT, "invalid group timeout");
     }
-    std::lock_guard<std::mutex> lock(mutex);
+    std::unique_lock<std::mutex> lock(mutex);
     expireGroupsLocked();
     Group& state = groups[group];
     if (!state.protocol.empty() &&
@@ -1092,6 +1114,7 @@ JoinGroupResult Broker::joinGroup(const std::string& group,
         ++state.generation;
         state.state = Group::State::PREPARING_REBALANCE;
         state.assignments.reset();
+        state.rebalanceStartedAt = std::chrono::steady_clock::now();
     }
     GroupMember member;
     member.memberID = memberID;
@@ -1107,6 +1130,29 @@ JoinGroupResult Broker::joinGroup(const std::string& group,
     if (state.leader.empty() || state.members.find(state.leader) == state.members.end() ||
         memberID < state.leader) {
         state.leader = memberID;
+    }
+    // Delayed join (the Apache Kafka rebalance semantics): when this member
+    // started the rebalance, hold the JoinGroup response for the join window
+    // so members that are still rejoining the new generation are included in
+    // the member list the leader receives. Without the window every join
+    // completes a rebalance on its own - the first member becomes the leader
+    // of an empty group and each follower triggers a fresh rebalance, a storm
+    // under network jitter. The window is capped by the rebalance timeout so
+    // an idle group does not sit in rebalancing forever.
+    if (membershipChanged && delayedJoin > std::chrono::milliseconds(0)) {
+        const auto startedAt = state.rebalanceStartedAt;
+        const auto deadline = startedAt + std::min(delayedJoin, std::chrono::milliseconds(rebalanceTimeout));
+        while (std::chrono::steady_clock::now() < deadline) {
+            // Re-check membership under the lock: a member may expire mid-wait
+            // (shrinking the list) or new members may arrive (restarting the
+            // window through their own membershipChanged branch).
+            groupChanged.wait_until(lock, deadline);
+            expireGroupsLocked();
+            if (state.members.find(memberID) == state.members.end()) {
+                throw BrokerError(Error::UNKNOWN_MEMBER_ID, "member expired during rebalance");
+            }
+            if (state.rebalanceStartedAt != startedAt) break;
+        }
     }
     JoinGroupResult result;
     result.generation = state.generation;

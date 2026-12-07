@@ -556,6 +556,9 @@ void Connection::handleIncoming(std::shared_ptr<Packet> packet) {
     case PacketType::PINGREQ:
         handlePingreq(std::static_pointer_cast<PingreqPacket>(packet));
         break;
+    case PacketType::PINGRESP:
+        handlePingresp(std::static_pointer_cast<PingrespPacket>(packet));
+        break;
     case PacketType::DISCONNECT:
         handleDisconnect(std::static_pointer_cast<DisconnectPacket>(packet));
         break;
@@ -563,8 +566,24 @@ void Connection::handleIncoming(std::shared_ptr<Packet> packet) {
         handleAuth(std::static_pointer_cast<AuthPacket>(packet));
         break;
     default:
-        throw std::runtime_error("Unhandled packet type");
+        // The packet type parsed cleanly but no client may send it (CONNACK,
+        // SUBACK, UNSUBACK, PUBREC from a client on a QoS 0 flow, ...): the
+        // structure is valid and the semantics are not (MQTT-4.13), so this is
+        // a Protocol Error (0x82). Throwing the generic std::runtime_error
+        // here fell through to run()'s catch-all and was reported to the
+        // client as MALFORMED_PACKET.
+        throw Frame::ProtocolViolation("packet type " +
+                                       std::to_string(static_cast<int>(packet->type)) +
+                                       " is not valid from a client");
     }
+}
+
+void Connection::handlePingresp(std::shared_ptr<PingrespPacket>) {
+    // MQTT-3.12.4-1: the Client MUST NOT send a PINGRESP packet - it is only
+    // ever a Server -> Client packet. The packet parsed perfectly, so closing
+    // with MALFORMED_PACKET would misreport a structural problem; this is a
+    // Protocol Error (MQTT-4.13).
+    throw Frame::ProtocolViolation("PINGRESP from a client (MQTT-3.12.4-1)");
 }
 
 void Connection::handleConnect(std::shared_ptr<ConnectPacket> connect) {
@@ -890,6 +909,7 @@ void Connection::handleConnect(std::shared_ptr<ConnectPacket> connect) {
     auto sessionToUse = activation.session;
     const bool resumed = activation.resumed;
     clientMaxPacketSize = validatedClientMaxPacket;
+    sessionToUse->setInboundReceiveMaximum(DEFAULT_INBOUND_RECEIVE_MAXIMUM);
     storeSession(sessionToUse);
 
     // Publish the CONNACK before driving the session so that no delivery can
@@ -901,6 +921,10 @@ void Connection::handleConnect(std::shared_ptr<ConnectPacket> connect) {
         const size_t limit = broker ? broker->getMaxPacketSize() : Frame::DEFAULT_MAX_PACKET_SIZE;
         connack.properties[PropertyID::MAXIMUM_PACKET_SIZE] = static_cast<uint32_t>(limit);
         connack.properties[PropertyID::TOPIC_ALIAS_MAXIMUM] = TOPIC_ALIAS_MAXIMUM;
+        // MQTT-3.2.2.3.15: the broker's own Receive Maximum bounds the QoS 1/2
+        // PUBLISH flows a client may keep outstanding towards it.
+        connack.properties[PropertyID::RECEIVE_MAXIMUM] =
+            static_cast<uint16_t>(DEFAULT_INBOUND_RECEIVE_MAXIMUM);
         connack.properties[PropertyID::WILDCARD_SUBSCRIPTION_AVAILABLE] = true;
         connack.properties[PropertyID::SUBSCRIPTION_IDENTIFIER_AVAILABLE] = true;
         connack.properties[PropertyID::SHARED_SUBSCRIPTION_AVAILABLE] = true;
@@ -1209,7 +1233,35 @@ void Connection::handlePublish(std::shared_ptr<PublishPacket> publish) {
     if (broker) {
         broker->incrementMessagesReceived();
     }
-    ReasonCode reason = liveSession->publish(publish->packetId, message, publish->dup);
+    // MQTT-4.9.0-2: honour the broker's own advertised Receive Maximum before
+    // admitting a QoS 1/2 flow. A full window is a Protocol Error reported
+    // with an error ack (PUBACK/PUBREC 0x93); refusing the packet (not just
+    // closing) lets the client retransmit after its acks free slots.
+    ReasonCode admission = ReasonCode::SUCCESS;
+    if (publish->qos != QoS::QOS_0) {
+        admission = liveSession->admitInbound(message, publish->packetId);
+        if (admission != ReasonCode::SUCCESS) {
+            logDebug("client %s: inbound Receive Maximum exceeded, refusing packet id %u",
+                     liveSession->getClientId().c_str(), publish->packetId);
+            if (publish->qos == QoS::QOS_1) {
+                PubackPacket puback{publish->packetId, admission};
+                sendPacket(puback);
+            } else {
+                PubrecPacket pubrec{publish->packetId, admission};
+                sendPacket(pubrec);
+            }
+            return;
+        }
+    }
+    ReasonCode reason = ReasonCode::SUCCESS;
+    try {
+        reason = liveSession->publish(publish->packetId, message, publish->dup);
+    } catch (...) {
+        // Routing failed; the flow never started, so its window slot (QoS 1)
+        // must not leak.
+        if (publish->qos == QoS::QOS_1) liveSession->releaseInbound(publish->packetId);
+        throw;
+    }
     if (publish->qos == QoS::QOS_1) {
         PubackPacket puback{publish->packetId, reason};
         sendPacket(puback);

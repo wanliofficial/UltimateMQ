@@ -8,11 +8,33 @@ set(CMAKE_POLICY_VERSION_MINIMUM 3.5)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
+# Default to an optimised build: a broker built without CMAKE_BUILD_TYPE
+# would otherwise compile at -O0 and run an order of magnitude slower.
+# An explicit -DCMAKE_BUILD_TYPE=... still wins.
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+    set(CMAKE_BUILD_TYPE Release CACHE STRING
+        "Build type (Release, Debug, RelWithDebInfo, MinSizeRel)" FORCE)
+endif()
+
 # The broker parses untrusted wire input; treat the default warning set as
 # part of the build (cleaned and kept clean). -Wno-unused-parameter: a long
 # tail of protocol handlers takes parameters some editions ignore.
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     add_compile_options(-Wall -Wextra -Wno-unused-parameter)
+endif()
+
+# Optional instrumentation build: -DUMQ_SANITIZE=thread|address|undefined
+# compiles the whole tree (library + tests) with the matching sanitizer.
+# ThreadSanitizer wants the symbols for precise reports; AddressSanitizer and
+# UBSan get them too since the cost only matters at -O0.
+set(UMQ_SANITIZE "" CACHE STRING "Build with sanitizer (thread, address, undefined)")
+if(UMQ_SANITIZE)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        add_compile_options(-g -fno-omit-frame-pointer "-fsanitize=${UMQ_SANITIZE}")
+        add_link_options("-fsanitize=${UMQ_SANITIZE}")
+    else()
+        message(FATAL_ERROR "UMQ_SANITIZE is only supported with GCC/Clang")
+    endif()
 endif()
 
 
@@ -68,6 +90,17 @@ target_include_directories(umq_lib PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 # TLS is required: the broker speaks plaintext when no certificate is configured
 find_package(OpenSSL REQUIRED)
 target_link_libraries(umq_lib PUBLIC OpenSSL::SSL OpenSSL::Crypto)
+
+# zlib: inflates gzip-compressed Kafka record batches. Optional so the broker
+# still builds (minus gzip produce/fetch support) on systems without it.
+find_package(ZLIB)
+if(ZLIB_FOUND)
+    target_compile_definitions(umq_lib PUBLIC UMQ_WITH_ZLIB)
+    target_link_libraries(umq_lib PUBLIC ZLIB::ZLIB)
+    message(STATUS "zlib found: Kafka gzip compression enabled")
+else()
+    message(STATUS "zlib not found - Kafka gzip-compressed batches are refused")
+endif()
 
 # Create executable
 add_executable(umq 
