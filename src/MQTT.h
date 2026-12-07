@@ -528,6 +528,13 @@ struct PingrespPacket : Packet {
 //! and Session (enforcement) without their headers including each other.
 constexpr size_t DEFAULT_MAX_SUBSCRIPTIONS = 1024;
 
+//! Default inbound Receive Maximum: the number of QoS 1/2 PUBLISH packets the
+//! broker accepts from one client before an acknowledgement frees a slot.
+//! Advertising a limit in CONNACK (MQTT-3.2.2.3.15) lets a sender keep at
+//! most this many flows outstanding; exceeding it is a Protocol Error
+//! (MQTT-4.9.0-2, RECEIVE_MAXIMUM_EXCEEDED 0x93).
+constexpr uint16_t DEFAULT_INBOUND_RECEIVE_MAXIMUM = 100;
+
 } // namespace MQTT
 
 #endif

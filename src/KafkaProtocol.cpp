@@ -280,4 +280,14 @@ std::vector<uint8_t> encodeMessageSet(const std::vector<Record>& records, int16_
     return writer.finish();
 }
 
+size_t encodedRecordSize(const Record& record, int16_t fetchVersion) {
+    // What the record contributes to the response payload: a v2 batch wraps
+    // records, so the size is the whole single-record batch; a legacy message
+    // set entry is the message plus its 12-byte offset/size prefix. Control
+    // records never appear in a legacy message set.
+    if (fetchVersion >= 2) return encodeBatch({record}).size();
+    if (record.control) return 0;
+    return 12 + encodeLegacyMessage(record, fetchVersion).size();
+}
+
 } // namespace Kafka

@@ -348,8 +348,36 @@ ReasonCode Session::publish(uint16_t packetId, const Message &message, bool dupl
     return ReasonCode::SUCCESS;
 }
 
+ReasonCode Session::admitInbound(const Message& message, uint16_t packetId) {
+    std::lock_guard<std::recursive_mutex> lock(deliveryMutex);
+    // MQTT-4.9.0-2: a sender must not have more than Receive Maximum QoS 1/2
+    // PUBLISH packets in flight at once. The broker advertises its own limit
+    // in CONNACK; exceeding it is a Protocol Error. The window covers both
+    // legs: an inbound QoS 2 flow occupies a slot until its PUBREL arrives
+    // (awaitingPubrel), an inbound QoS 1 flow until its PUBACK arrives.
+    const size_t outstanding = awaitingPubrel.size() + inboundQoS1.size();
+    if (outstanding >= inboundReceiveMaximum) {
+        logDebug("client %s: inbound Receive Maximum %u exceeded; refusing packet id %u",
+                 clientId.c_str(), inboundReceiveMaximum, packetId);
+        return ReasonCode::RECEIVE_MAXIMUM_EXCEEDED;
+    }
+    if (message.qos == QoS::QOS_2) {
+        // The reservation itself happens in publish() (before routing, to
+        // close the takeover race); here it only has to fit the window.
+        return ReasonCode::SUCCESS;
+    }
+    inboundQoS1.insert(packetId);
+    return ReasonCode::SUCCESS;
+}
+
+void Session::releaseInbound(uint16_t packetId) {
+    std::lock_guard<std::recursive_mutex> lock(deliveryMutex);
+    inboundQoS1.erase(packetId);
+}
+
 void Session::puback(uint16_t packetId) {
     std::lock_guard<std::recursive_mutex> lock(deliveryMutex);
+    inboundQoS1.erase(packetId);
     const auto it = inflightMessages.find(packetId);
     // PUBACK completes only the QoS 1 exchange (MQTT-3.4.2 / MQTT-4.3.2-3).
     if (it == inflightMessages.end() || it->second->qos != QoS::QOS_1) {

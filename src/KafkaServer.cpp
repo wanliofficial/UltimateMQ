@@ -21,6 +21,7 @@ Server::Server(int port, int32_t brokerID, std::string advertisedHost,
     broker = std::make_unique<Broker>(this->auth.get(), brokerID, std::move(stateFile),
                                       maxMessageBytes, maxLogBytes, advertisedHost,
                                       advertisedPort, allowTopicAutoCreate);
+    broker->setDelayedJoinWindow(std::chrono::milliseconds(300));
     if (!broker->load()) throw std::runtime_error("failed to load Kafka state");
 }
 

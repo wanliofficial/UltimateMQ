@@ -3,7 +3,9 @@
 
 #include "Auth.h"
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
+#include <functional>
 #include <deque>
 #include <map>
 #include <mutex>
@@ -199,6 +201,19 @@ public:
                               int32_t rebalanceTimeout,
                               const std::vector<uint8_t>& metadata,
                               const std::string& username = {});
+    //! joinGroup with an explicit delayed-join window: a JoinGroup that
+    //! starts a rebalance waits \p delayedJoin (capped by the rebalance
+    //! timeout) for further members before the member list is frozen. The
+    //! network handler passes the broker's configured window; tests pass
+    //! zero (or a chosen value) to keep control of timing.
+    JoinGroupResult joinGroupWith(const std::string& group, const std::string& memberID,
+                                  const std::string& clientID, const std::string& clientHost,
+                                  int32_t sessionTimeout, int32_t heartbeatInterval,
+                                  const std::string& protocolType, const std::string& protocol,
+                                  int32_t rebalanceTimeout,
+                                  const std::vector<uint8_t>& metadata,
+                                  const std::string& username,
+                                  std::chrono::milliseconds delayedJoin);
     void heartbeatGroup(const std::string& group, const std::string& memberID,
                         int32_t generation, const std::string& username = {});
     void leaveGroup(const std::string& group, const std::string& memberID,
@@ -215,6 +230,11 @@ public:
 
     bool load();
     bool flush();
+
+    //! The delayed-join window used by the network handler's JoinGroup.
+    //! Configured by the server at startup; not part of the Kafka protocol.
+    void setDelayedJoinWindow(std::chrono::milliseconds window) { delayedJoinWindow = window; }
+    std::chrono::milliseconds delayedJoinWindowValue() const { return delayedJoinWindow; }
 
     void failNextFileSyncForTest() { failNextFileSync = true; }
     void failNextDirectorySyncForTest() { failNextDirectorySync = true; }
@@ -258,6 +278,13 @@ private:
         int32_t rebalanceTimeout = 30000;
         std::string leader;
         State state = State::EMPTY;
+        //! When the group entered PREPARING_REBALANCE, i.e. the start of the
+        //! delayed-join window. A JoinGroup that starts a rebalance waits so
+        //! members that missed the previous generation can rejoin before the
+        //! leader is chosen and the member list is frozen - the delayed join
+        //! Apache Kafka runs instead of completing every rebalance with the
+        //! single member that happened to arrive first.
+        std::chrono::steady_clock::time_point rebalanceStartedAt{};
         std::map<std::string, GroupMember> members;
         std::map<std::pair<std::string, int32_t>, int64_t> offsets;
         std::optional<std::vector<std::pair<std::string, std::vector<uint8_t>>>> assignments;
@@ -287,6 +314,9 @@ private:
     bool dirty = false;
     mutable bool failNextFileSync = false;
     mutable bool failNextDirectorySync = false;
+    //! JoinGroup delayed-join window (see joinGroupWith); defaults to zero,
+    //! which reproduces the historical immediate-rebalance behaviour.
+    std::chrono::milliseconds delayedJoinWindow{0};
 
     Topic& requireTopic(const std::string& name, const std::string& username, bool write);
     void checkWritePermission(const std::string& topic, const std::string& username) const;

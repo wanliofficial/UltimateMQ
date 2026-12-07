@@ -47,6 +47,7 @@ constexpr int16_t TXN_OFFSET_COMMIT = 28;
 constexpr int16_t SASL_AUTHENTICATE = 36;
 constexpr int16_t ALTER_PARTITIONS = 56;
 constexpr int16_t ELECT_LEADERS = 43;
+constexpr int16_t DESCRIBE_CONFIGS = 32;
 
 void skipTags(Reader& reader, const char* location) {
     const size_t tagOffset = reader.remaining();
@@ -66,7 +67,7 @@ const std::vector<APIRange>& apiRanges() {
         {PRODUCE, 0, 3},          {FETCH, 0, 4},
         {METADATA, 0, 1},         {LIST_OFFSETS, 0, 2},
         {OFFSET_COMMIT, 0, 2},    {OFFSET_FETCH, 0, 1},
-        {FIND_COORDINATOR, 0, 0}, {JOIN_GROUP, 0, 1},
+        {FIND_COORDINATOR, 0, 1}, {JOIN_GROUP, 0, 1},
         {HEARTBEAT, 0, 0},        {LEAVE_GROUP, 0, 0},
         {SYNC_GROUP, 0, 0},       {DESCRIBE_GROUPS, 0, 0},
         {API_VERSIONS, 0, 2},     {CREATE_TOPICS, 0, 0},
@@ -76,6 +77,9 @@ const std::vector<APIRange>& apiRanges() {
         {ADD_OFFSETS_TO_TXN, 0, 0}, {END_TXN, 0, 2},
         {WRITE_TXN_MARKERS, 0, 0}, {TXN_OFFSET_COMMIT, 0, 1},
         {ALTER_PARTITIONS, 0, 0}, {ELECT_LEADERS, 0, 1},
+        // Only v0 is answered; it reports UNSUPPORTED_VERSION per resource.
+        // Declaring the range keeps the request on the schema-aware path.
+        {DESCRIBE_CONFIGS, 0, 0},
     };
     return ranges;
 }
@@ -233,17 +237,37 @@ void handleFetch(Writer& writer, Broker& broker, Reader& reader,
     auto refreshPartition = [&](FetchTopic& topic, FetchPartition& partition) {
         const size_t remaining = maxBytes < 0 || receivedBytes >= static_cast<size_t>(maxBytes)
             ? 0 : static_cast<size_t>(maxBytes) - receivedBytes;
+        // Reserve space for the partition entry itself (partition id, error
+        // code, three int64 offsets and the records length prefix) and for
+        // the aborted-transaction list (each entry is two int64s), so neither
+        // can push the partition over the remaining quota.
+        const size_t fixedOverhead = 28 + partition.result.abortedTransactions.size() * 16 + 4;
+        const size_t partitionQuota = remaining > fixedOverhead ? remaining - fixedOverhead : 0;
         const int32_t allowance = partition.maxBytes < 0 ? partition.maxBytes : static_cast<int32_t>(
-            std::min<size_t>(static_cast<size_t>(partition.maxBytes), remaining));
+            std::min<size_t>(static_cast<size_t>(partition.maxBytes), partitionQuota));
         partition.result = broker.fetch(topic.topic, partition.partition, partition.offset,
                                         allowance, username, readCommitted);
-        size_t encoded = responseBytes(partition.result);
-        if (encoded > remaining || encoded + partition.result.abortedTransactions.size() * 16 > remaining) {
-            partition.result.records.clear();
-            partition.result.abortedTransactions.clear();
-            encoded = 0;
+        if (partition.result.error == Error::NONE && !partition.result.records.empty() &&
+            responseBytes(partition.result) > partitionQuota) {
+            // The whole partition does not fit the remaining response quota.
+            // Cut the record list back to the last record that fits (the
+            // first record is always admitted, matching the broker-side
+            // rule that one oversized record is still returned) instead of
+            // dropping the partition wholesale - the previous behaviour
+            // starved every partition that followed a large one in the
+            // request, because its high watermark kept advancing while the
+            // consumer received nothing.
+            size_t used = 0;
+            size_t kept = 0;
+            while (kept < partition.result.records.size()) {
+                const size_t size = encodedRecordSize(partition.result.records[kept], version);
+                if (kept > 0 && used + size > partitionQuota) break;
+                used += size;
+                ++kept;
+            }
+            partition.result.records.resize(kept);
         }
-        receivedBytes += encoded;
+        receivedBytes += responseBytes(partition.result);
     };
     for (int32_t topicIndex = 0; topicIndex < topicCount; ++topicIndex) {
         FetchTopic topic;
@@ -478,9 +502,10 @@ void handleJoinGroup(Writer& writer, Broker& broker, Reader& reader,
     const std::string clientHost = peerHost(descriptor);
     const int32_t heartbeatInterval = std::max(1000, sessionTimeout / 3);
     try {
-        const JoinGroupResult groupResult = broker.joinGroup(
+        const JoinGroupResult groupResult = broker.joinGroupWith(
             group, memberID, clientID, clientHost, sessionTimeout, heartbeatInterval,
-            protocolType, protocol, rebalanceTimeout, metadata, username);
+            protocolType, protocol, rebalanceTimeout, metadata, username,
+            broker.delayedJoinWindowValue());
         writer.writeInt16(Error::NONE);
         writer.writeInt32(groupResult.generation);
         writer.writeString(protocol);
@@ -963,12 +988,18 @@ void handleSASLAuthenticate(Writer& writer, Reader& reader, MQTT::Auth& auth,
 }
 
 void writeUnsupported(Writer& writer, const RequestHeader& header) {
+    // A version outside the supported range must be reported with the
+    // UNSUPPORTED_VERSION (35) error code inside a body that matches the
+    // *requested* version's response schema. Returning a well-formed but
+    // successful-looking empty response (e.g. a Metadata response with zero
+    // brokers) sends the client down a misleading path; writing a bare error
+    // code without the surrounding per-partition/topic entries misaligns the
+    // schema and corrupts the stream for every request that follows.
     switch (header.apiKey) {
     case METADATA:
         writer.writeArrayLength(0);
+        if (header.apiVersion >= 1) writer.writeInt32(-1);
         writer.writeArrayLength(0);
-        writer.writeInt32(-1);
-        if (header.apiVersion >= 1) writer.writeNullableString(nullptr);
         break;
     case FETCH:
         if (header.apiVersion >= 1) writer.writeInt32(0);
@@ -979,13 +1010,24 @@ void writeUnsupported(Writer& writer, const RequestHeader& header) {
         writer.writeArrayLength(0);
         break;
     case LIST_OFFSETS:
+        if (header.apiVersion >= 2) writer.writeInt32(0);
+        writer.writeArrayLength(0);
+        break;
     case OFFSET_COMMIT:
+        writer.writeArrayLength(0);
+        break;
     case OFFSET_FETCH:
+        if (header.apiVersion >= 1) writer.writeInt32(0);
+        writer.writeArrayLength(0);
+        break;
     case CREATE_TOPICS:
     case DELETE_TOPICS:
         writer.writeArrayLength(0);
         break;
     default:
+        // Unknown API key or an API whose supported range is version-gated
+        // elsewhere: there is no response schema to fill, so the error code
+        // stands alone after the correlation id.
         writer.writeInt16(Error::UNSUPPORTED_VERSION);
         break;
     }
@@ -1161,6 +1203,24 @@ std::vector<uint8_t> Connection::dispatch(const RequestHeader& header, Reader& r
         break;
     case HEARTBEAT:
         handleHeartbeat(writer, *broker, reader, header.apiVersion, user);
+        break;
+    case DESCRIBE_CONFIGS:
+        // Not implemented. Answer with the per-resource error code inside a
+        // v0-shaped body instead of a bare code: every resource entry carries
+        // UNSUPPORTED_VERSION, so a client (the Java AdminClient probes
+        // configs at startup) sees an ordinary failure and moves on.
+        {
+            (void)reader.readStringArray();
+            const int32_t count = reader.readArrayLength();
+            writer.writeArrayLength(count);
+            for (int32_t i = 0; i < count; ++i) {
+                writer.writeInt8(reader.readInt8());
+                writer.writeString(reader.readString());
+                writer.writeInt16(Error::UNSUPPORTED_VERSION);
+                writer.writeArrayLength(0);
+                writer.writeArrayLength(0);
+            }
+        }
         break;
     case LEAVE_GROUP:
         handleLeaveGroup(writer, *broker, reader, header.apiVersion, user);

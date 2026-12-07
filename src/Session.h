@@ -92,6 +92,19 @@ public:
     //! caller must resend PUBREC with SUCCESS (MQTT-4.3.3-1) rather than report an
     //! error.
     ReasonCode publish(uint16_t packetId, const Message& message, bool duplicate = false);
+    //! MQTT 5 inbound flow control (MQTT-4.9): admit \p message into an inbound
+    //! QoS 1/2 flow only while fewer than the advertised inbound Receive Maximum
+    //! flows are outstanding, counted exactly like the outbound window (awaiting
+    //! PUBREL plus awaiting the client's PUBACK/PUBREC). Returns the reason code
+    //! for the PUBACK/PUBREC: SUCCESS, or RECEIVE_MAXIMUM_EXCEEDED when the
+    //! window is full and the packet must be refused (MQTT-4.9.0-2). A refused
+    //! packet closes the Network Connection.
+    ReasonCode admitInbound(const Message& message, uint16_t packetId);
+    //! Release the inbound QoS 1 flow-control slot for \p packetId without an
+    //! acknowledgement being processed (the flow ended in an error ack or the
+    //! connection is closing). Called with deliveryMutex held or not; it takes
+    //! the lock itself.
+    void releaseInbound(uint16_t packetId);
     void subscribe(const std::string& topic, const SubscriptionOptions& options);
     //! Remove a subscription. Returns true when one actually existed and was
     //! removed, false when there was none (MQTT 5 UNSUBACK reports the two cases
@@ -203,6 +216,12 @@ public:
         std::lock_guard<std::recursive_mutex> lock(deliveryMutex);
         receiveMaximum = limit;
     }
+    //! Set the inbound flow-control window advertised in CONNACK. Must be
+    //! called before the session resumes delivery, like setReceiveMaximum.
+    void setInboundReceiveMaximum(uint16_t limit) {
+        std::lock_guard<std::recursive_mutex> lock(deliveryMutex);
+        inboundReceiveMaximum = limit;
+    }
     //! Choose what happens when the delivery queue is full. DropNewest (the
     //! default) drops the incoming message; DropOldest evicts the oldest buffered
     //! message to keep the newest. Opt-in via FLOWMQ_QUEUE_DROP=oldest; the
@@ -270,6 +289,14 @@ private:
     //! for the life of the session so the drop-oldest comparison is total.
     unsigned long long deliverySequence = 0;
     std::set<uint16_t> awaitingPubrel;
+    //! Inbound QoS 1 packet ids awaiting the client's PUBACK, counted (with
+    //! awaitingPubrel) against the advertised inbound Receive Maximum so a
+    //！sender cannot keep more flows outstanding than the broker granted
+    //! (MQTT-4.9.0-2). Guarded by deliveryMutex.
+    std::set<uint16_t> inboundQoS1;
+    //! The inbound flow-control window advertised in CONNACK. Guarded by
+    //! deliveryMutex alongside the other inbound-flow state.
+    uint16_t inboundReceiveMaximum = DEFAULT_INBOUND_RECEIVE_MAXIMUM;
     //! Outgoing QoS 2 packet ids for which this session has sent a PUBREL and is
     //! waiting for the matching PUBCOMP. If the connection drops in that state
     //! the PUBREL is re-sent on resume (MQTT-4.4.0-1); the message itself has
