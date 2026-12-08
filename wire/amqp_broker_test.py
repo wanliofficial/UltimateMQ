@@ -404,10 +404,32 @@ def run():
         client.declare_exchange("wire.fanout", "fanout")
 
         queue = client.declare_queue(exclusive=True)
-        client.bind(queue, "wire.topic", "orders.*")
+        client.open_channel(2)
+        other_queue = client.declare_queue(exclusive=True, channel=2)
+        client.bind("", "amq.direct", "", channel=2)
+        client.publish("amq.direct", other_queue, b"implicit routing key")
+        assert client.get(other_queue)[2] == b"implicit routing key"
+        unnamed = struct.pack("!H", 0) + short_string("")
+        unbind = unnamed + short_string("amq.direct") + short_string(other_queue) + table({})
+        client.sock.sendall(method(50, 50, unbind, 2))
+        expect_method(client.sock, 50, 51, 2)
+        client.publish("amq.direct", other_queue, b"unbound")
+        assert client.get(other_queue) is None
+        client.publish("", other_queue, b"purge this")
+        assert client.get(queue) is None
+        client.sock.sendall(method(50, 30, unnamed + b"\x00", 2))
+        assert expect_method(client.sock, 50, 31, 2) == struct.pack("!I", 1)
+        client.sock.sendall(method(50, 40, unnamed + b"\x00", 2))
+        assert expect_method(client.sock, 50, 41, 2) == struct.pack("!I", 0)
+        client.close_channel(2)
+        client.open_channel(2)
+        client.sock.sendall(method(60, 70, struct.pack("!H", 0) + short_string("") + b"\x01", 2))
+        assert expect_channel_close(client, 502, 2) == (60, 70)
+        client.sock.sendall(method(20, 41, channel=2))
+        client.bind("", "wire.topic", "orders.*")
         large = bytes(range(256)) * 40
         client.publish("wire.topic", "orders.created", large)
-        delivery = client.get(queue)
+        delivery = client.get("")
         assert delivery[2] == large, "multi-frame topic delivery was corrupted"
         client.publish("wire.topic", "orders.created.detail", b"no-match")
         assert client.get(queue) is None
@@ -420,7 +442,7 @@ def run():
         assert client.get(direct_queue)[2] == b"direct"
 
         properties_queue = client.declare_queue(exclusive=True)
-        client.consume(properties_queue, "properties.consumer", no_ack=True)
+        client.consume("", "properties.consumer", no_ack=True)
         properties = (struct.pack("!H", 0x9004) + short_string("text/plain") +
                       b"\x02" + short_string("node-a"))
         client.publish("", properties_queue, b"properties", properties=properties)

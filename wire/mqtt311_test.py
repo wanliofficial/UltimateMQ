@@ -9,9 +9,7 @@ at all:
     their fixed/variable header);
   * a failed subscription is reported with the byte 0x80 in the SUBACK
     (MQTT-3.8.4-1), not a reason code, and the connection stays open;
-  * a QoS 0 PUBLISH that violates the spec (e.g. an invalid topic name) is
-    silently dropped, with no DISCONNECT (3.1.1 has no reason codes to report it
-    with), and the connection stays usable;
+  * a wildcard PUBLISH topic closes the connection without an ack or DISCONNECT;
   * the Clean Session flag (not a Session Expiry Interval) governs persistence.
 
 This probe launches the real broker and pins the 3.1.1 path end to end, so a
@@ -235,37 +233,17 @@ def case_311_invalid_filter_reports_0x80_and_stays_open():
         stop(proc, workdir)
 
 
-def case_311_qos0_invalid_topic_is_silently_dropped():
+def case_invalid_publish_closes():
     proc, port, workdir = start()
     try:
-        sub = socket.create_connection((HOST, port), timeout=5)
-        pub = socket.create_connection((HOST, port), timeout=5)
-        try:
-            sub.sendall(connect("s311drop"))
-            assert read_packet(sub)[0] & 0xF0 == 0x20, "no CONNACK for subscriber"
-            sub.sendall(subscribe(1, "keep311", qos=0))
-            assert read_packet(sub)[0] & 0xF0 == 0x90, "no SUBACK for subscriber"
-
-            pub.sendall(connect("p311drop"))
-            assert read_packet(pub)[0] & 0xF0 == 0x20, "no CONNACK for publisher"
-
-            # A QoS 0 PUBLISH to an invalid topic name (wildcard not allowed in a
-            # name). 3.1.1 has no DISCONNECT for this, so it is dropped silently.
-            pub.sendall(publish_qos0("bad/#name", b"x"))
-
-            # The subscriber is never served the bad topic, and the publisher's
-            # connection stays open (a later valid publish still lands).
-            pub.sendall(publish_qos0("keep311", b"after"))
-            header, body = read_packet(sub, timeout=3.0)
-            assert header & 0xF0 == 0x30, (
-                "no valid PUBLISH after the invalid one (connection may have been "
-                "dropped): %r" % header)
-            topic, payload = parse_publish(body)
-            assert (topic, payload) == ("keep311", b"after"), "%r/%r" % (topic, payload)
-            return "QoS 0 invalid topic silently dropped; connection stayed usable"
-        finally:
-            sub.close()
-            pub.close()
+        for qos in range(3):
+            with socket.create_connection((HOST, port), timeout=5) as publisher:
+                publisher.sendall(connect("p311invalid"))
+                assert read_packet(publisher) == (0x20, b"\x00\x00")
+                body = utf8("bad/+") + (struct.pack("!H", 1) if qos else b"")
+                publisher.sendall(bytes([0x30 | qos << 1]) + enc_len(len(body)) + body)
+                assert publisher.recv(1) == b"", "expected bare close at QoS %d" % qos
+        return "bare close at all three QoS levels"
     finally:
         stop(proc, workdir)
 
@@ -274,8 +252,8 @@ case("MQTT 3.1.1: a CONNECT/SUBSCRIBE/PUBLISH(QoS 0,1)/PUBACK round-trip with no
      case_311_basic_roundtrip)
 case("MQTT 3.1.1: an invalid topic filter is reported as 0x80 and the connection stays open",
      case_311_invalid_filter_reports_0x80_and_stays_open)
-case("MQTT 3.1.1: a QoS 0 publish to an invalid topic is silently dropped, connection stays open",
-     case_311_qos0_invalid_topic_is_silently_dropped)
+case("MQTT 3.1.1 MQTT-4.8.0-1: invalid PUBLISH topic closes without a reply",
+     case_invalid_publish_closes)
 
 failed = [n for n, ok in results if not ok]
 print("\nSUMMARY: %d/%d passed" % (len(results) - len(failed), len(results)))

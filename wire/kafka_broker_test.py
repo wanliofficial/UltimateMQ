@@ -162,7 +162,7 @@ class Kafka:
 
     def request(self, key, version, body=b"", flexible=False):
         self.correlation += 1
-        client = compact_string("wire-probe") if flexible else string("wire-probe")
+        client = string("wire-probe")
         if flexible:
             client += uvarint(0)
         payload = i16(key) + i16(version) + i32(self.correlation) + client + body
@@ -170,7 +170,7 @@ class Kafka:
         size = Reader(self.recv(4)).i32()
         response = Reader(self.recv(size))
         assert response.i32() == self.correlation
-        if flexible:
+        if flexible and key != 18:
             response.tags()
         return response
 
@@ -296,7 +296,17 @@ def run(binary, port):
                 key, minimum, maximum = versions.i16(), versions.i16(), versions.i16()
                 ranges[key] = (minimum, maximum)
             assert ranges[56] == (0, 0) and ranges[43] == (0, 1)
+            assert ranges[3] == (0, 1) and ranges[18] == (0, 2) and 32 not in ranges
             versions.done()
+
+            configs = client.request(32, 0, i32(2) + i8(2) + string("events") + i32(-1) +
+                                     i8(4) + string("1") + i32(1) + string("log.dirs"))
+            assert configs.i32() == 0 and configs.array() == 2
+            for resource_type, resource_name in [(2, "events"), (4, "1")]:
+                assert configs.i16() == 35 and configs.string(nullable=True) is None
+                assert configs.i8() == resource_type and configs.string() == resource_name
+                assert configs.array() == 0
+            configs.done()
 
             versions_v4 = client.request(18, 4, compact_string("wire-probe") +
                                          compact_string("1") + uvarint(0), flexible=True)

@@ -178,7 +178,8 @@ size_t Frame::feed(const uint8_t *buffer, size_t length) {
             // The whole Remaining Length is now known. Refuse oversized packets
             // here, before buffering a single body byte, so the per-connection
             // partial buffer can never grow past the limit plus the header.
-            if (remainingLength > maxPacketSize) {
+            // MQTT 5 §3.2.2.3.6: the advertised maximum includes the fixed header.
+            if (remainingLength + (countFixedHeader ? partial.size() : 0) > maxPacketSize) {
                 throw PacketTooLarge("packet exceeds maximum packet size");
             }
         }

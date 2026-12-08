@@ -46,6 +46,7 @@ private:
     size_t remainingLength = 0;
     //! Upper bound for one packet's Remaining Length; enforced in feed()
     size_t maxPacketSize = DEFAULT_MAX_PACKET_SIZE;
+    bool countFixedHeader = false;
 
 public:
     //! A packet whose declared Remaining Length exceeds the configured limit.
@@ -95,7 +96,10 @@ public:
     void setVersion(Version version) { this->version = version; }
     Version getVersion() const { return version; }
     //! Configure the largest Remaining Length this frame will buffer
-    void setMaxPacketSize(size_t size) { maxPacketSize = size; }
+    void setMaxPacketSize(size_t size, bool includeFixedHeader = false) {
+        maxPacketSize = size;
+        countFixedHeader = includeFixedHeader;
+    }
     size_t getMaxPacketSize() const { return maxPacketSize; }
 
     // Parse MQTT packets
