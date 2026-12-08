@@ -1,6 +1,6 @@
 # Wire tests
 
-End-to-end MQTT and AMQP conformance probes. Unlike the gtest suite under
+End-to-end MQTT, AMQP and Kafka wire probes. Unlike the gtest suite under
 `tests/`, these launch the real `flowmq` broker binary and drive it over TCP
 (or UDP for MQTT-SN), exercising the full path: packet parsing, session state,
 flow control and the socket write loop.
@@ -21,12 +21,27 @@ Or run one directly (the broker takes its port from `MQTT_PORT`):
 python3 wire/recvmax_window_test.py build/flowmq 18840
 ```
 
+## Optional third-party client tests
+
+Run separately from the dependency-free wire suite on a local test machine:
+
+```bash
+python3 -m venv /tmp/flowmq-interop-venv
+/tmp/flowmq-interop-venv/bin/python -m pip install -r wire/interop_requirements.txt
+/tmp/flowmq-interop-venv/bin/python wire/client_interop_test.py amqp
+/tmp/flowmq-interop-venv/bin/python wire/client_interop_test.py kafka
+```
+
+Each command starts its own temporary broker, prints timestamped stages, and
+enforces a 60-second deadline after launch. Timeout exits with status 124 and
+kills the worker and broker together. Use `--build DIR` for a non-default build.
+
 ## Probes
 
 | Script | Covers |
 |---|---|
 | `amqp_broker_test.py` | AMQP 0-9-1: protocol/SASL handshake, topology, direct/fanout/topic/headers routing, multi-frame and empty content, mandatory/immediate `Basic.Return`, publisher confirms, transactions, prefetch, redelivery, `basic.nack` flag combinations (a requeue nack redelivers, a `multiple` nack drops the range), durable restart recovery, authentication/ACLs, and reserved-bit rejection. |
-| `kafka_broker_test.py` | Kafka wire protocol: ApiVersions (v0/v4), Metadata v0/v1 (an empty v0 Topics array means *all* topics), CreateTopics/DeleteTopics, Produce v1-v3 (legacy and v2 record batches), Fetch v0/v3 with long polling, ListOffsets across a restart, OffsetFetch reporting `-1` for a partition with no committed offset, ElectLeaders, AlterPartitions, the Connect REST endpoint, and a second broker instance running with `FLOWMQ_KAFKA_AUTO_CREATE_TOPICS=0` where Produce/Metadata answer `UNKNOWN_TOPIC_OR_PARTITION` for unknown topics. |
+| `kafka_broker_test.py` | Kafka wire protocol: ApiVersions v0 and v4 downgrade, unadvertised DescribeConfigs v0 refusal, Metadata v0/v1 (an empty v0 Topics array means *all* topics), CreateTopics/DeleteTopics, Produce v1-v3 (legacy and v2 record batches), Fetch v0/v3 with long polling, ListOffsets across a restart, OffsetFetch reporting `-1` for a partition with no committed offset, ElectLeaders, AlterPartitions, the Connect REST endpoint, and a second broker instance running with `FLOWMQ_KAFKA_AUTO_CREATE_TOPICS=0` where Produce/Metadata answer `UNKNOWN_TOPIC_OR_PARTITION` for unknown topics. |
 | `recvmax_window_test.py` | MQTT-4.9 / §3.1.2.11.9: the Receive Maximum window holds a QoS 2 message until PUBCOMP (not PUBREC), and at QoS 1 until PUBACK. |
 | `mqtt311_test.py` | MQTT 3.1.1 (protocol level 4) over the wire, a path no other probe exercises: CONNECT/SUBSCRIBE/PUBLISH(QoS 0,1)/PUBACK round-trip with no property section; an invalid topic filter is reported as 0x80 in the SUBACK (not a reason code) and the connection stays open; a QoS 0 publish to an invalid topic is silently dropped without a DISCONNECT. |
 | `retained_messages_test.py` | Core retained-message delivery on the wire: a RETAIN=1 publish reaches a brand-new subscriber with the RETAIN flag still set (§3.3.1-9); a live delivery to an already-subscribed client has RETAIN cleared (§3.3.1-8); a zero-length RETAIN=1 payload clears the retained message; a wildcard subscription receives every matching retained message. |
@@ -75,7 +90,7 @@ python3 wire/recvmax_window_test.py build/flowmq 18840
 | `connack_topic_alias_max_test.py` | MQTT-3.1.2.9.6 / §3.3.2.3.4: a successful CONNACK carries the Topic Alias Maximum property (0x22, a positive value — the broker uses 16), and that advertised number is the exact enforcement boundary: an alias at the maximum is accepted and routed to its topic, while one above it is refused with DISCONNECT 0x94 (Topic Alias invalid). Complements `topic_alias_test.py` (which drives the resolver branches but never checks the CONNACK announcement). |
 | `server_keep_alive_test.py` | MQTT-3.1.2.10 / §3.1.2.10: when `FLOWMQ_SERVER_KEEP_ALIVE` is set below the client's requested Keep Alive, the server overrides it and MUST advertise the enforced value in the CONNACK as the Server Keep Alive property (0x13) — pinned with `FLOWMQ_SERVER_KEEP_ALIVE=30` against a client requesting 60 (property carries 30); control: when the client's Keep Alive is already tighter (10 < 30) or no server limit is configured, no override is advertised and the property is absent. (The timer-enforcement half is covered by `keepalive_timeout_test.py`.) |
 | `session_taken_over_test.py` | MQTT-3.1.4-17 / §3.1.4: when a second v5 connection arrives with the same Client Id and Clean Start 0 while the first is connected, the Server gives it the session (CONNACK success with Session Present set) and disconnects the older connection with SESSION_TAKEN_OVER (0x8E), then closes it. MQTT-3.1.4-3 and §3.1.2.5 Will handling is pinned independently: a zero-delay Will is published on takeover; a positive-delay Will is cancelled without immediate publication while Clean Start 0 continues the session; Clean Start 1 ends the old session and publishes its positive-delay Will immediately. Control: a client with a distinct id is undisturbed by another client connecting. |
-| `payload_format_invalid_test.py` | MQTT-3.3.2-5 / §3.3.2.11: a PUBLISH with Payload Format Indicator = 1 whose payload is not valid UTF-8 violates the publisher's own format claim and is refused with PAYLOAD_FORMAT_INVALID (0x99) — PUBACK 0x99 at QoS 1, PUBREC 0x99 at QoS 2, and a DISCONNECT 0x99 at QoS 0 (no ack exists). Control: a valid UTF-8 payload under the indicator is accepted (PUBBACK 0x00) and delivered. Complements `publish_property_forward_test.py` (which checks a valid payload is forwarded). |
+| `payload_format_invalid_test.py` | MQTT 5 §3.3.2.3.2: with Payload Format Indicator = 1, invalid UTF-8 is refused with 0x99 at QoS 0/1/2; valid UTF-8 containing U+0000 is accepted and delivered intact. |
 | `retain_as_published_test.py` | MQTT-3.8.3.1 / §3.3.1-8: the Retain As Published option (Subscription Options bit 3) preserves the as-published RETAIN flag on live forwards — a live non-retained publish keeps RETAIN=0 and a live publish sent with RETAIN=1 keeps RETAIN=1 (which the default would have cleared); control: without the option a live RETAIN=1 publish is forwarded with the flag cleared; a retained-snapshot delivery to a new subscriber still carries RETAIN=1 regardless of the option. |
 | `response_topic_validation_test.py` | MQTT-4.7.3-1 / MQTT-4.13.1-1: the Response Topic (property 0x08) is used as the Topic Name of a response, so it MUST be a legal Topic Name — a Response Topic containing a wildcard (`+` or `#`) or an empty one is a Protocol Error, reported as DISCONNECT 0x82 at every QoS (PUBACK/PUBREC have no reason code for it) and never routed; control: a legal Response Topic is accepted (PUBACK 0x00). Complements `publish_property_forward_test.py` (which checks a well-formed Response Topic is forwarded). |
 | `enhanced_auth_refused_test.py` | MQTT-4.12.0-1 / §3.1.2.17 / §4.12.0-7: this broker implements only username/password auth, so an enhanced-auth mechanism is refused cleanly — a CONNECT carrying an Authentication Method gets CONNACK 0x8C (Bad authentication method) and closes; Authentication Data without a Method is a Protocol Error → CONNACK 0x82 and closes; a stray AUTH packet outside any running exchange is a Protocol Error → DISCONNECT 0x82; control: a plain username/password CONNECT is accepted (CONNACK 0x00). |

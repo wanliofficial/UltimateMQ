@@ -919,7 +919,9 @@ void Connection::handleConnect(std::shared_ptr<ConnectPacket> connect) {
     connack.sessionPresent = resumed;
     if (frame.getVersion() == Version::MQTT5) {
         const size_t limit = broker ? broker->getMaxPacketSize() : Frame::DEFAULT_MAX_PACKET_SIZE;
-        connack.properties[PropertyID::MAXIMUM_PACKET_SIZE] = static_cast<uint32_t>(limit);
+        const size_t wireLimit = std::min(limit, Frame::MAX_LENGTH + 1 + Frame::MAX_REMAINING_LENGTH_BYTES);
+        frame.setMaxPacketSize(wireLimit, true);
+        connack.properties[PropertyID::MAXIMUM_PACKET_SIZE] = static_cast<uint32_t>(wireLimit);
         connack.properties[PropertyID::TOPIC_ALIAS_MAXIMUM] = TOPIC_ALIAS_MAXIMUM;
         // MQTT-3.2.2.3.15: the broker's own Receive Maximum bounds the QoS 1/2
         // PUBLISH flows a client may keep outstanding towards it.
@@ -1121,11 +1123,13 @@ void Connection::handlePublish(std::shared_ptr<PublishPacket> publish) {
     }
     // A PUBLISH topic must be a legal topic name: wildcards are never allowed
     // (MQTT-3.3.2-1). QoS 1/2 get the reason code in the ack; MQTT 5 QoS 0 is
-    // reported with a DISCONNECT (MQTT-5.4.1-1), 3.1.1 is simply dropped.
+    // reported with a DISCONNECT. In 3.1.1 close without a reply (MQTT-4.8.0-1).
     if (!Topic::isValidTopicName(publish->topicName)) {
         logDebug("client %s: invalid topic name %s", liveSession->getClientId().c_str(),
                  publish->topicName.c_str());
-        if (publish->qos == QoS::QOS_1) {
+        if (frame.getVersion() != Version::MQTT5) {
+            closeWithReason(ReasonCode::PROTOCOL_ERROR);
+        } else if (publish->qos == QoS::QOS_1) {
             PubackPacket puback{publish->packetId, ReasonCode::TOPIC_NAME_INVALID};
             sendPacket(puback);
         } else if (publish->qos == QoS::QOS_2) {
@@ -1157,7 +1161,7 @@ void Connection::handlePublish(std::shared_ptr<PublishPacket> publish) {
         // MQTT 3.1.1 has no way to report a QoS0 rejection; silently drop it
         return;
     }
-    // MQTT-3.3.2-5: a Payload Format Indicator of 1 promises the payload is
+    // MQTT 5 §3.3.2.3.2: we choose to validate indicator 1 as RFC 3629
     // UTF-8 encoded character data. When it is not, QoS 1/2 are answered with
     // PAYLOAD_FORMAT_INVALID (0x99) and a QoS 0 MQTT 5 publish is reported with
     // a DISCONNECT carrying the same code.
@@ -1166,7 +1170,7 @@ void Connection::handlePublish(std::shared_ptr<PublishPacket> publish) {
         if (pfi != publish->properties.end() &&
             std::holds_alternative<uint8_t>(pfi->second) &&
             std::get<uint8_t>(pfi->second) == 1 &&
-            !UTF8::isValid(publish->payload.data(), publish->payload.size())) {
+            !UTF8::isValidPayload(publish->payload.data(), publish->payload.size())) {
             logDebug("client %s: PUBLISH claims UTF-8 payload but it is malformed",
                      liveSession->getClientId().c_str());
             if (publish->qos == QoS::QOS_1) {

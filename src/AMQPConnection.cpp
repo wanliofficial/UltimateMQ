@@ -16,6 +16,7 @@ constexpr uint16_t REPLY_NO_CONSUMERS = 313;
 constexpr uint16_t CONNECTION_FORCED = 320;
 constexpr uint16_t INVALID_PATH = 402;
 constexpr uint16_t FRAME_ERROR = 501;
+constexpr uint16_t SYNTAX_ERROR = 502;
 constexpr uint16_t CHANNEL_ERROR = 503;
 constexpr uint16_t COMMAND_INVALID = 540;
 constexpr uint16_t NOT_IMPLEMENTED = 540;
@@ -827,6 +828,18 @@ void Connection::handleExchange(const Method& method, uint16_t channel) {
     }
 }
 
+std::string Connection::resolveQueue(std::string name, uint16_t channel, const Method& method) {
+    if (!name.empty()) return name;
+    std::lock_guard<std::mutex> lock(stateMutex);
+    const auto& last = requireChannel(channel, method.classID, method.methodID).lastDeclaredQueue;
+    if (last.empty()) {
+        // AMQP 0-9-1 queue.*.queue-known specifies 404; basic.* uses the queue-name domain's 502.
+        throw ChannelError(method.classID == CLASS_QUEUE ? NOT_FOUND : SYNTAX_ERROR,
+                           "no queue declared on this channel", method.classID, method.methodID);
+    }
+    return last;
+}
+
 void Connection::handleQueue(const Method& method, uint16_t channel) {
     Reader reader(method.arguments);
     switch (method.methodID) {
@@ -844,6 +857,10 @@ void Connection::handleQueue(const Method& method, uint16_t channel) {
         std::string name = broker->declareQueue(queue, passive, durable, exclusive,
                                                  autoDelete, id,
                                                  Writer{}.table(arguments).data());
+        {
+            std::lock_guard<std::mutex> lock(stateMutex);
+            requireChannel(channel, CLASS_QUEUE, method.methodID).lastDeclaredQueue = name;
+        }
         if (!noWait) {
             Writer response;
             response.shortString(name).u32(broker->queueMessageCount(name))
@@ -860,6 +877,10 @@ void Connection::handleQueue(const Method& method, uint16_t channel) {
         bool noWait = bit(reader, "no-wait");
         auto arguments = reader.table();
         reader.requireEnd();
+        const bool implicitQueue = queue.empty();
+        queue = resolveQueue(std::move(queue), channel, method);
+        // AMQP 0-9-1 queue.bind.routing-key: default the key only when both fields were empty.
+        if (implicitQueue && routingKey.empty()) routingKey = queue;
         broker->bindQueue(queue, exchange, routingKey, id, Writer{}.table(arguments).data());
         if (!noWait && !sendMethod(CLASS_QUEUE, 21, {}, channel)) close();
         return;
@@ -869,7 +890,7 @@ void Connection::handleQueue(const Method& method, uint16_t channel) {
         std::string queue = reader.shortString();
         bool noWait = bit(reader, "no-wait");
         reader.requireEnd();
-        size_t count = broker->purgeQueue(queue, id);
+        size_t count = broker->purgeQueue(resolveQueue(std::move(queue), channel, method), id);
         if (!noWait && !sendMethod(CLASS_QUEUE, 31, Writer{}.u32(count).data(), channel)) close();
         return;
     }
@@ -881,7 +902,7 @@ void Connection::handleQueue(const Method& method, uint16_t channel) {
         bool ifEmpty = flag(flags, 1);
         bool noWait = flag(flags, 2);
         reader.requireEnd();
-        size_t count = broker->deleteQueue(queue, ifUnused, ifEmpty, id);
+        size_t count = broker->deleteQueue(resolveQueue(std::move(queue), channel, method), ifUnused, ifEmpty, id);
         if (!noWait && !sendMethod(CLASS_QUEUE, 41, Writer{}.u32(count).data(), channel)) close();
         return;
     }
@@ -892,7 +913,7 @@ void Connection::handleQueue(const Method& method, uint16_t channel) {
         std::string routingKey = reader.shortString();
         auto arguments = reader.table();
         reader.requireEnd();
-        broker->unbindQueue(queue, exchange, routingKey, id,
+        broker->unbindQueue(resolveQueue(std::move(queue), channel, method), exchange, routingKey, id,
                             Writer{}.table(arguments).data());
         if (!sendMethod(CLASS_QUEUE, 51, {}, channel)) close();
         return;
@@ -928,7 +949,7 @@ void Connection::handleBasic(const Method& method, uint16_t channel) {
     }
     case 20: {
         (void)reader.u16();
-        std::string queue = reader.shortString();
+        std::string queue = resolveQueue(reader.shortString(), channel, method);
         std::string tag = reader.shortString();
         uint8_t flags = packedBits(reader, 4, "basic.consume");
         bool noLocal = flag(flags, 0);
@@ -1020,7 +1041,7 @@ void Connection::handleBasic(const Method& method, uint16_t channel) {
     }
     case 70: {
         (void)reader.u16();
-        std::string queue = reader.shortString();
+        std::string queue = resolveQueue(reader.shortString(), channel, method);
         bool noAck = bit(reader, "no-ack");
         reader.requireEnd();
         checkReadPermission(queue, channel, CLASS_BASIC, method.methodID);

@@ -29,11 +29,20 @@ public:
     }
 
     static bool isValid(const uint8_t* data, size_t length) {
+        return validate(data, length, false);
+    }
+
+    static bool isValidPayload(const uint8_t* data, size_t length) {
+        return validate(data, length, true);
+    }
+
+private:
+    static bool validate(const uint8_t* data, size_t length, bool allowNull) {
         size_t i = 0;
         while (i < length) {
             const uint8_t lead = data[i];
-            if (lead == 0x00) {
-                // U+0000 is forbidden outright, well-formed or not.
+            if (!allowNull && lead == 0x00) {
+                // MQTT-1.5.4-2 applies to strings, not §3.3.2.3.2 character data.
                 return false;
             }
             if (lead < 0x80) {

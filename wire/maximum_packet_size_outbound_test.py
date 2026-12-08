@@ -148,11 +148,13 @@ def parse_publish_payload(body, qos=0):
     return body[0:0] + body[off + plen:]
 
 
-def start():
+def start(server_limit=None):
     PORT[0] += 1
     mqtt_port = PORT[0]
     workdir = tempfile.mkdtemp(prefix="flowmq-mps-")
     env = dict(os.environ)
+    if server_limit is not None:
+        env["FLOWMQ_MAX_PACKET_SIZE"] = str(server_limit)
     env["MQTT_PORT"] = str(mqtt_port)
     proc = subprocess.Popen([BIN], env=env, cwd=workdir,
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -315,6 +317,31 @@ def case_no_cap_receives_large():
         pass
 
 
+def case_advertised_limit():
+    limit = 133
+    proc, port, workdir = start(limit)
+    try:
+        with socket.create_connection((HOST, port), timeout=5) as publisher:
+            publisher.sendall(connect("size-check"))
+            header, body = read_packet(publisher)
+            assert header == 0x20 and body[:2] == b"\x00\x00"
+            assert bytes([PROP_MAXIMUM_PACKET_SIZE]) + struct.pack("!I", limit) in body[3:]
+            for size in (limit, limit + 1):
+                packet = publish_qos1(1, "a", b"x" * (size - 9))
+                assert len(packet) == size
+                publisher.sendall(packet)
+                header, body = read_packet(publisher)
+                if size == limit:
+                    assert header == 0x40 and body[:2] == b"\x00\x01"
+                else:
+                    assert header == 0xe0 and body[0] == 0x95
+                    assert publisher.recv(1) == b""
+        return "two-byte Remaining Length: exact limit accepted, one over disconnected"
+    finally:
+        stop(proc, workdir)
+
+
+case("MQTT 5 §3.2.2.3.6: advertised inbound limit includes the complete header", case_advertised_limit)
 case("MQTT-3.1.2-24: a PUBLISH larger than the client's Maximum Packet Size is dropped, while a small one still arrives",
      case_oversized_dropped_small_delivered)
 case("MQTT-3.1.2-24 / MQTT-4.9.0-2: rejecting an oversized QoS 1 head delivery sends the blocked small message in the same reconnect flush",

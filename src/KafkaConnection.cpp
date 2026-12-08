@@ -77,9 +77,6 @@ const std::vector<APIRange>& apiRanges() {
         {ADD_OFFSETS_TO_TXN, 0, 0}, {END_TXN, 0, 2},
         {WRITE_TXN_MARKERS, 0, 0}, {TXN_OFFSET_COMMIT, 0, 1},
         {ALTER_PARTITIONS, 0, 0}, {ELECT_LEADERS, 0, 1},
-        // Only v0 is answered; it reports UNSUPPORTED_VERSION per resource.
-        // Declaring the range keeps the request on the schema-aware path.
-        {DESCRIBE_CONFIGS, 0, 0},
     };
     return ranges;
 }
@@ -1100,10 +1097,12 @@ void Connection::run() {
         header.correlationID = reader.readInt32();
         const bool flexible = header.apiKey == ALTER_PARTITIONS ||
                               (header.apiKey == API_VERSIONS && header.apiVersion >= 3);
-        header.clientID = flexible ? reader.readCompactNullableString() : reader.readNullableString();
+        // Apache RequestHeader v2: ClientId remains NULLABLE_STRING (KIP-482).
+        header.clientID = reader.readNullableString();
         if (flexible) skipTags(reader, "request header");
         if (header.clientID.size() > 256) throw ProtocolError("Kafka client id is too long");
-        if (!supported(header) && header.apiKey != API_VERSIONS) {
+        const bool describeConfigsRefusal = header.apiKey == DESCRIBE_CONFIGS && header.apiVersion == 0;
+        if (!supported(header) && header.apiKey != API_VERSIONS && !describeConfigsRefusal) {
             // Answer UNSUPPORTED_VERSION (35) instead of dropping the
             // connection: probing clients (AdminClient tooling) would
             // otherwise disconnect + reconnect in a loop. The unread request
@@ -1159,21 +1158,15 @@ std::vector<uint8_t> Connection::dispatch(const RequestHeader& header, Reader& r
     }
     Writer writer;
     writer.writeInt32(header.correlationID);
-    const bool flexible = header.apiKey == ALTER_PARTITIONS ||
-                          (header.apiKey == API_VERSIONS && header.apiVersion >= 3);
-    if (flexible) writer.writeUnsignedVarint(0);
+    // KIP-511: ApiVersions always uses response header v0, even for v3+.
+    if (header.apiKey == ALTER_PARTITIONS) writer.writeUnsignedVarint(0);
     switch (header.apiKey) {
     case API_VERSIONS:
         if (supported(header)) {
             writeApiVersions(writer, header.apiVersion);
         } else {
-            if (header.apiVersion >= 3) {
-                (void)reader.readCompactNullableString();
-                (void)reader.readCompactNullableString();
-                skipTags(reader, "ApiVersions body");
-            }
-            // Kafka ApiVersions v3+ uses response header v1 but an unsupported
-            // version is answered with the v0 body, including no throttle time.
+            // KIP-511: negotiate down without assuming an unsupported body's schema.
+            reader.skipRemaining();
             writeApiVersions(writer, 0, Error::UNSUPPORTED_VERSION);
         }
         break;
@@ -1210,14 +1203,18 @@ std::vector<uint8_t> Connection::dispatch(const RequestHeader& header, Reader& r
         // UNSUPPORTED_VERSION, so a client (the Java AdminClient probes
         // configs at startup) sees an ordinary failure and moves on.
         {
-            (void)reader.readStringArray();
             const int32_t count = reader.readArrayLength();
+            writer.writeInt32(0); // Apache DescribeConfigsResponse v0: throttle_time_ms precedes results.
             writer.writeArrayLength(count);
             for (int32_t i = 0; i < count; ++i) {
-                writer.writeInt8(reader.readInt8());
-                writer.writeString(reader.readString());
+                const auto resourceType = reader.readInt8();
+                const auto resourceName = reader.readString();
+                const auto keyCount = reader.readNullableArrayLength();
+                for (int32_t keyIndex = 0; keyIndex < keyCount; ++keyIndex) (void)reader.readString();
                 writer.writeInt16(Error::UNSUPPORTED_VERSION);
-                writer.writeArrayLength(0);
+                writer.writeNullableString(nullptr);
+                writer.writeInt8(resourceType);
+                writer.writeString(resourceName);
                 writer.writeArrayLength(0);
             }
         }

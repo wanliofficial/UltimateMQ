@@ -18,6 +18,7 @@ public:
     explicit Reader(const std::vector<uint8_t>& bytes);
     explicit Reader(std::vector<uint8_t>&& bytes);
     size_t remaining() const { return size - offset; }
+    void skipRemaining() { offset = size; }
     size_t position() const { return offset; }
     uint8_t readInt8();
     int16_t readInt16();

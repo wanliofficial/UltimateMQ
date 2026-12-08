@@ -4,6 +4,15 @@
 
 UltimateMQ is an experimental MQTT broker written in C++ with cursor.
 
+| Protocol target | Compatibility scope | Verification in this repository |
+|---|---|---|
+| MQTT 3.1.1 / 5.0 | QoS 0–2, sessions, retained messages and Wills; MQTT 5 enhanced authentication is refused. | Unit tests and TCP wire probes; Paho Python 2.1.0 smoke-tested for QoS 1 publish/subscribe on both versions, including U+0000 with the MQTT 5 Payload Format Indicator set. |
+| AMQP 0-9-1 | Single vhost (`/`), queue/exchange routing, acknowledgements, transactions and publisher confirms. Not AMQP 1.0. | Wire probes; Pika 1.3.2 verified for implicit queue binding, confirmed publish, get, requeue, redelivery and ack. |
+| Kafka wire protocol | Single broker, replication factor 1, uncompressed records, no log compaction. Negotiate individual API versions. | Wire probes; confluent-kafka Python 2.8.2 (librdkafka 2.8.0) verified for acknowledged produce and fetch from an explicitly assigned partition. |
+
+These tests are not protocol certification. The Kafka client smoke test does
+not cover consumer-group rebalancing, transactions or the Apache Kafka Java client.
+
 ## Prerequisites
 
 - C++ compiler with C++17 support
@@ -151,11 +160,13 @@ operations require the password file to be configured.
 
 Supported: Produce (v0-v3, legacy message sets and v2 record batches),
 Fetch (v0-v4) with long polling, ListOffsets, OffsetCommit/OffsetFetch,
-Metadata (v0-v2), ApiVersions (v0-v2 and the v4 compact form), FindCoordinator,
+Metadata (v0–1), ApiVersions (v0–2; v4 receives a downgrade response), FindCoordinator,
 the consumer-group handshake (JoinGroup/SyncGroup/Heartbeat/LeaveGroup/
 DescribeGroups), CreateTopics/DeleteTopics/ElectLeaders, the transactional
 producer APIs (InitProducerID/AddPartitionsToTxn/AddOffsetsToTxn/
 TxnOffsetCommit/EndTxn/WriteTxnMarkers) and SASL/PLAIN.
+DescribeConfigs is not advertised or implemented; a direct v0 request returns
+`UNSUPPORTED_VERSION` for each resource rather than configuration data.
 
 Topic auto-creation follows `auto.create.topics.enable` semantics:
 `FLOWMQ_KAFKA_AUTO_CREATE_TOPICS` defaults to on, so an unknown (valid) topic

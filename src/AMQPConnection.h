@@ -72,6 +72,7 @@ private:
         bool requeue = false;
     };
     struct Channel {
+        std::string lastDeclaredQueue;
         bool open = false;
         bool closing = false;
         bool flowActive = true;
@@ -175,6 +176,7 @@ private:
     void handleChannelClass(const Method& method, uint16_t channel);
     void handleExchange(const Method& method, uint16_t channel);
     void handleQueue(const Method& method, uint16_t channel);
+    std::string resolveQueue(std::string name, uint16_t channel, const Method& method);
     void handleBasic(const Method& method, uint16_t channel);
     void checkWritePermission(const std::string& topic, uint16_t channel,
                               uint16_t classID, uint16_t methodID);

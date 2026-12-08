@@ -28,6 +28,15 @@ TEST(UTF8Test, RejectsNullCharacter)
     EXPECT_FALSE(UTF8::isValid(std::string("a\xc0\x80", 3)));
 }
 
+TEST(UTF8Test, PayloadAllowsNullButNotOverlongNull)
+{
+    const uint8_t text[] = {'a', 0, 'b'};
+    const uint8_t overlong[] = {0xc0, 0x80};
+    EXPECT_TRUE(UTF8::isValidPayload(text, sizeof(text)));
+    EXPECT_FALSE(UTF8::isValid(text, sizeof(text)));
+    EXPECT_FALSE(UTF8::isValidPayload(overlong, sizeof(overlong)));
+}
+
 TEST(UTF8Test, RejectsStrayAndTruncatedSequences)
 {
     EXPECT_FALSE(UTF8::isValid(std::string("a\x80" "b", 3)));   // stray continuation

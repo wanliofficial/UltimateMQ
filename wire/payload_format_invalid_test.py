@@ -1,16 +1,10 @@
 #!/usr/bin/env python3
-"""MQTT 5 Payload Format Indicator must be honoured (MQTT-3.3.2-5 / §3.3.2.11).
+"""MQTT 5 PUBLISH Payload Format Indicator (§3.3.2.3.2).
 
 The Payload Format Indicator (property 0x01, a single byte) is the publisher's
 contract about its payload: 0 means "unspecified bytes", 1 means "the payload is
-UTF-8 encoded Unicode character data". A publisher that sets it to 1 but sends
-bytes that are not valid UTF-8 is lying about its own packet, and MQTT 5 makes
-the Server a party to that contract [MQTT-3.3.2-5]:
-
-  "If the Payload Format Indicator is 1, and the Payload contains characters
-   which are not in conformance with the Unicode specification [RFC3629], the
-   Server MUST respond to the PUBLISH packet with the reason code
-   Payload Format Invalid (0x99)."
+UTF-8 encoded Unicode character data". This broker chooses to validate it per
+RFC 3629, not the more restrictive MQTT UTF-8 Encoded String rules.
 
 The three consequences pinned here, matching the broker's three branches
 (Connection::handlePublish):
@@ -174,7 +168,7 @@ def case(name, fn):
 # A lone 0xFF byte is never valid UTF-8 (it is neither a valid start byte nor a
 # continuation byte on its own), so Payload Format Indicator = 1 is violated.
 INVALID_UTF8 = b"\xff\xfe"
-VALID_UTF8 = "héllo ☃".encode("utf-8")
+VALID_UTF8 = "héllo\0☃".encode("utf-8")
 
 
 def case_qos1_invalid_payload():
@@ -272,7 +266,8 @@ def case_valid_payload_still_accepted():
             pkt = read_packet(sub, 2.0)
             assert pkt is not None and pkt[0] & 0xF0 == 0x30, (
                 "the valid payload must be delivered to the subscriber, got %r" % (pkt,))
-            return "valid UTF-8 under PFI=1 accepted (PUBBACK 0x00) and delivered"
+            assert pkt[1].endswith(VALID_UTF8), "payload was not forwarded intact"
+            return "valid UTF-8 including U+0000 accepted and delivered intact"
         finally:
             pub.close()
             sub.close()
@@ -280,11 +275,11 @@ def case_valid_payload_still_accepted():
         stop(proc, workdir)
 
 
-case("MQTT-3.3.2-5: a QoS 1 PUBLISH with an invalid UTF-8 payload and Payload Format Indicator 1 is PUBACK 0x99",
+case("MQTT 5 §3.3.2.3.2: invalid UTF-8 at QoS 1 is PUBACK 0x99",
      case_qos1_invalid_payload)
-case("MQTT-3.3.2-5: a QoS 2 PUBLISH with an invalid UTF-8 payload and Payload Format Indicator 1 is PUBREC 0x99",
+case("MQTT 5 §3.3.2.3.2: invalid UTF-8 at QoS 2 is PUBREC 0x99",
      case_qos2_invalid_payload)
-case("MQTT-3.3.2-5: a QoS 0 PUBLISH with an invalid UTF-8 payload and Payload Format Indicator 1 is DISCONNECT 0x99",
+case("MQTT 5 §3.3.2.3.2: invalid UTF-8 at QoS 0 is DISCONNECT 0x99",
      case_qos0_invalid_payload_disconnects)
 case("MQTT 5 (control): a PUBLISH with VALID UTF-8 under Payload Format Indicator 1 is accepted and delivered",
      case_valid_payload_still_accepted)
