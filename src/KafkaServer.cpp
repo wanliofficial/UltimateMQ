@@ -2,6 +2,8 @@
 #include "Log.h"
 #include <cerrno>
 #include <cstring>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <stdexcept>
 #include <unistd.h>
@@ -70,6 +72,12 @@ void Server::acceptClient() {
     if (!running || connections.size() >= maxConnections) {
         ::close(socket);
         return;
+    }
+    // Kafka clients send many small request/response pairs. Without TCP_NODELAY
+    // Nagle plus the peer's delayed ACK adds ~40 ms to every response.
+    const int noDelay = 1;
+    if (::setsockopt(socket, IPPROTO_TCP, TCP_NODELAY, &noDelay, sizeof(noDelay)) != 0) {
+        MQTT::logError("cannot set TCP_NODELAY on Kafka connection: %s", std::strerror(errno));
     }
     auto connection = std::make_shared<Connection>(
         socket, broker.get(), TLS, writeTimeoutMs, maxRequestBytes, auth.get(),

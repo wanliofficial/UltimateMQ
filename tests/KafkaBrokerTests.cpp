@@ -58,6 +58,57 @@ TEST(KafkaBrokerTest, ProducesAndFetchesOrderedRecords) {
     EXPECT_EQ(broker.fetch("events", 0, 3, 1024, {}).error, Error::OFFSET_OUT_OF_RANGE);
 }
 
+TEST(KafkaBrokerTest, OffsetCheckpointSurvivesRestartWithoutStateRewrite) {
+    const std::string path = temporaryStatePath();
+    std::filesystem::remove(path);
+    {
+        Broker writer(nullptr, 1, path);
+        writer.createTopic("events", 1, 1, {}, {});
+        std::vector<ProducedRecord> records;
+        records.push_back({std::nullopt, std::vector<uint8_t>{'v'}, 1000, {}});
+        ASSERT_EQ(writer.produce("events", 0, records, 1, {}).error, Error::NONE);
+        ASSERT_TRUE(writer.flush());
+    }
+    {
+        Broker reader(nullptr, 1, path);
+        ASSERT_TRUE(reader.load());
+        EXPECT_EQ(reader.fetch("events", 0, 0, 1024, {}).records.size(), 1U);
+    }
+    std::filesystem::remove(path);
+}
+
+TEST(KafkaBrokerTest, TornOffsetCheckpointFallsBackToSnapshotOffsets) {
+    const std::string path = temporaryStatePath();
+    const std::string checkpoint = path + ".offset";
+    std::filesystem::remove(path);
+    {
+        Broker writer(nullptr, 1, path);
+        writer.createTopic("events", 1, 1, {}, {});
+        std::vector<ProducedRecord> records;
+        records.push_back({std::nullopt, std::vector<uint8_t>{'v'}, 1000, {}});
+        ASSERT_EQ(writer.produce("events", 0, records, 1, {}).error, Error::NONE);
+        ASSERT_TRUE(writer.flush());
+        ASSERT_TRUE(std::filesystem::exists(checkpoint));
+
+        // A checkpoint torn by a crash must not poison recovery: the offsets
+        // embedded in the snapshot still describe the log.
+        std::ifstream in(checkpoint, std::ios::binary | std::ios::ate);
+        const std::streamoff size = in.tellg();
+        in.clear();
+        in.seekg(0);
+        std::string bytes(static_cast<size_t>(size), '\0');
+        in.read(bytes.data(), static_cast<std::streamsize>(size));
+        std::ofstream out(checkpoint, std::ios::binary | std::ios::trunc);
+        out.write(bytes.data(), std::max<std::streamsize>(0, size - 12));
+        out.close();
+
+        Broker reader(nullptr, 1, path);
+        ASSERT_TRUE(reader.load());
+        EXPECT_EQ(reader.fetch("events", 0, 0, 1024, {}).records.size(), 1U);
+    }
+    std::filesystem::remove(path);
+}
+
 TEST(KafkaBrokerTest, IdempotentDuplicateReturnsOriginalOffset) {
     Broker broker;
     broker.createTopic("events", 1, 1, {}, {});
