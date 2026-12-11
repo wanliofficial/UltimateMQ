@@ -52,16 +52,16 @@ constexpr int16_t INVALID_PRECONDITION = 44;
 constexpr int16_t UNKNOWN_SERVER_ERROR = -1;
 constexpr int16_t OUT_OF_ORDER_SEQUENCE_NUMBER = 45;
 constexpr int16_t INVALID_PRODUCER_EPOCH = 47;
-constexpr int16_t INVALID_TXN_STATE = 51;
-constexpr int16_t INVALID_TXN_TIMEOUT = 52;
-constexpr int16_t CONCURRENT_TRANSACTIONS = 53;
-constexpr int16_t TRANSACTIONAL_ID_NOT_FOUND = 55;
+constexpr int16_t INVALID_TXN_STATE = 48;
+constexpr int16_t INVALID_TXN_TIMEOUT = 50;
+constexpr int16_t CONCURRENT_TRANSACTIONS = 51;
+constexpr int16_t TRANSACTIONAL_ID_NOT_FOUND = 105;
 constexpr int16_t SASL_AUTHENTICATION_FAILED = 58;
 constexpr int16_t UNKNOWN_PRODUCER_ID = 59;
-constexpr int16_t UNKNOWN_COMPRESSION_TYPE = 49;
+constexpr int16_t UNKNOWN_COMPRESSION_TYPE = 76;
 constexpr int16_t INVALID_RECORD = 87;
 constexpr int16_t INVALID_TIMESTAMP_RECORD = 89;
-constexpr int16_t TRANSACTIONAL_ID_AUTHORIZATION_FAILED = 90;
+constexpr int16_t TRANSACTIONAL_ID_AUTHORIZATION_FAILED = 53;
 } // namespace Error
 
 } // namespace Kafka

@@ -1,11 +1,44 @@
+#include <cstdio>
 #include "KafkaProtocol.h"
 #include "KafkaErrors.h"
 #include "KafkaWire.h"
 #include <algorithm>
 #include <limits>
+#include <zlib.h>
 
 namespace Kafka {
 namespace {
+
+// Decompress a gzip-wrapped (RFC 1952) record payload. The output is bounded to
+// guard against decompression bombs; the wire batch itself is already size-checked.
+std::vector<uint8_t> gzipDecompress(const std::vector<uint8_t>& input) {
+    constexpr size_t MAX_OUTPUT = 256u * 1024u * 1024u;
+    z_stream stream{};
+    if (inflateInit2(&stream, 16 + MAX_WBITS) != Z_OK) {
+        throw BrokerError(Error::CORRUPT_MESSAGE, "cannot initialize gzip decompressor");
+    }
+    stream.next_in = const_cast<Bytef*>(input.data());
+    stream.avail_in = static_cast<uInt>(input.size());
+    std::vector<uint8_t> output;
+    uint8_t buffer[16384];
+    int result = Z_OK;
+    while (result != Z_STREAM_END) {
+        stream.next_out = buffer;
+        stream.avail_out = sizeof(buffer);
+        result = inflate(&stream, Z_NO_FLUSH);
+        if (result != Z_OK && result != Z_STREAM_END) {
+            inflateEnd(&stream);
+            throw BrokerError(Error::CORRUPT_MESSAGE, "gzip decompression failed");
+        }
+        output.insert(output.end(), buffer, buffer + (sizeof(buffer) - stream.avail_out));
+        if (output.size() > MAX_OUTPUT) {
+            inflateEnd(&stream);
+            throw BrokerError(Error::CORRUPT_MESSAGE, "gzip decompressed payload too large");
+        }
+    }
+    inflateEnd(&stream);
+    return output;
+}
 
 ProducedRecord decodeOldMessage(Reader& reader, size_t maxMessageBytes) {
     const int64_t messageOffset = reader.readInt64();
@@ -53,7 +86,9 @@ ProducedRecord decodeBatchRecord(Reader& reader, int64_t baseTimestamp,
     record.timestamp = baseTimestamp + timestampDelta;
     record.producerID = producerID;
     record.producerEpoch = producerEpoch;
-    record.sequence = baseSequence + offsetDelta;
+    // baseSequence is -1 for non-idempotent producers: keep the sequence at -1
+    // for every record instead of turning it into a bogus 0,1,2,... series.
+    record.sequence = producerID < 0 ? -1 : baseSequence + offsetDelta;
     const int32_t keyLength = body.readVarint();
     if (keyLength < -1) throw BrokerError(Error::CORRUPT_MESSAGE, "invalid record key length");
     if (keyLength >= 0) record.key = body.readRaw(static_cast<size_t>(keyLength));
@@ -96,8 +131,9 @@ std::vector<ProducedRecord> decodeBatch(Reader& reader, size_t maxMessageBytes,
     std::vector<uint8_t> crcInput(batch.begin() + 9, batch.end());
     if (crc32c(crcInput) != expectedCRC) throw BrokerError(Error::CORRUPT_MESSAGE, "record batch CRC mismatch");
     const int16_t attributes = body.readInt16();
-    if ((attributes & 0x07) != 0) {
-        throw BrokerError(Error::UNKNOWN_COMPRESSION_TYPE, "compressed batches are unsupported");
+    const int16_t compressionCodec = attributes & 0x07;
+    if (compressionCodec != 0 && compressionCodec != 1) {
+        throw BrokerError(Error::UNKNOWN_COMPRESSION_TYPE, "unsupported compression codec");
     }
     if ((attributes & 0x10) != 0 && !allowTransactions) {
         throw BrokerError(Error::UNSUPPORTED_FOR_MESSAGE_FORMAT,
@@ -114,14 +150,17 @@ std::vector<ProducedRecord> decodeBatch(Reader& reader, size_t maxMessageBytes,
     const int16_t producerEpoch = body.readInt16();
     const int32_t baseSequence = body.readInt32();
     const int32_t recordCount = body.readInt32();
-    if (recordCount < 0 || static_cast<size_t>(recordCount) > body.remaining() + 1) {
+    std::vector<uint8_t> recordBytes = body.readRaw(body.remaining());
+    if (compressionCodec == 1) recordBytes = gzipDecompress(recordBytes);
+    Reader recordsReader(std::move(recordBytes));
+    if (recordCount < 0 || static_cast<size_t>(recordCount) > recordsReader.remaining() + 1) {
         throw BrokerError(Error::CORRUPT_MESSAGE, "invalid record count");
     }
     std::vector<ProducedRecord> records;
     int64_t expectedDelta = 0;
     for (int32_t i = 0; i < recordCount; ++i) {
         int32_t offsetDelta = 0;
-        ProducedRecord record = decodeBatchRecord(body, firstTimestamp, offsetDelta,
+        ProducedRecord record = decodeBatchRecord(recordsReader, firstTimestamp, offsetDelta,
                                                   producerID, producerEpoch, baseSequence);
         if (offsetDelta != expectedDelta) {
             throw BrokerError(Error::CORRUPT_MESSAGE, "record batch offset metadata mismatch");
@@ -129,7 +168,7 @@ std::vector<ProducedRecord> decodeBatch(Reader& reader, size_t maxMessageBytes,
         records.push_back(std::move(record));
         ++expectedDelta;
     }
-    if (body.remaining() != 0 || lastOffsetDelta != recordCount - 1) {
+    if (recordsReader.remaining() != 0 || lastOffsetDelta != recordCount - 1) {
         throw BrokerError(Error::CORRUPT_MESSAGE, "record batch offset metadata mismatch");
     }
     return records;

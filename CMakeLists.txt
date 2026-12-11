@@ -29,6 +29,7 @@ add_library(flowmq_lib STATIC
     src/AMQPStore.cpp
     src/KafkaWire.cpp
     src/KafkaBroker.cpp
+    src/KafkaLog.cpp
     src/KafkaProtocol.cpp
     src/KafkaConnection.cpp
     src/KafkaServer.cpp
@@ -57,6 +58,10 @@ target_include_directories(flowmq_lib PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 # TLS is required: the broker speaks plaintext when no certificate is configured
 find_package(OpenSSL REQUIRED)
 target_link_libraries(flowmq_lib PUBLIC OpenSSL::SSL OpenSSL::Crypto)
+
+# zlib is used to decompress gzip record batches
+find_package(ZLIB REQUIRED)
+target_link_libraries(flowmq_lib PUBLIC ZLIB::ZLIB)
 
 # Create executable
 add_executable(flowmq 

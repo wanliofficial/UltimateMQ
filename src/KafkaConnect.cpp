@@ -1,3 +1,4 @@
+#include <vector>
 #include "KafkaConnect.h"
 #include "Log.h"
 #include <arpa/inet.h>

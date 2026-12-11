@@ -1,3 +1,4 @@
+#include <cstdio>
 #include "KafkaConnection.h"
 #include "KafkaErrors.h"
 #include "KafkaProtocol.h"
@@ -34,17 +35,21 @@ constexpr int16_t HEARTBEAT = 12;
 constexpr int16_t LEAVE_GROUP = 13;
 constexpr int16_t SYNC_GROUP = 14;
 constexpr int16_t DESCRIBE_GROUPS = 15;
+constexpr int16_t LIST_GROUPS = 16;
 constexpr int16_t SASL_HANDSHAKE = 17;
 constexpr int16_t API_VERSIONS = 18;
 constexpr int16_t CREATE_TOPICS = 19;
 constexpr int16_t DELETE_TOPICS = 20;
+constexpr int16_t DELETE_RECORDS = 21;
 constexpr int16_t INIT_PRODUCER_ID = 22;
 constexpr int16_t ADD_PARTITIONS_TO_TXN = 24;
 constexpr int16_t ADD_OFFSETS_TO_TXN = 25;
 constexpr int16_t END_TXN = 26;
 constexpr int16_t WRITE_TXN_MARKERS = 27;
 constexpr int16_t TXN_OFFSET_COMMIT = 28;
+constexpr int16_t DESCRIBE_CONFIGS = 32;
 constexpr int16_t SASL_AUTHENTICATE = 36;
+constexpr int16_t CREATE_PARTITIONS = 37;
 constexpr int16_t ALTER_PARTITIONS = 56;
 constexpr int16_t ELECT_LEADERS = 43;
 
@@ -64,13 +69,16 @@ void skipTags(Reader& reader, const char* location) {
 const std::vector<APIRange>& apiRanges() {
     static const std::vector<APIRange> ranges = {
         {PRODUCE, 0, 3},          {FETCH, 0, 4},
-        {METADATA, 0, 1},         {LIST_OFFSETS, 0, 2},
+        {METADATA, 0, 4},         {LIST_OFFSETS, 0, 2},
         {OFFSET_COMMIT, 0, 2},    {OFFSET_FETCH, 0, 1},
         {FIND_COORDINATOR, 0, 0}, {JOIN_GROUP, 0, 1},
         {HEARTBEAT, 0, 0},        {LEAVE_GROUP, 0, 0},
         {SYNC_GROUP, 0, 0},       {DESCRIBE_GROUPS, 0, 0},
+        {LIST_GROUPS, 0, 0},
         {API_VERSIONS, 0, 2},     {CREATE_TOPICS, 0, 0},
-        {DELETE_TOPICS, 0, 0},    {SASL_HANDSHAKE, 0, 1},
+        {DELETE_TOPICS, 0, 0},    {DELETE_RECORDS, 0, 0},
+        {DESCRIBE_CONFIGS, 1, 1}, {CREATE_PARTITIONS, 0, 0},
+        {SASL_HANDSHAKE, 0, 1},
         {SASL_AUTHENTICATE, 0, 0},
         {INIT_PRODUCER_ID, 0, 0},  {ADD_PARTITIONS_TO_TXN, 0, 0},
         {ADD_OFFSETS_TO_TXN, 0, 0}, {END_TXN, 0, 2},
@@ -119,8 +127,12 @@ void writeMetadata(Writer& writer, Broker& broker, Reader& reader,
     const int32_t requestedCount = reader.readNullableArrayLength();
     std::vector<std::string> requested;
     for (int32_t i = 0; i < requestedCount; ++i) requested.push_back(reader.readString());
-    // Kafka Metadata v0-v3 requests contain only Topics; v1 adds fields to the response.
+    // Kafka Metadata v4 adds allow_auto_topic_creation after the topics array.
+    if (version >= 4) (void)reader.readBoolean();
 
+    // Response layout: throttle_time_ms (v3+), brokers, cluster_id (v2+),
+    // controller_id (v1+), topics. Each broker carries a nullable rack (v1+).
+    if (version >= 3) writer.writeInt32(0);
     writer.writeArrayLength(1);
     writer.writeInt32(broker.brokerID());
     writer.writeString(broker.advertisedHost());
@@ -128,10 +140,11 @@ void writeMetadata(Writer& writer, Broker& broker, Reader& reader,
     if (version >= 1) {
         writer.writeNullableString(nullptr);
     }
+    if (version >= 2) writer.writeNullableString(nullptr);
+    if (version >= 1) writer.writeInt32(broker.brokerID());
 
     const std::vector<TopicMetadata> topics = broker.topics(requested, true, username,
                                                             requestedCount < 0);
-    if (version >= 1) writer.writeInt32(broker.brokerID());
     writer.writeArrayLength(topics.size());
     for (const TopicMetadata& topic : topics) {
         writer.writeInt16(topic.error);
@@ -522,7 +535,9 @@ void handleSyncGroup(Writer& writer, Broker& broker, Reader& reader, int16_t ver
     const int32_t assignmentCount = reader.readArrayLength();
     std::vector<std::pair<std::string, std::vector<uint8_t>>> assignments;
     for (int32_t i = 0; i < assignmentCount; ++i) {
-        assignments.emplace_back(reader.readString(), reader.readBytes());
+        std::string member = reader.readString();
+        std::vector<uint8_t> assignment = reader.readBytes();
+        assignments.emplace_back(std::move(member), std::move(assignment));
     }
     if (version >= 1) writer.writeInt32(0);
     try {
@@ -559,6 +574,155 @@ void handleDescribeGroups(Writer& writer, Broker& broker, Reader& reader, int16_
     }
 }
 
+void handleListGroups(Writer& writer, Broker& broker, const std::string& username) {
+    const std::vector<GroupDescription> groups = broker.describeGroups({}, username);
+    writer.writeInt16(Error::NONE);
+    writer.writeArrayLength(groups.size());
+    for (const GroupDescription& group : groups) {
+        writer.writeString(group.groupID);
+        writer.writeString(group.protocolType);
+    }
+}
+
+void handleDeleteRecords(Writer& writer, Broker& broker, Reader& reader,
+                         const std::string& username) {
+    struct PartResult {
+        int32_t partition;
+        OffsetResult result;
+    };
+    struct TopicResult {
+        std::string topic;
+        std::vector<PartResult> partitions;
+    };
+    std::vector<TopicResult> topics;
+    const int32_t topicCount = reader.readArrayLength();
+    for (int32_t i = 0; i < topicCount; ++i) {
+        TopicResult topic;
+        topic.topic = reader.readString();
+        const int32_t partitionCount = reader.readArrayLength();
+        for (int32_t j = 0; j < partitionCount; ++j) {
+            const int32_t partition = reader.readInt32();
+            const int64_t offset = reader.readInt64();
+            topic.partitions.push_back(
+                {partition, broker.deleteRecords(topic.topic, partition, offset, username)});
+        }
+        topics.push_back(std::move(topic));
+    }
+    (void)reader.readInt32(); // timeout_ms
+    writer.writeInt32(0);     // throttle_time_ms (v0+)
+    writer.writeArrayLength(topics.size());
+    for (const TopicResult& topic : topics) {
+        writer.writeString(topic.topic);
+        writer.writeArrayLength(topic.partitions.size());
+        for (const PartResult& partition : topic.partitions) {
+            writer.writeInt32(partition.partition);
+            writer.writeInt64(partition.result.error == Error::NONE ? partition.result.offset : -1);
+            writer.writeInt16(partition.result.error);
+        }
+    }
+}
+
+void handleDescribeConfigs(Writer& writer, Broker& broker, Reader& reader,
+                           int16_t version, const std::string& username) {
+    struct Resource {
+        uint8_t type = 0;
+        std::string name;
+        std::vector<std::string> keys;
+        bool allKeys = true;
+    };
+    std::vector<Resource> resources;
+    const int32_t resourceCount = reader.readArrayLength();
+    for (int32_t i = 0; i < resourceCount; ++i) {
+        Resource resource;
+        resource.type = reader.readInt8();
+        resource.name = reader.readString();
+        const int32_t keyCount = reader.readNullableArrayLength();
+        resource.allKeys = keyCount < 0;
+        for (int32_t k = 0; k < keyCount; ++k) resource.keys.push_back(reader.readString());
+        resources.push_back(std::move(resource));
+    }
+    if (version >= 1) (void)reader.readBoolean(); // include_synonyms
+    if (version >= 3) (void)reader.readBoolean(); // include_documentation
+
+    if (version >= 1) writer.writeInt32(0);       // throttle_time_ms
+    writer.writeArrayLength(resources.size());
+    for (const Resource& resource : resources) {
+        const int32_t topicType = 2; // ConfigResource.Type.TOPIC
+        const std::vector<TopicMetadata> meta =
+            resource.type == topicType
+                ? broker.topics({resource.name}, false, username, false)
+                : std::vector<TopicMetadata>{};
+        const int16_t error = resource.type != topicType
+                                  ? Error::INVALID_REQUEST
+                                  : (meta.empty() ? Error::UNKNOWN_TOPIC_OR_PARTITION
+                                                  : meta.front().error);
+        writer.writeInt16(error);
+        writer.writeNullableString(nullptr);
+        writer.writeInt8(resource.type);
+        writer.writeString(resource.name);
+        if (error != Error::NONE) {
+            writer.writeArrayLength(0);
+            continue;
+        }
+        const std::map<std::string, std::string>& configs = meta.front().configs;
+        std::vector<std::pair<std::string, std::string>> entries;
+        if (resource.allKeys) {
+            for (const auto& config : configs) entries.push_back(config);
+        } else {
+            for (const std::string& key : resource.keys) {
+                auto found = configs.find(key);
+                if (found != configs.end()) entries.push_back(*found);
+            }
+        }
+        writer.writeArrayLength(entries.size());
+        for (const auto& entry : entries) {
+            writer.writeString(entry.first);
+            writer.writeNullableString(&entry.second);
+            writer.writeBoolean(false);            // read_only
+            if (version >= 1) writer.writeInt8(1); // config_source (DYNAMIC_TOPIC_CONFIG)
+            if (version == 0) writer.writeBoolean(false); // is_default (v0 only)
+            writer.writeBoolean(false);            // is_sensitive
+            if (version >= 1) writer.writeArrayLength(0); // synonyms
+        }
+    }
+}
+
+void handleCreatePartitions(Writer& writer, Broker& broker, Reader& reader,
+                            const std::string& username) {
+    struct Result {
+        std::string topic;
+        int16_t error;
+        std::string message;
+    };
+    std::vector<Result> results;
+    const int32_t count = reader.readArrayLength();
+    for (int32_t i = 0; i < count; ++i) {
+        const std::string topic = reader.readString();
+        const int32_t newCount = reader.readInt32();
+        const int32_t assignmentCount = reader.readNullableArrayLength();
+        for (int32_t j = 0; j < assignmentCount; ++j) {
+            const int32_t brokerCount = reader.readArrayLength();
+            for (int32_t k = 0; k < brokerCount; ++k) (void)reader.readInt32();
+        }
+        try {
+            broker.createPartitions(topic, newCount, username);
+            results.push_back({topic, Error::NONE, {}});
+        } catch (const BrokerError& error) {
+            results.push_back({topic, error.code, error.what()});
+        }
+    }
+    (void)reader.readInt32();   // timeout_ms
+    (void)reader.readBoolean(); // validate_only
+    writer.writeInt32(0);       // throttle_time_ms
+    writer.writeArrayLength(results.size());
+    for (const Result& result : results) {
+        writer.writeString(result.topic);
+        writer.writeInt16(result.error);
+        if (result.error == Error::NONE) writer.writeNullableString(nullptr);
+        else writer.writeNullableString(&result.message);
+    }
+}
+
 void handleCreateTopics(Writer& writer, Broker& broker, Reader& reader,
                         const std::string& username) {
     const int32_t count = reader.readArrayLength();
@@ -580,7 +744,11 @@ void handleCreateTopics(Writer& writer, Broker& broker, Reader& reader,
         std::map<std::string, std::string> configs;
         const int32_t configCount = reader.readNullableArrayLength();
         for (int32_t j = 0; j < configCount; ++j) {
-            configs[reader.readString()] = reader.readNullableString();
+            // Read in order: assignment evaluation order is right-to-left, so
+            // inlining both calls would swap the name and the value.
+            const std::string key = reader.readString();
+            const std::string value = reader.readNullableString();
+            configs[key] = value;
         }
         try {
             if (assignments > 0) throw BrokerError(Error::INVALID_REPLICA_ASSIGNMENT,
@@ -1044,7 +1212,7 @@ void Connection::run() {
         header.correlationID = reader.readInt32();
         const bool flexible = header.apiKey == ALTER_PARTITIONS ||
                               (header.apiKey == API_VERSIONS && header.apiVersion >= 3);
-        header.clientID = flexible ? reader.readCompactNullableString() : reader.readNullableString();
+        header.clientID = reader.readNullableString();
         if (flexible) skipTags(reader, "request header");
         if (header.clientID.size() > 256) throw ProtocolError("Kafka client id is too long");
         if (!supported(header) && header.apiKey != API_VERSIONS) {
@@ -1068,11 +1236,11 @@ void Connection::run() {
         }
         Writer prefix;
         prefix.writeInt32(static_cast<int32_t>(response.size()));
-        const std::vector<uint8_t> prefixBytes = prefix.finish();
-        if (!writeAll(prefixBytes.data(), prefixBytes.size()) ||
-            !writeAll(response.data(), response.size())) {
-            return;
-        }
+        std::vector<uint8_t> frame = prefix.finish();
+        frame.insert(frame.end(), response.begin(), response.end());
+        // One write per response: splitting the 4-byte length prefix from the
+        // body invites a Nagle/delayed-ACK stall on the peer.
+        if (!writeAll(frame.data(), frame.size())) return;
         if (authenticationFailed) return;
     }
 }
@@ -1086,8 +1254,7 @@ std::vector<uint8_t> Connection::dispatch(const RequestHeader& header, Reader& r
     }
     Writer writer;
     writer.writeInt32(header.correlationID);
-    const bool flexible = header.apiKey == ALTER_PARTITIONS ||
-                          (header.apiKey == API_VERSIONS && header.apiVersion >= 3);
+    const bool flexible = header.apiKey == ALTER_PARTITIONS;
     if (flexible) writer.writeUnsignedVarint(0);
     switch (header.apiKey) {
     case API_VERSIONS:
@@ -1140,11 +1307,23 @@ std::vector<uint8_t> Connection::dispatch(const RequestHeader& header, Reader& r
     case DESCRIBE_GROUPS:
         handleDescribeGroups(writer, *broker, reader, header.apiVersion, user);
         break;
+    case LIST_GROUPS:
+        handleListGroups(writer, *broker, user);
+        break;
     case CREATE_TOPICS:
         handleCreateTopics(writer, *broker, reader, user);
         break;
     case DELETE_TOPICS:
         handleDeleteTopics(writer, *broker, reader, user);
+        break;
+    case DELETE_RECORDS:
+        handleDeleteRecords(writer, *broker, reader, user);
+        break;
+    case DESCRIBE_CONFIGS:
+        handleDescribeConfigs(writer, *broker, reader, header.apiVersion, user);
+        break;
+    case CREATE_PARTITIONS:
+        handleCreatePartitions(writer, *broker, reader, user);
         break;
     case SASL_HANDSHAKE:
         handleSASLHandshake(writer, reader);
