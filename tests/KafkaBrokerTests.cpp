@@ -1238,6 +1238,44 @@ TEST(KafkaBrokerTest, InitProducerIdRotationLeavesALoadableSnapshot) {
     std::filesystem::remove_all(path + ".d");
 }
 
+TEST(KafkaBrokerTest, CreateTopicValidateOnlyDoesNotCreate) {
+    Broker broker;
+    // The dry run passes every check but leaves the topic map untouched.
+    broker.createTopic("dry", 2, 1, {{"retention.ms", "1000"}}, {}, true);
+    EXPECT_EQ(broker.partitions("dry").size(), 0U);
+    EXPECT_EQ(broker.topics({"dry"}, false, "", false).at(0).error,
+              Error::UNKNOWN_TOPIC_OR_PARTITION);
+
+    // Validation still runs: bad topology, name and config all throw.
+    EXPECT_THROW(broker.createTopic("dry", 0, 1, {}, {}, true), BrokerError);
+    EXPECT_THROW(broker.createTopic("dry", 1, 2, {}, {}, true), BrokerError);
+    EXPECT_THROW(broker.createTopic("bad/topic", 1, 1, {}, {}, true), BrokerError);
+    EXPECT_THROW(broker.createTopic("dry", 1, 1, {{"segment.bytes", "10"}}, {}, true),
+                 BrokerError);
+
+    broker.createTopic("dry", 2, 1, {}, {});
+    EXPECT_EQ(broker.partitions("dry").size(), 2U);
+    // Existence is checked before the dry-run short circuit.
+    try {
+        broker.createTopic("dry", 2, 1, {}, {}, true);
+        FAIL() << "expected TOPIC_ALREADY_EXISTS";
+    } catch (const BrokerError& error) {
+        EXPECT_EQ(error.code, Error::TOPIC_ALREADY_EXISTS);
+    }
+}
+
+TEST(KafkaBrokerTest, CreatePartitionsValidateOnlyDoesNotCreate) {
+    Broker broker;
+    broker.createTopic("parts", 1, 1, {}, {});
+    broker.createPartitions("parts", 3, {}, true);
+    EXPECT_EQ(broker.partitions("parts").size(), 1U);
+    // Failing validations still fire on a dry run.
+    EXPECT_THROW(broker.createPartitions("parts", 1, {}, true), BrokerError);
+    EXPECT_THROW(broker.createPartitions("missing", 2, {}, true), BrokerError);
+    broker.createPartitions("parts", 3, {}, false);
+    EXPECT_EQ(broker.partitions("parts").size(), 3U);
+}
+
 TEST(KafkaBrokerTest, AlterConfigsReplacesTopicConfigs) {
     Broker broker;
     broker.createTopic("cfg", 1, 1, {{"retention.ms", "1000"}}, {});

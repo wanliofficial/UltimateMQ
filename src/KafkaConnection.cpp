@@ -92,11 +92,11 @@ const std::vector<APIRange>& apiRanges() {
         {HEARTBEAT, 0, 3},        {LEAVE_GROUP, 0, 3},
         {SYNC_GROUP, 0, 3},       {DESCRIBE_GROUPS, 0, 4},
         {LIST_GROUPS, 0, 4},
-        {API_VERSIONS, 0, 2},     {CREATE_TOPICS, 0, 0},
-        {DELETE_TOPICS, 0, 0},    {DELETE_RECORDS, 0, 0},
+        {API_VERSIONS, 0, 2},     {CREATE_TOPICS, 0, 4},
+        {DELETE_TOPICS, 0, 3},    {DELETE_RECORDS, 0, 0},
         {DESCRIBE_CONFIGS, 0, 1}, {ALTER_CONFIGS, 0, 1},
         {INCREMENTAL_ALTER_CONFIGS, 0, 0},
-        {CREATE_PARTITIONS, 0, 0},
+        {CREATE_PARTITIONS, 0, 1},
         {DESCRIBE_LOG_DIRS, 1, 1},
         {SASL_HANDSHAKE, 0, 1},
         {SASL_AUTHENTICATE, 0, 0},
@@ -1681,32 +1681,45 @@ void handleDeleteAcls(Writer& writer, Broker& broker, Reader& reader, int16_t ve
 }
 
 void handleCreatePartitions(Writer& writer, Broker& broker, Reader& reader,
-                            const std::string& username) {
+                            int16_t version, const std::string& username) {
+    struct TopicRequest {
+        std::string topic;
+        int32_t newCount;
+    };
+    std::vector<TopicRequest> requests;
+    const int32_t count = reader.readArrayLength();
+    for (int32_t i = 0; i < count; ++i) {
+        TopicRequest request;
+        request.topic = reader.readString();
+        request.newCount = reader.readInt32();
+        const int32_t assignmentCount = reader.readNullableArrayLength();
+        for (int32_t j = 0; j < assignmentCount; ++j) {
+            const int32_t brokerCount = reader.readArrayLength();
+            for (int32_t k = 0; k < brokerCount; ++k) (void)reader.readInt32();
+        }
+        requests.push_back(std::move(request));
+    }
+    // As in CreateTopics: validate_only trails the topic array, so parsing must
+    // finish before the first partition is opened.
+    (void)reader.readInt32();                       // timeout_ms
+    const bool validateOnly = reader.readBoolean(); // validate_only (since v0)
+
     struct Result {
         std::string topic;
         int16_t error;
         std::string message;
     };
     std::vector<Result> results;
-    const int32_t count = reader.readArrayLength();
-    for (int32_t i = 0; i < count; ++i) {
-        const std::string topic = reader.readString();
-        const int32_t newCount = reader.readInt32();
-        const int32_t assignmentCount = reader.readNullableArrayLength();
-        for (int32_t j = 0; j < assignmentCount; ++j) {
-            const int32_t brokerCount = reader.readArrayLength();
-            for (int32_t k = 0; k < brokerCount; ++k) (void)reader.readInt32();
-        }
+    for (const TopicRequest& request : requests) {
         try {
-            broker.createPartitions(topic, newCount, username);
-            results.push_back({topic, Error::NONE, {}});
+            broker.createPartitions(request.topic, request.newCount, username, validateOnly);
+            results.push_back({request.topic, Error::NONE, {}});
         } catch (const BrokerError& error) {
-            results.push_back({topic, error.code, error.what()});
+            results.push_back({request.topic, error.code, error.what()});
         }
     }
-    (void)reader.readInt32();   // timeout_ms
-    (void)reader.readBoolean(); // validate_only
-    writer.writeInt32(0);       // throttle_time_ms
+    (void)version;
+    writer.writeInt32(0); // throttle_time_ms
     writer.writeArrayLength(results.size());
     for (const Result& result : results) {
         writer.writeString(result.topic);
@@ -1717,53 +1730,89 @@ void handleCreatePartitions(Writer& writer, Broker& broker, Reader& reader,
 }
 
 void handleCreateTopics(Writer& writer, Broker& broker, Reader& reader,
-                        const std::string& username) {
-    const int32_t count = reader.readArrayLength();
-    struct TopicResult {
+                        int16_t version, const std::string& username) {
+    struct TopicRequest {
         std::string topic;
-        int16_t error;
+        int32_t partitions;
+        int16_t replicationFactor;
+        int32_t assignments;
+        std::map<std::string, std::string> configs;
     };
-    std::vector<TopicResult> results;
+    std::vector<TopicRequest> requests;
+    const int32_t count = reader.readArrayLength();
     for (int32_t i = 0; i < count; ++i) {
-        const std::string topic = reader.readString();
-        const int32_t partitions = reader.readInt32();
-        const int16_t replicationFactor = reader.readInt16();
-        const int32_t assignments = reader.readNullableArrayLength();
-        for (int32_t j = 0; j < assignments; ++j) {
+        TopicRequest request;
+        request.topic = reader.readString();
+        request.partitions = reader.readInt32();
+        request.replicationFactor = reader.readInt16();
+        request.assignments = reader.readNullableArrayLength();
+        for (int32_t j = 0; j < request.assignments; ++j) {
             (void)reader.readInt32();
             const int32_t replicas = reader.readArrayLength();
             for (int32_t k = 0; k < replicas; ++k) (void)reader.readInt32();
         }
-        std::map<std::string, std::string> configs;
         const int32_t configCount = reader.readNullableArrayLength();
         for (int32_t j = 0; j < configCount; ++j) {
             // Read in order: assignment evaluation order is right-to-left, so
             // inlining both calls would swap the name and the value.
             const std::string key = reader.readString();
             const std::string value = reader.readNullableString();
-            configs[key] = value;
+            request.configs[key] = value;
         }
-        try {
-            if (assignments > 0) throw BrokerError(Error::INVALID_REPLICA_ASSIGNMENT,
-                                                  "manual replica assignment is unsupported");
-            broker.createTopic(topic, partitions, replicationFactor, configs, username);
-            results.push_back({topic, Error::NONE});
-        } catch (const BrokerError& error) {
-            results.push_back({topic, error.code});
-        }
+        requests.push_back(std::move(request));
     }
+    // timeout_ms and validate_only trail the topic array. They must be parsed
+    // before any topic is created, otherwise validate_only is still unread when
+    // the first createTopic call would already have written to disk.
     (void)reader.readInt32();
+    const bool validateOnly = version >= 1 && reader.readBoolean();
+
+    struct TopicResult {
+        std::string topic;
+        int16_t error;
+        std::string message;
+    };
+    std::vector<TopicResult> results;
+    for (const TopicRequest& request : requests) {
+        TopicResult result{request.topic, Error::NONE, {}};
+        try {
+            if (request.assignments > 0) {
+                throw BrokerError(Error::INVALID_REPLICA_ASSIGNMENT,
+                                  "manual replica assignment is unsupported");
+            }
+            int32_t partitions = request.partitions;
+            int16_t replicationFactor = request.replicationFactor;
+            // KIP-464 (v4): -1 means "use the broker default" (1 here), and is
+            // only legal when no manual assignment is supplied.
+            if (version >= 4 && request.assignments <= 0) {
+                if (partitions == -1) partitions = 1;
+                if (replicationFactor == -1) replicationFactor = 1;
+            }
+            broker.createTopic(request.topic, partitions, replicationFactor, request.configs,
+                               username, validateOnly);
+        } catch (const BrokerError& error) {
+            result.error = error.code;
+            result.message = error.what();
+        }
+        results.push_back(std::move(result));
+    }
+    if (version >= 2) writer.writeInt32(0); // throttle_time_ms
     writer.writeArrayLength(results.size());
     for (const TopicResult& result : results) {
         writer.writeString(result.topic);
         writer.writeInt16(result.error);
+        if (version >= 1) {
+            if (result.error == Error::NONE) writer.writeNullableString(nullptr);
+            else writer.writeNullableString(&result.message);
+        }
     }
 }
 
 void handleDeleteTopics(Writer& writer, Broker& broker, Reader& reader,
-                        const std::string& username) {
+                        int16_t version, const std::string& username) {
     const std::vector<std::string> topics = reader.readStringArray();
     (void)reader.readInt32();
+    if (version >= 1) writer.writeInt32(0); // throttle_time_ms
     writer.writeArrayLength(topics.size());
     for (const std::string& topic : topics) {
         writer.writeString(topic);
@@ -2415,7 +2464,11 @@ void writeUnsupported(Writer& writer, const RequestHeader& header) {
         writer.writeArrayLength(0);
         break;
     case CREATE_TOPICS:
+        if (header.apiVersion >= 2) writer.writeInt32(0);
+        writer.writeArrayLength(0);
+        break;
     case DELETE_TOPICS:
+        if (header.apiVersion >= 1) writer.writeInt32(0);
         writer.writeArrayLength(0);
         break;
     default:
@@ -2625,10 +2678,10 @@ std::vector<uint8_t> handleRequest(Broker& broker, MQTT::Auth* auth, Session& se
         handleOffsetDelete(writer, broker, reader, session.user);
         break;
     case CREATE_TOPICS:
-        handleCreateTopics(writer, broker, reader, session.user);
+        handleCreateTopics(writer, broker, reader, header.apiVersion, session.user);
         break;
     case DELETE_TOPICS:
-        handleDeleteTopics(writer, broker, reader, session.user);
+        handleDeleteTopics(writer, broker, reader, header.apiVersion, session.user);
         break;
     case DELETE_RECORDS:
         handleDeleteRecords(writer, broker, reader, session.user);
@@ -2655,7 +2708,7 @@ std::vector<uint8_t> handleRequest(Broker& broker, MQTT::Auth* auth, Session& se
         handleListTransactions(writer, broker, reader, session.user);
         break;
     case CREATE_PARTITIONS:
-        handleCreatePartitions(writer, broker, reader, session.user);
+        handleCreatePartitions(writer, broker, reader, header.apiVersion, session.user);
         break;
     case SASL_HANDSHAKE:
         handleSASLHandshake(writer, reader);
