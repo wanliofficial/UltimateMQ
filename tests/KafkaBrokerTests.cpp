@@ -141,6 +141,30 @@ TEST(KafkaBrokerTest, RejectsInvalidTopologyAndOversizedRecords) {
     EXPECT_EQ(broker.produce("events", 0, records, 1, {}).error, Error::MESSAGE_TOO_LARGE);
 }
 
+TEST(KafkaBrokerTest, CommittedOffsetLeaderEpochSurvivesRestart) {
+    // KIP-320: the leader epoch a consumer commits with rides along with the
+    // offset, so OffsetFetch v5+ can hand it back after a restart.
+    const std::string path = temporaryStatePath();
+    std::remove(path.c_str());
+    {
+        Broker writer(nullptr, 7, path);
+        writer.createTopic("events", 1, 1, {}, {});
+        writer.commitOffset("group", -1, "", "events", 0, 5, {}, 12);
+        const OffsetResult stored = writer.fetchOffsets("group", {{"events", 0}}, {}).at({"events", 0});
+        EXPECT_EQ(stored.offset, 5);
+        EXPECT_EQ(stored.leaderEpoch, 12);
+        ASSERT_TRUE(writer.flush());
+    }
+    {
+        Broker reader(nullptr, 7, path);
+        ASSERT_TRUE(reader.load());
+        const OffsetResult stored = reader.fetchOffsets("group", {{"events", 0}}, {}).at({"events", 0});
+        EXPECT_EQ(stored.offset, 5);
+        EXPECT_EQ(stored.leaderEpoch, 12);
+    }
+    std::remove(path.c_str());
+}
+
 TEST(KafkaBrokerTest, PersistsTopicsRecordsAndOffsets) {
     const std::string path = temporaryStatePath();
     std::remove(path.c_str());

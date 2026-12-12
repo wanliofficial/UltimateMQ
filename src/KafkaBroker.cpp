@@ -22,6 +22,7 @@ constexpr int32_t STATE_MAGIC_V2 = 0x4B464D35;   // v2: metadata only, records l
 constexpr int32_t STATE_MAGIC_V3 = 0x4B464D37;   // v3: per-partition leader epoch cache
 constexpr int32_t STATE_MAGIC_V4 = 0x4B464D38;   // v4: producer transactional flag
 constexpr int32_t STATE_MAGIC_V5 = 0x4B464D39;   // v5: Kafka ACL bindings appended
+constexpr int32_t STATE_MAGIC_V6 = 0x4B464D3A;   // v6: committed offsets carry a leader epoch
 constexpr int32_t OFFSET_CHECKPOINT_MAGIC = 0x4B464D36; // v1: per-partition offsets, written in place
 constexpr size_t MAX_TOPICS = 10000;
 constexpr size_t MAX_PARTITIONS = 10000;
@@ -303,7 +304,7 @@ void Broker::deleteTopic(const std::string& name, const std::string& username) {
     if (found == topicMap.end()) {
         throw BrokerError(Error::UNKNOWN_TOPIC_OR_PARTITION, "unknown topic");
     }
-    std::map<std::string, std::map<std::pair<std::string, int32_t>, int64_t>> originalOffsets;
+    std::map<std::string, std::map<std::pair<std::string, int32_t>, CommittedOffset>> originalOffsets;
     std::map<std::string, ProducerState> originalProducers;
     std::vector<std::pair<std::tuple<std::string, int32_t, int64_t>, SequenceState>> originalSequences;
     for (auto& group : groups) {
@@ -942,7 +943,7 @@ void Broker::finishTxnLocked(const std::string& transactionalID, ProducerState& 
         std::map<int64_t, PartitionProducerState> producerStates;
     };
     std::vector<PartitionBackup> backups;
-    std::map<std::string, std::map<std::pair<std::string, int32_t>, int64_t>> oldOffsets;
+    std::map<std::string, std::map<std::pair<std::string, int32_t>, CommittedOffset>> oldOffsets;
     for (const auto& key : completed) {
         auto found = topicMap.find(key.first);
         if (found == topicMap.end() || found->second.partitions.count(key.second) == 0) {
@@ -983,7 +984,7 @@ void Broker::finishTxnLocked(const std::string& transactionalID, ProducerState& 
             for (const auto& entry : producer.pendingOffsets) {
                 const auto& key = entry.first;
                 if (entry.second == -1) groups[std::get<0>(key)].offsets.erase({std::get<1>(key), std::get<2>(key)});
-                else groups[std::get<0>(key)].offsets[{std::get<1>(key), std::get<2>(key)}] = entry.second;
+                else groups[std::get<0>(key)].offsets[{std::get<1>(key), std::get<2>(key)}] = {entry.second, -1};
             }
         }
         producer.stage = ProducerState::Stage::EMPTY;
@@ -1225,7 +1226,8 @@ void Broker::createPartitions(const std::string& name, int32_t newCount,
 
 void Broker::commitOffset(const std::string& group, int32_t generation,
                           const std::string& memberID, const std::string& topic,
-                          int32_t partition, int64_t offset, const std::string& username) {
+                          int32_t partition, int64_t offset, const std::string& username,
+                          int32_t leaderEpoch) {
     if (group.empty()) throw BrokerError(Error::INVALID_GROUP_ID, "empty group id");
     if (offset < -1) throw BrokerError(Error::INVALID_COMMIT_OFFSET_SIZE, "invalid offset");
     checkGroupPermission(group, username, MQTT::Auth::KafkaOperation::GROUP_READ);
@@ -1257,7 +1259,7 @@ void Broker::commitOffset(const std::string& group, int32_t generation,
     const std::optional<Group> originalState = originalGroup == groups.end()
         ? std::nullopt : std::optional<Group>(originalGroup->second);
     if (offset == -1) groups[group].offsets.erase({topic, partition});
-    else groups[group].offsets[{topic, partition}] = offset;
+    else groups[group].offsets[{topic, partition}] = {offset, leaderEpoch};
     dirty = true;
     if (!flushLocked()) {
         if (originalState) groups[group] = *originalState;
@@ -1289,7 +1291,8 @@ Broker::fetchOffsets(const std::string& group,
         for (const auto& committed : groupFound->second.offsets) {
             try {
                 checkReadPermission(committed.first.first, username);
-                result[committed.first] = {committed.second, -1, Error::NONE};
+                result[committed.first] = {committed.second.offset, -1, Error::NONE,
+                                           committed.second.leaderEpoch};
             } catch (const BrokerError& error) {
                 result[committed.first] = {-1, -1, error.code};
             }
@@ -1306,16 +1309,20 @@ Broker::fetchOffsets(const std::string& group,
                 continue;
             }
             int64_t offset = -1;
+            int32_t leaderEpoch = -1;
             if (groupFound != groups.end()) {
                 auto committed = groupFound->second.offsets.find(partition);
-                if (committed != groupFound->second.offsets.end()) offset = committed->second;
+                if (committed != groupFound->second.offsets.end()) {
+                    offset = committed->second.offset;
+                    leaderEpoch = committed->second.leaderEpoch;
+                }
             }
             // A partition with no committed offset (none was ever stored, or a
             // -1 tombstone was committed) reports offset = -1 with error NONE:
             // the consumer then applies its own auto.offset.reset policy.
             // Substituting logStartOffset here would present "earliest" as a
             // real committed position and defeat auto.offset.reset=latest.
-            result[partition] = {offset, -1, Error::NONE};
+            result[partition] = {offset, -1, Error::NONE, leaderEpoch};
         } catch (const BrokerError& error) {
             result[partition] = {-1, -1, error.code};
         }
@@ -2258,7 +2265,8 @@ uint32_t Broker::stateFingerprint() const {
             body.writeString(group.first);
             body.writeString(offset.first.first);
             body.writeInt32(offset.first.second);
-            body.writeInt64(offset.second);
+            body.writeInt64(offset.second.offset);
+            body.writeInt32(offset.second.leaderEpoch);
         }
     }
     body.writeArrayLength(producerStates.size());
@@ -2442,7 +2450,8 @@ bool Broker::writeSnapshot(const std::string& path) const {
             body.writeString(group.first);
             body.writeString(offset.first.first);
             body.writeInt32(offset.first.second);
-            body.writeInt64(offset.second);
+            body.writeInt64(offset.second.offset);
+            body.writeInt32(offset.second.leaderEpoch);
         }
     }
     body.writeArrayLength(producerStates.size());
@@ -2513,7 +2522,7 @@ bool Broker::writeSnapshot(const std::string& path) const {
     }
     const std::vector<uint8_t> payload = body.finish();
     Writer output;
-    output.writeInt32(STATE_MAGIC_V5);
+    output.writeInt32(STATE_MAGIC_V6);
     output.writeInt32(static_cast<int32_t>(crc32c(payload)));
     output.writeRaw(payload);
     const std::vector<uint8_t> bytes = output.finish();
@@ -2615,9 +2624,11 @@ bool Broker::load() {
         const int32_t magic = reader.readInt32();
         legacy = magic == STATE_MAGIC;
         const bool epochSnapshot = magic == STATE_MAGIC_V3 || magic == STATE_MAGIC_V4 ||
-                                    magic == STATE_MAGIC_V5;
-        const bool transactionalFlag = magic == STATE_MAGIC_V4 || magic == STATE_MAGIC_V5;
-        const bool aclSection = magic == STATE_MAGIC_V5;
+                                    magic == STATE_MAGIC_V5 || magic == STATE_MAGIC_V6;
+        const bool transactionalFlag = magic == STATE_MAGIC_V4 || magic == STATE_MAGIC_V5 ||
+                                       magic == STATE_MAGIC_V6;
+        const bool aclSection = magic == STATE_MAGIC_V5 || magic == STATE_MAGIC_V6;
+        const bool offsetLeaderEpoch = magic == STATE_MAGIC_V6;
         if (!legacy && magic != STATE_MAGIC_V2 && !epochSnapshot) return false;
         const uint32_t checksum = static_cast<uint32_t>(reader.readInt32());
         std::vector<uint8_t> payload = reader.readRaw(reader.remaining());
@@ -2700,9 +2711,11 @@ bool Broker::load() {
             const std::string topic = body.readString();
             const int32_t partition = body.readInt32();
             const int64_t offset = body.readInt64();
+            const int32_t committedEpoch = offsetLeaderEpoch ? body.readInt32() : -1;
             if (group.empty() || offset < 0 || partition < 0 || loadedTopics.count(topic) == 0 ||
                 loadedTopics.at(topic).partitions.count(partition) == 0 ||
-                !loadedGroups[group].offsets.emplace(std::make_pair(topic, partition), offset).second) {
+                !loadedGroups[group].offsets.emplace(std::make_pair(topic, partition),
+                                                     CommittedOffset{offset, committedEpoch}).second) {
                 return false;
             }
         }
