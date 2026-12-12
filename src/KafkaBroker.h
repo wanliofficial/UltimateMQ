@@ -209,6 +209,12 @@ public:
                                           int32_t generation);
     std::vector<GroupDescription> describeGroups(const std::vector<std::string>& groups,
                                                  const std::string& username = {});
+    //! DeleteGroups (API 42): drops the named groups together with their
+    //! committed offsets. A group that still has members is refused with
+    //! NON_EMPTY_GROUP, matching Kafka's coordinator, and an unknown group is
+    //! GROUP_ID_NOT_FOUND; the ACL check is reported per group.
+    std::map<std::string, int16_t> deleteGroups(const std::vector<std::string>& groups,
+                                                const std::string& username = {});
 
     OffsetResult deleteRecords(const std::string& topic, int32_t partition,
                                int64_t beforeOffset, const std::string& username = {});

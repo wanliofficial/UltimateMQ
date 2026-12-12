@@ -536,6 +536,71 @@ TEST(KafkaBrokerTest, OffsetDeletionAndDedicatedGroupACL) {
     std::remove(aclPath.c_str());
 }
 
+TEST(KafkaBrokerTest, DeletesGroupsAndTheirOffsets) {
+    const std::string path = temporaryStatePath();
+    std::remove(path.c_str());
+    {
+        Broker broker(nullptr, 1, path);
+        broker.createTopic("events", 1, 1, {}, {});
+        std::vector<ProducedRecord> records;
+        records.push_back({std::nullopt, std::vector<uint8_t>{'v'}, 1000, {}});
+        ASSERT_EQ(broker.produce("events", 0, records, 1, {}).error, Error::NONE);
+        broker.commitOffset("stale", -1, "", "events", 0, 1, {});
+        // A group with live members cannot be deleted: the coordinator expects
+        // the members to leave first.
+        const auto joined = broker.joinGroup("live", "m", "c", "127.0.0.1", 10000, 3000,
+                                             "consumer", "range", 10000, {});
+        ASSERT_EQ(joined.members.size(), 1U);
+        const auto results = broker.deleteGroups({"stale", "live", "absent"}, {});
+        EXPECT_EQ(results.at("stale"), Error::NONE);
+        EXPECT_EQ(results.at("live"), Error::NON_EMPTY_GROUP);
+        EXPECT_EQ(results.at("absent"), Error::GROUP_ID_NOT_FOUND);
+        // The committed offsets went with the group.
+        EXPECT_EQ(broker.fetchOffsets("stale", {{"events", 0}}, {}).at({"events", 0}).offset, -1);
+        // Leaving makes it deletable, and the deletion is durable.
+        broker.leaveGroup("live", "m");
+        EXPECT_EQ(broker.deleteGroups({"live"}, {}).at("live"), Error::NONE);
+        ASSERT_TRUE(broker.flush());
+    }
+    {
+        Broker reader(nullptr, 1, path);
+        ASSERT_TRUE(reader.load());
+        EXPECT_EQ(reader.fetchOffsets("stale", {{"events", 0}}, {}).at({"events", 0}).offset, -1);
+        EXPECT_EQ(reader.fetchOffsets("live", {{"events", 0}}, {}).at({"events", 0}).offset, -1);
+        for (const GroupDescription& group : reader.describeGroups({}, {})) {
+            EXPECT_NE(group.groupID, "stale");
+            EXPECT_NE(group.groupID, "live");
+        }
+    }
+    std::remove(path.c_str());
+}
+
+TEST(KafkaBrokerTest, DeleteGroupsRequiresGroupDeletePermission) {
+    const std::string aclPath = temporaryStatePath() + ".acl";
+    {
+        std::ofstream acl(aclPath);
+        acl << "admin,cluster-admin,cluster\n"
+               "consumer,group-write,workers\n"
+               "consumer,group-read,workers\n"
+               "consumer,group-delete,workers\n"
+               "consumer,group-read,other\n"
+               "consumer,group-write,other\n"
+               "consumer,group-delete,other\n";
+    }
+    MQTT::Auth auth;
+    ASSERT_TRUE(auth.loadAcl(aclPath));
+    Broker broker(&auth);
+    broker.createTopic("events", 1, 1, {}, "admin");
+    broker.commitOffset("workers", -1, "", "events", 0, 1, "consumer");
+    broker.commitOffset("other", -1, "", "events", 0, 1, "consumer");
+    const auto denied = broker.deleteGroups({"other", "workers"}, "intruder");
+    EXPECT_EQ(denied.at("other"), Error::GROUP_AUTHORIZATION_FAILED);
+    EXPECT_EQ(denied.at("workers"), Error::GROUP_AUTHORIZATION_FAILED);
+    EXPECT_EQ(broker.deleteGroups({"workers"}, "consumer").at("workers"), Error::NONE);
+    EXPECT_EQ(broker.deleteGroups({"other"}, "consumer").at("other"), Error::NONE);
+    std::remove(aclPath.c_str());
+}
+
 TEST(KafkaBrokerTest, TopicAutoCreateKnob) {
     // Default: auto-create on, the historical behaviour of this broker and
     // Apache Kafka's classic auto.create.topics.enable default.

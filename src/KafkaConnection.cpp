@@ -52,6 +52,7 @@ constexpr int16_t SASL_AUTHENTICATE = 36;
 constexpr int16_t CREATE_PARTITIONS = 37;
 constexpr int16_t ALTER_PARTITIONS = 56;
 constexpr int16_t ELECT_LEADERS = 43;
+constexpr int16_t DELETE_GROUPS = 42;
 
 void skipTags(Reader& reader, const char* location) {
     const size_t tagOffset = reader.remaining();
@@ -84,6 +85,7 @@ const std::vector<APIRange>& apiRanges() {
         {ADD_OFFSETS_TO_TXN, 0, 0}, {END_TXN, 0, 2},
         {WRITE_TXN_MARKERS, 0, 0}, {TXN_OFFSET_COMMIT, 0, 1},
         {ALTER_PARTITIONS, 0, 0}, {ELECT_LEADERS, 0, 1},
+        {DELETE_GROUPS, 0, 1},
     };
     return ranges;
 }
@@ -606,6 +608,24 @@ void handleDescribeGroups(Writer& writer, Broker& broker, Reader& reader, int16_
             writer.writeNullableBytes(&member.metadata);
             writer.writeNullableBytes(nullptr);
         }
+    }
+}
+
+void handleDeleteGroups(Writer& writer, Broker& broker, Reader& reader,
+                        const std::string& username) {
+    const int32_t count = reader.readArrayLength();
+    std::vector<std::string> names;
+    names.reserve(static_cast<size_t>(std::max(count, 0)));
+    for (int32_t i = 0; i < count; ++i) names.push_back(reader.readString());
+    const std::map<std::string, int16_t> results = broker.deleteGroups(names, username);
+    // DeleteGroupsResponse carries throttle_time_ms in every version (v0-v1 are
+    // non-flexible), then one result per requested group.
+    writer.writeInt32(0);
+    writer.writeArrayLength(names.size());
+    for (const std::string& name : names) {
+        writer.writeString(name);
+        auto found = results.find(name);
+        writer.writeInt16(found == results.end() ? Error::UNKNOWN_SERVER_ERROR : found->second);
     }
 }
 
@@ -1374,6 +1394,9 @@ std::vector<uint8_t> Connection::dispatch(const RequestHeader& header, Reader& r
         break;
     case LIST_GROUPS:
         handleListGroups(writer, *broker, user);
+        break;
+    case DELETE_GROUPS:
+        handleDeleteGroups(writer, *broker, reader, user);
         break;
     case CREATE_TOPICS:
         handleCreateTopics(writer, *broker, reader, user);
