@@ -255,7 +255,7 @@ void Broker::validatePartitionElection(const std::string& topic, int32_t partiti
 void Broker::createTopic(const std::string& name, int32_t partitions,
                          int16_t replicationFactor,
                          const std::map<std::string, std::string>& configs,
-                         const std::string& username) {
+                         const std::string& username, bool validateOnly) {
     if (!validTopicName(name)) throw BrokerError(Error::INVALID_TOPIC, "invalid topic name");
     if (partitions < 1 || static_cast<size_t>(partitions) > MAX_PARTITIONS) {
         throw BrokerError(Error::INVALID_PARTITIONS, "invalid partition count");
@@ -281,6 +281,10 @@ void Broker::createTopic(const std::string& name, int32_t partitions,
     if (partitionCount + static_cast<size_t>(partitions) > MAX_PARTITIONS) {
         throw BrokerError(Error::UNKNOWN_SERVER_ERROR, "partition limit reached");
     }
+    // CreateTopics v1 validate_only: every check above ran, but nothing is
+    // created. Kafka validates the whole request before mutating state, so
+    // returning here matches its "dry run" semantics exactly.
+    if (validateOnly) return;
     Topic topic;
     topic.name = name;
     topic.configs = configs;
@@ -1267,7 +1271,7 @@ OffsetResult Broker::deleteRecords(const std::string& topicName, int32_t partiti
 }
 
 void Broker::createPartitions(const std::string& name, int32_t newCount,
-                              const std::string& username) {
+                              const std::string& username, bool validateOnly) {
     checkClusterPermission(username);
     checkWritePermission(name, username);
     std::lock_guard<std::mutex> lock(mutex);
@@ -1284,6 +1288,9 @@ void Broker::createPartitions(const std::string& name, int32_t newCount,
     if (partitionCount + static_cast<size_t>(newCount - currentCount) > MAX_PARTITIONS) {
         throw BrokerError(Error::UNKNOWN_SERVER_ERROR, "partition limit reached");
     }
+    // CreatePartitions has carried validate_only since v0; the flag used to be
+    // read and discarded, which silently created partitions on a dry run.
+    if (validateOnly) return;
     if (!openNewPartitions(found->second, currentCount, newCount)) {
         throw BrokerError(Error::UNKNOWN_SERVER_ERROR, "cannot create partition log");
     }

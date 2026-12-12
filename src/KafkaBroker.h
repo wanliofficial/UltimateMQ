@@ -250,7 +250,7 @@ public:
 
     void createTopic(const std::string& name, int32_t partitions, int16_t replicationFactor,
                      const std::map<std::string, std::string>& configs,
-                     const std::string& username);
+                     const std::string& username, bool validateOnly = false);
     void deleteTopic(const std::string& name, const std::string& username);
     std::vector<TopicMetadata> topics(const std::vector<std::string>& requested,
                                       bool allowAutoCreate, const std::string& username,
@@ -450,7 +450,7 @@ public:
     OffsetResult deleteRecords(const std::string& topic, int32_t partition,
                                int64_t beforeOffset, const std::string& username = {});
     void createPartitions(const std::string& topic, int32_t newCount,
-                          const std::string& username = {});
+                          const std::string& username = {}, bool validateOnly = false);
 
     bool load();
     bool flush();
