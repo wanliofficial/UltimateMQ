@@ -60,6 +60,7 @@ constexpr int16_t DELETE_GROUPS = 42;
 constexpr int16_t OFFSET_DELETE = 47;
 constexpr int16_t LIST_PARTITION_REASSIGNMENTS = 46;
 constexpr int16_t DESCRIBE_CLUSTER = 60;
+constexpr int16_t DESCRIBE_TOPIC_PARTITIONS = 75;
 constexpr int16_t DESCRIBE_PRODUCERS = 61;
 constexpr int16_t DESCRIBE_TRANSACTIONS = 65;
 constexpr int16_t LIST_TRANSACTIONS = 66;
@@ -99,6 +100,7 @@ const std::vector<APIRange>& apiRanges() {
         {ADD_OFFSETS_TO_TXN, 0, 0}, {END_TXN, 0, 2},
         {WRITE_TXN_MARKERS, 0, 0}, {TXN_OFFSET_COMMIT, 0, 1},
         {LIST_PARTITION_REASSIGNMENTS, 0, 0}, {DESCRIBE_CLUSTER, 0, 1},
+        {DESCRIBE_TOPIC_PARTITIONS, 0, 0},
         {DESCRIBE_PRODUCERS, 0, 0},
         {ALTER_PARTITIONS, 0, 0}, {ELECT_LEADERS, 0, 1},
         {DELETE_GROUPS, 0, 1}, {OFFSET_DELETE, 0, 0},
@@ -115,6 +117,7 @@ bool isFlexible(int16_t apiKey, int16_t apiVersion) {
     case ALTER_PARTITIONS:
     case LIST_PARTITION_REASSIGNMENTS:
     case DESCRIBE_CLUSTER:
+    case DESCRIBE_TOPIC_PARTITIONS:
     case DESCRIBE_PRODUCERS:
     case DESCRIBE_TRANSACTIONS:
     case LIST_TRANSACTIONS:
@@ -960,6 +963,172 @@ void handleAlterConfigs(Writer& writer, Broker& broker, Reader& reader,
         writer.writeInt8(result.type);
         writer.writeString(result.name);
     }
+}
+
+//! Stable 128-bit topic identifier derived from the topic name. Apache keeps a
+//! random UUID per topic in the metadata log; this broker has no cluster-wide
+//! topic-id store, so a deterministic hash keeps the id stable across restarts
+//! and unique per name, which is all a client observes. The version/variant
+//! bits make it read as an RFC 4122 random UUID.
+std::vector<uint8_t> topicIdFor(const std::string& name) {
+    uint64_t hi = 1469598103934665603ULL; // FNV-1a offset basis
+    uint64_t lo = 1099511628211ULL;       // a different seed for the low half
+    for (unsigned char ch : name) {
+        hi = (hi ^ ch) * 1099511628211ULL;
+        lo = (lo ^ static_cast<unsigned char>(ch + 0x9e)) * 1099511628211ULL;
+    }
+    std::vector<uint8_t> id(16);
+    for (int i = 0; i < 8; ++i) {
+        id[i] = static_cast<uint8_t>(hi >> (8 * (7 - i)));
+        id[8 + i] = static_cast<uint8_t>(lo >> (8 * (7 - i)));
+    }
+    id[6] = static_cast<uint8_t>((id[6] & 0x0f) | 0x40); // version 4
+    id[8] = static_cast<uint8_t>((id[8] & 0x3f) | 0x80); // RFC 4122 variant
+    return id;
+}
+
+//! DescribeTopicPartitions (API 75, KIP-966, flexible from v0). A paginated,
+//! partition-level counterpart to Metadata. Topics are visited in name order;
+//! `response_partition_limit` caps how many partitions one page carries, and a
+//! non-null `next_cursor` names the first partition of the following page. The
+//! cursor is inclusive, matching Apache: a page that ends at partition N of a
+//! topic sets the cursor to N, and the next request starts there.
+void handleDescribeTopicPartitions(Writer& writer, Broker& broker, Reader& reader,
+                                   const std::string& username) {
+    std::vector<std::string> requested;
+    const int32_t topicCount = reader.readCompactArrayLength();
+    for (int32_t i = 0; i < topicCount; ++i) {
+        requested.push_back(reader.readCompactString());
+        skipTags(reader, "describe topic partitions topic");
+    }
+    const int32_t requestedLimit = reader.readInt32();
+    bool hasCursor = false;
+    std::string cursorTopic;
+    int32_t cursorPartition = 0;
+    // The cursor is a nested nullable struct (KIP-893): 0xff = null, 0x01 = present.
+    if (reader.readInt8() != 0xff) {
+        hasCursor = true;
+        cursorTopic = reader.readCompactString();
+        cursorPartition = reader.readInt32();
+        skipTags(reader, "describe topic partitions cursor");
+    }
+    skipTags(reader, "describe topic partitions request");
+
+    const bool fetchAll = requested.empty();
+    // Reject a malformed cursor the way Apache raises InvalidRequestException.
+    // This API has no request-level error field, so answer with an empty page
+    // rather than closing the connection (kafka-python never sends one).
+    const bool cursorTopicKnown =
+        hasCursor && (fetchAll ||
+                      std::find(requested.begin(), requested.end(), cursorTopic) != requested.end());
+    if (hasCursor && (cursorPartition < 0 || !cursorTopicKnown)) {
+        writer.writeInt32(0);                           // throttle_time_ms
+        writer.writeCompactArrayLength(0);              // topics
+        writer.writeInt8(0xff);                         // next_cursor: null
+        writer.writeUnsignedVarint(0);                  // response tagged fields
+        return;
+    }
+
+    const int32_t limit = std::clamp<int32_t>(requestedLimit, 1, 2000);
+    std::vector<TopicMetadata> meta = broker.topics(requested, false, username, fetchAll);
+    std::sort(meta.begin(), meta.end(),
+              [](const TopicMetadata& left, const TopicMetadata& right) {
+                  return left.name < right.name;
+              });
+    meta.erase(std::unique(meta.begin(), meta.end(),
+                           [](const TopicMetadata& left, const TopicMetadata& right) {
+                               return left.name == right.name;
+                           }),
+               meta.end());
+
+    struct TopicResult {
+        int16_t error = 0;
+        std::string name;
+        std::vector<PartitionMetadata> partitions;
+    };
+    std::vector<TopicResult> topics;
+    int32_t remaining = limit;
+    bool haveNext = false;
+    std::string nextTopic;
+    int32_t nextPartition = 0;
+    for (const TopicMetadata& topic : meta) {
+        if (hasCursor && topic.name < cursorTopic) continue; // before the cursor
+        if (remaining <= 0) {
+            // Quota exhausted at a topic boundary: resume at this topic's start.
+            haveNext = true;
+            nextTopic = topic.name;
+            nextPartition = 0;
+            break;
+        }
+        TopicResult result;
+        result.name = topic.name;
+        if (topic.error != Error::NONE) {
+            // A requested topic that does not exist: error entry, no quota used.
+            // When fetching all topics this cannot happen (we only iterate existing).
+            if (fetchAll) continue;
+            result.error = topic.error;
+            topics.push_back(std::move(result));
+            continue;
+        }
+        const std::vector<PartitionMetadata> partitions = broker.partitions(topic.name);
+        const int32_t size = static_cast<int32_t>(partitions.size());
+        const int32_t start = (hasCursor && topic.name == cursorTopic) ? cursorPartition : 0;
+        const int32_t upper = std::min(size, start + remaining);
+        for (int32_t partition = start; partition < upper; ++partition) {
+            result.partitions.push_back(partitions[partition]);
+        }
+        remaining -= static_cast<int32_t>(result.partitions.size());
+        topics.push_back(std::move(result));
+        if (upper < size) {
+            // More partitions in this topic: the next page starts at `upper`.
+            haveNext = true;
+            nextTopic = topic.name;
+            nextPartition = upper;
+            break;
+        }
+    }
+
+    auto writeInt32Array = [&writer](const std::vector<int32_t>& values) {
+        writer.writeCompactArrayLength(values.size());
+        for (int32_t value : values) writer.writeInt32(value);
+    };
+
+    writer.writeInt32(0);                          // throttle_time_ms
+    writer.writeCompactArrayLength(topics.size());
+    for (const TopicResult& topic : topics) {
+        writer.writeInt16(topic.error);
+        writer.writeCompactNullableString(&topic.name);
+        const std::vector<uint8_t> id =
+            topic.error == Error::NONE ? topicIdFor(topic.name) : std::vector<uint8_t>(16, 0);
+        writer.writeRaw(id);
+        writer.writeBoolean(false);                 // is_internal
+        writer.writeCompactArrayLength(topic.partitions.size());
+        for (const PartitionMetadata& partition : topic.partitions) {
+            writer.writeInt16(0);                   // partition error_code
+            writer.writeInt32(partition.partition);
+            writer.writeInt32(partition.leader);
+            writer.writeInt32(partition.leaderEpoch);
+            writeInt32Array(partition.replicas);
+            writeInt32Array(partition.isr);
+            writer.writeUnsignedVarint(0);          // eligible_leader_replicas: null
+            writer.writeUnsignedVarint(0);          // last_known_elr: null
+            writeInt32Array({});                    // offline_replicas: none
+            writer.writeUnsignedVarint(0);          // partition tagged fields
+        }
+        // No authorizer is configured; INT32_MIN is Kafka's "operations not
+        // available" marker (same as DescribeCluster).
+        writer.writeInt32(std::numeric_limits<int32_t>::min());
+        writer.writeUnsignedVarint(0);              // topic tagged fields
+    }
+    if (haveNext) {
+        writer.writeInt8(1);                        // next_cursor: present
+        writer.writeCompactString(nextTopic);
+        writer.writeInt32(nextPartition);
+        writer.writeUnsignedVarint(0);              // cursor tagged fields
+    } else {
+        writer.writeInt8(0xff);                     // next_cursor: null
+    }
+    writer.writeUnsignedVarint(0);                  // response tagged fields
 }
 
 void handleCreatePartitions(Writer& writer, Broker& broker, Reader& reader,
@@ -1907,6 +2076,9 @@ std::vector<uint8_t> handleRequest(Broker& broker, MQTT::Auth* auth, Session& se
         break;
     case ALTER_PARTITIONS:
         handleAlterPartitions(writer, broker, reader, session.user);
+        break;
+    case DESCRIBE_TOPIC_PARTITIONS:
+        handleDescribeTopicPartitions(writer, broker, reader, session.user);
         break;
     case ALTER_CONFIGS:
         handleAlterConfigs(writer, broker, reader, session.user, false);
