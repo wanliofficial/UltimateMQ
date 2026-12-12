@@ -8,7 +8,7 @@ UltimateMQ is an experimental MQTT broker written in C++ with cursor.
 |---|---|---|
 | MQTT 3.1.1 / 5.0 | QoS 0–2, sessions, retained messages and Wills; MQTT 5 enhanced authentication is refused. | Unit tests and TCP wire probes; Paho Python 2.1.0 smoke-tested for QoS 1 publish/subscribe on both versions, including U+0000 with the MQTT 5 Payload Format Indicator set. |
 | AMQP 0-9-1 | Single vhost (`/`), queue/exchange routing, acknowledgements, transactions and publisher confirms. Not AMQP 1.0. | Wire probes; Pika 1.3.2 verified for implicit queue binding, confirmed publish, get, requeue, redelivery and ack. |
-| Kafka wire protocol | Single broker, replication factor 1, uncompressed records, no log compaction. Negotiate individual API versions. | Wire probes; confluent-kafka Python 2.8.2 (librdkafka 2.8.0) verified for acknowledged produce and fetch from an explicitly assigned partition. |
+| Kafka wire protocol | Single broker, replication factor 1, segmented log with compaction, records stored uncompressed (gzip/snappy/lz4/zstd batches are decoded on ingest). Negotiate individual API versions. | Wire probes; confluent-kafka Python 2.8.2 (librdkafka 2.8.0) verified for acknowledged produce and fetch from an explicitly assigned partition. |
 
 These tests are not protocol certification. The Kafka client smoke test does
 not cover consumer-group rebalancing, transactions or the Apache Kafka Java client.
@@ -158,8 +158,9 @@ endpoint). It reuses `FLOWMQ_TLS_CERT`/`FLOWMQ_TLS_KEY`/`FLOWMQ_TLS_CA` and
 the `FLOWMQ_PASSWORD_FILE`/`FLOWMQ_ACL_FILE` identity model; Kafka ACL
 operations require the password file to be configured.
 
-Supported: Produce (v0-v3, legacy message sets and v2 record batches),
-Fetch (v0-v4) with long polling, ListOffsets, OffsetCommit/OffsetFetch,
+Supported: Produce (v0-v3, legacy message sets and v2 record batches,
+decompressing gzip, snappy (xerial framed or raw), lz4 (frame format) and zstd
+compressed batches), Fetch (v0-v4) with long polling, ListOffsets, OffsetCommit/OffsetFetch,
 Metadata (v0–1), ApiVersions (v0–2; v4 receives a downgrade response), FindCoordinator,
 the consumer-group handshake (JoinGroup/SyncGroup/Heartbeat/LeaveGroup/
 DescribeGroups), CreateTopics/DeleteTopics/ElectLeaders, the transactional

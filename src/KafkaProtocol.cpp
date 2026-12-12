@@ -1,48 +1,14 @@
 #include <cstdio>
 #include "KafkaProtocol.h"
+#include "KafkaCodec.h"
 #include "KafkaErrors.h"
 #include "KafkaWire.h"
 #include <algorithm>
 #include <limits>
-#if defined(FLOWMQ_WITH_ZLIB)
-#include <zlib.h>
-#endif
 
 namespace Kafka {
 namespace {
 
-#if defined(FLOWMQ_WITH_ZLIB)
-// Decompress a gzip-wrapped (RFC 1952) record payload. The output is bounded to
-// guard against decompression bombs; the wire batch itself is already size-checked.
-std::vector<uint8_t> gzipDecompress(const std::vector<uint8_t>& input) {
-    constexpr size_t MAX_OUTPUT = 256u * 1024u * 1024u;
-    z_stream stream{};
-    if (inflateInit2(&stream, 16 + MAX_WBITS) != Z_OK) {
-        throw BrokerError(Error::CORRUPT_MESSAGE, "cannot initialize gzip decompressor");
-    }
-    stream.next_in = const_cast<Bytef*>(input.data());
-    stream.avail_in = static_cast<uInt>(input.size());
-    std::vector<uint8_t> output;
-    uint8_t buffer[16384];
-    int result = Z_OK;
-    while (result != Z_STREAM_END) {
-        stream.next_out = buffer;
-        stream.avail_out = sizeof(buffer);
-        result = inflate(&stream, Z_NO_FLUSH);
-        if (result != Z_OK && result != Z_STREAM_END) {
-            inflateEnd(&stream);
-            throw BrokerError(Error::CORRUPT_MESSAGE, "gzip decompression failed");
-        }
-        output.insert(output.end(), buffer, buffer + (sizeof(buffer) - stream.avail_out));
-        if (output.size() > MAX_OUTPUT) {
-            inflateEnd(&stream);
-            throw BrokerError(Error::CORRUPT_MESSAGE, "gzip decompressed payload too large");
-        }
-    }
-    inflateEnd(&stream);
-    return output;
-}
-#endif // FLOWMQ_WITH_ZLIB
 
 ProducedRecord decodeOldMessage(Reader& reader, size_t maxMessageBytes) {
     const int64_t messageOffset = reader.readInt64();
@@ -138,9 +104,18 @@ std::vector<ProducedRecord> decodeBatch(Reader& reader, size_t maxMessageBytes,
     std::vector<uint8_t> crcInput(batch.begin() + 9, batch.end());
     if (crc32c(crcInput) != expectedCRC) throw BrokerError(Error::CORRUPT_MESSAGE, "record batch CRC mismatch");
     const int16_t attributes = body.readInt16();
+    // Bits 0-2 of the attributes field carry the compression codec (0 none,
+    // 1 gzip, 2 snappy, 3 lz4, 4 zstd); bits 3-5 are timestamp type,
+    // transactional and control flags, handled below.
     const int16_t compressionCodec = attributes & 0x07;
-    if (compressionCodec != 0 && compressionCodec != 1) {
+    if (compressionCodec > static_cast<int16_t>(Codec::Type::ZSTD)) {
         throw BrokerError(Error::UNKNOWN_COMPRESSION_TYPE, "unsupported compression codec");
+    }
+    if (!Codec::isSupported(static_cast<Codec::Type>(compressionCodec))) {
+        throw BrokerError(Error::UNKNOWN_COMPRESSION_TYPE,
+                          std::string("compressed batches use ") +
+                              Codec::name(static_cast<Codec::Type>(compressionCodec)) +
+                              ", which this build does not support");
     }
     if ((attributes & 0x10) != 0 && !allowTransactions) {
         throw BrokerError(Error::UNSUPPORTED_FOR_MESSAGE_FORMAT,
@@ -158,13 +133,8 @@ std::vector<ProducedRecord> decodeBatch(Reader& reader, size_t maxMessageBytes,
     const int32_t baseSequence = body.readInt32();
     const int32_t recordCount = body.readInt32();
     std::vector<uint8_t> recordBytes = body.readRaw(body.remaining());
-    if (compressionCodec == 1) {
-#if defined(FLOWMQ_WITH_ZLIB)
-        recordBytes = gzipDecompress(recordBytes);
-#else
-        throw BrokerError(Error::UNKNOWN_COMPRESSION_TYPE,
-                          "gzip batches require a build with zlib");
-#endif
+    if (compressionCodec != 0) {
+        recordBytes = Codec::decompress(static_cast<Codec::Type>(compressionCodec), recordBytes);
     }
     Reader recordsReader(std::move(recordBytes));
     if (recordCount < 0 || static_cast<size_t>(recordCount) > recordsReader.remaining() + 1) {

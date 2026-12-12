@@ -64,6 +64,7 @@ add_library(flowmq_lib STATIC
     src/KafkaBroker.cpp
     src/KafkaLog.cpp
     src/KafkaProtocol.cpp
+    src/KafkaCodec.cpp
     src/KafkaConnection.cpp
     src/KafkaServer.cpp
     src/KafkaConnect.cpp
@@ -101,6 +102,21 @@ if(ZLIB_FOUND)
     message(STATUS "zlib found: Kafka gzip compression enabled")
 else()
     message(STATUS "zlib not found - Kafka gzip-compressed batches are refused")
+endif()
+
+# zstd: the only Kafka codec whose decoder is not written by hand here (the
+# FSE/Huffman entropy stage is far too much machinery to reimplement). Optional
+# in the same way as zlib: without it zstd batches are refused with
+# UNKNOWN_COMPRESSION_TYPE, everything else keeps working.
+find_path(ZSTD_INCLUDE_DIR zstd.h)
+find_library(ZSTD_LIBRARY zstd)
+if(ZSTD_INCLUDE_DIR AND ZSTD_LIBRARY)
+    target_include_directories(flowmq_lib PUBLIC ${ZSTD_INCLUDE_DIR})
+    target_compile_definitions(flowmq_lib PUBLIC FLOWMQ_WITH_ZSTD)
+    target_link_libraries(flowmq_lib PUBLIC ${ZSTD_LIBRARY})
+    message(STATUS "libzstd found: Kafka zstd compression enabled")
+else()
+    message(STATUS "libzstd not found - Kafka zstd-compressed batches are refused")
 endif()
 
 # Create executable
