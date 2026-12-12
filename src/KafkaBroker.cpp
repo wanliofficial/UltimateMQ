@@ -1535,22 +1535,96 @@ void Broker::heartbeatGroup(const std::string& group, const std::string& memberI
 
 void Broker::leaveGroup(const std::string& group, const std::string& memberID,
                         const std::string& username) {
+    leaveGroupMembers(group, {{memberID, {}}}, username);
+}
+
+std::vector<LeaveMemberResult> Broker::leaveGroupMembers(
+    const std::string& group,
+    const std::vector<std::pair<std::string, std::string>>& members,
+    const std::string& username) {
     checkGroupPermission(group, username, MQTT::Auth::KafkaOperation::GROUP_WRITE);
     std::lock_guard<std::mutex> lock(mutex);
+    std::vector<LeaveMemberResult> results;
+    results.reserve(members.size());
     auto found = groups.find(group);
-    if (found == groups.end()) return;
-    Group& state = found->second;
-    state.members.erase(memberID);
-    if (state.members.empty()) {
-        state.state = Group::State::EMPTY;
-        state.leader.clear();
-        state.assignments.reset();
-    } else {
-        state.state = Group::State::PREPARING_REBALANCE;
-        state.assignments.reset();
+    if (found == groups.end()) {
+        // Kafka's coordinator rejects a leave for an unknown group at the
+        // top level (UnknownMemberIdException) instead of per-member errors.
+        throw BrokerError(Error::UNKNOWN_MEMBER_ID, "unknown group");
     }
-    ++state.generation;
-    groupChanged.notify_all();
+    Group& state = found->second;
+    bool removedAny = false;
+    for (const auto& identity : members) {
+        const std::string& memberID = identity.first;
+        const std::string& instanceID = identity.second;
+        LeaveMemberResult result;
+        result.memberID = memberID;
+        result.groupInstanceId = instanceID;
+        std::string target = memberID;
+        if (!instanceID.empty()) {
+            // A static member can be removed administratively by instance id
+            // alone; with a member id present both must agree.
+            std::string mapped;
+            for (const auto& entry : state.members) {
+                if (entry.second.groupInstanceId == instanceID) mapped = entry.first;
+            }
+            if (mapped.empty()) {
+                result.error = Error::UNKNOWN_MEMBER_ID;
+                results.push_back(result);
+                continue;
+            }
+            if (!memberID.empty() && memberID != mapped) {
+                result.error = Error::FENCED_INSTANCE_ID;
+                results.push_back(result);
+                continue;
+            }
+            target = mapped;
+        }
+        auto member = state.members.find(target);
+        if (member == state.members.end()) {
+            result.error = Error::UNKNOWN_MEMBER_ID;
+            results.push_back(result);
+            continue;
+        }
+        state.members.erase(member);
+        if (state.leader == target) state.leader.clear();
+        removedAny = true;
+        results.push_back(result);
+    }
+    if (removedAny) {
+        if (state.members.empty()) {
+            state.state = Group::State::EMPTY;
+            state.leader.clear();
+            state.assignments.reset();
+        } else {
+            state.state = Group::State::PREPARING_REBALANCE;
+            state.assignments.reset();
+        }
+        ++state.generation;
+        groupChanged.notify_all();
+    }
+    return results;
+}
+
+int32_t Broker::groupAuthorizedOperations(const std::string& group,
+                                         const std::string& username) const {
+    // AclOperation bit positions: READ=3, WRITE=4, DELETE=6, DESCRIBE=8. Groups
+    // support exactly these four, matching KafkaApis.
+    struct Op {
+        MQTT::Auth::KafkaOperation operation;
+        int32_t bit;
+    };
+    static const Op ops[] = {
+        {MQTT::Auth::KafkaOperation::GROUP_READ, 1 << 3},
+        {MQTT::Auth::KafkaOperation::GROUP_WRITE, 1 << 4},
+        {MQTT::Auth::KafkaOperation::GROUP_DELETE, 1 << 6},
+        {MQTT::Auth::KafkaOperation::GROUP_DESCRIBE, 1 << 8},
+    };
+    int32_t mask = 0;
+    for (const Op& op : ops) {
+        if (!auth || !auth->isKafkaForbidden(username, group, op.operation)) mask |= op.bit;
+    }
+    return mask;
 }
 
 void Broker::expireTransactionsLocked() {

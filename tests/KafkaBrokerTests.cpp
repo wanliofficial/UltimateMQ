@@ -286,6 +286,60 @@ TEST(KafkaBrokerTest, StaticMembershipFencesReplacedIncarnations) {
                  BrokerError);
 }
 
+TEST(KafkaBrokerTest, BatchedLeaveAndGroupAuthorizedOperations) {
+    Broker broker;
+    broker.createTopic("events", 1, 1, {}, {});
+    const std::vector<uint8_t> metadata = {1, 2, 3};
+    const auto join = [&](const std::string& instance) {
+        return broker.joinGroupWith("grp", "", "client", "127.0.0.1", 10000, 3000, "consumer",
+                                    "range", 10000, metadata, {},
+                                    std::chrono::milliseconds(0), instance);
+    };
+    const JoinGroupResult first = join("");
+    const JoinGroupResult second = join("");
+
+    // Batched leave: one live member, one unknown member id, one unknown static
+    // instance. Each identity gets its own error, and the group keeps the
+    // member that did not leave.
+    std::vector<LeaveMemberResult> results = broker.leaveGroupMembers(
+        "grp", {{first.memberID, ""}, {"ghost", ""}, {"", "nope"}});
+    ASSERT_EQ(results.size(), 3U);
+    EXPECT_EQ(results[0].error, Error::NONE);
+    EXPECT_EQ(results[1].error, Error::UNKNOWN_MEMBER_ID);
+    EXPECT_EQ(results[2].error, Error::UNKNOWN_MEMBER_ID);
+    const GroupDescription described = broker.describeGroups({"grp"}).at(0);
+    EXPECT_EQ(described.members.size(), 1U);
+    EXPECT_EQ(described.members[0].memberID, second.memberID);
+    EXPECT_EQ(described.state, "PreparingRebalance");
+
+    // A static member is removable by instance id alone; a member id that
+    // disagrees with the instance id is fenced instead of removing anyone.
+    const JoinGroupResult staticMember = join("inst-1");
+    results = broker.leaveGroupMembers("grp", {{"impostor", "inst-1"}});
+    EXPECT_EQ(results.at(0).error, Error::FENCED_INSTANCE_ID);
+    EXPECT_EQ(broker.describeGroups({"grp"}).at(0).members.size(), 2U);
+    results = broker.leaveGroupMembers("grp", {{"", "inst-1"}});
+    EXPECT_EQ(results.at(0).error, Error::NONE);
+    EXPECT_EQ(broker.describeGroups({"grp"}).at(0).members.size(), 1U);
+    EXPECT_FALSE(staticMember.memberID.empty());
+
+    // Authorized operations for an unsecured broker: READ|WRITE|DELETE|DESCRIBE.
+    EXPECT_EQ(broker.groupAuthorizedOperations("grp", {}), (1 << 3) | (1 << 4) | (1 << 6) | (1 << 8));
+
+    // A secured broker only advertises the operations the caller holds.
+    const std::string aclPath = temporaryStatePath() + ".describe-ops-acl";
+    {
+        std::ofstream acl(aclPath);
+        acl << "watcher,group-describe,grp\n";
+    }
+    MQTT::Auth auth;
+    ASSERT_TRUE(auth.loadAcl(aclPath));
+    Broker secured(&auth);
+    EXPECT_EQ(secured.groupAuthorizedOperations("grp", "watcher"), 1 << 8);
+    EXPECT_EQ(secured.groupAuthorizedOperations("grp", "stranger"), 0);
+    std::remove(aclPath.c_str());
+}
+
 TEST(KafkaBrokerTest, CoordinatesBasicConsumerGroup) {
     Broker broker;
     const std::vector<uint8_t> metadata = {1, 2, 3};

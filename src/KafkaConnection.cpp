@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cerrno>
 #include <cstring>
+#include <cctype>
 #include <limits>
 #include <thread>
 #include <arpa/inet.h>
@@ -88,9 +89,9 @@ const std::vector<APIRange>& apiRanges() {
         {OFFSET_FOR_LEADER_EPOCH, 0, 3},
         {OFFSET_COMMIT, 0, 7},    {OFFSET_FETCH, 0, 5},
         {FIND_COORDINATOR, 0, 1}, {JOIN_GROUP, 0, 5},
-        {HEARTBEAT, 0, 3},        {LEAVE_GROUP, 0, 0},
-        {SYNC_GROUP, 0, 3},       {DESCRIBE_GROUPS, 0, 0},
-        {LIST_GROUPS, 0, 0},
+        {HEARTBEAT, 0, 3},        {LEAVE_GROUP, 0, 3},
+        {SYNC_GROUP, 0, 3},       {DESCRIBE_GROUPS, 0, 4},
+        {LIST_GROUPS, 0, 4},
         {API_VERSIONS, 0, 2},     {CREATE_TOPICS, 0, 0},
         {DELETE_TOPICS, 0, 0},    {DELETE_RECORDS, 0, 0},
         {DESCRIBE_CONFIGS, 0, 1}, {ALTER_CONFIGS, 0, 1},
@@ -134,6 +135,9 @@ bool isFlexible(int16_t apiKey, int16_t apiVersion) {
     case DELETE_ACLS:
         return apiVersion >= 2;
     case API_VERSIONS:
+        return apiVersion >= 3;
+    case LIST_GROUPS:
+        // KIP-482: ListGroups became flexible in v3.
         return apiVersion >= 3;
     default:
         return false;
@@ -881,13 +885,36 @@ void handleHeartbeat(Writer& writer, Broker& broker, Reader& reader, int16_t ver
 void handleLeaveGroup(Writer& writer, Broker& broker, Reader& reader, int16_t version,
                       const std::string& username) {
     const std::string group = reader.readString();
-    const std::string memberID = reader.readString();
+    std::vector<std::pair<std::string, std::string>> members;
+    if (version >= 3) {
+        // v3 batch form: each identity is (member id, optional instance id).
+        const int32_t count = reader.readArrayLength();
+        members.reserve(static_cast<size_t>(std::max(0, count)));
+        for (int32_t i = 0; i < count; ++i) {
+            const std::string memberID = reader.readString();
+            const std::string instanceID = reader.readNullableString();
+            members.emplace_back(memberID, instanceID);
+        }
+    } else {
+        members.emplace_back(reader.readString(), std::string());
+    }
     if (version >= 1) writer.writeInt32(0);
     try {
-        broker.leaveGroup(group, memberID, username);
+        const std::vector<LeaveMemberResult> results =
+            broker.leaveGroupMembers(group, members, username);
         writer.writeInt16(Error::NONE);
+        if (version >= 3) {
+            writer.writeArrayLength(results.size());
+            for (const LeaveMemberResult& result : results) {
+                writer.writeString(result.memberID);
+                if (result.groupInstanceId.empty()) writer.writeNullableString(nullptr);
+                else writer.writeNullableString(&result.groupInstanceId);
+                writer.writeInt16(result.error);
+            }
+        }
     } catch (const BrokerError& error) {
         writer.writeInt16(error.code);
+        if (version >= 3) writer.writeArrayLength(0);
     }
 }
 
@@ -921,6 +948,8 @@ void handleSyncGroup(Writer& writer, Broker& broker, Reader& reader, int16_t ver
 void handleDescribeGroups(Writer& writer, Broker& broker, Reader& reader, int16_t version,
                           const std::string& username) {
     const std::vector<std::string> groups = reader.readStringArray();
+    // v3+: the request optionally asks for the authorized-operations bitmask.
+    const bool includeAuthorizedOps = version >= 3 ? reader.readBoolean() : false;
     const std::vector<GroupDescription> descriptions = broker.describeGroups(groups, username);
     if (version >= 1) writer.writeInt32(0);
     writer.writeArrayLength(descriptions.size());
@@ -933,10 +962,21 @@ void handleDescribeGroups(Writer& writer, Broker& broker, Reader& reader, int16_
         writer.writeArrayLength(group.members.size());
         for (const GroupMember& member : group.members) {
             writer.writeString(member.memberID);
+            // v4+: the durable instance id of a static member (null if dynamic).
+            if (version >= 4) {
+                if (member.groupInstanceId.empty()) writer.writeNullableString(nullptr);
+                else writer.writeNullableString(&member.groupInstanceId);
+            }
             writer.writeString(member.clientID);
             writer.writeString(member.clientHost);
             writer.writeNullableBytes(&member.metadata);
             writer.writeNullableBytes(nullptr);
+        }
+        // v3+: -2147483648 means "not requested", matching Kafka's default.
+        if (version >= 3) {
+            writer.writeInt32(includeAuthorizedOps && group.error == Error::NONE
+                                  ? broker.groupAuthorizedOperations(group.groupID, username)
+                                  : std::numeric_limits<int32_t>::min());
         }
     }
 }
@@ -998,14 +1038,63 @@ void handleDeleteGroups(Writer& writer, Broker& broker, Reader& reader,
     }
 }
 
-void handleListGroups(Writer& writer, Broker& broker, const std::string& username) {
-    const std::vector<GroupDescription> groups = broker.describeGroups({}, username);
-    writer.writeInt16(Error::NONE);
-    writer.writeArrayLength(groups.size());
-    for (const GroupDescription& group : groups) {
-        writer.writeString(group.groupID);
-        writer.writeString(group.protocolType);
+void handleListGroups(Writer& writer, Broker& broker, Reader& reader, int16_t version,
+                      const std::string& username) {
+    const bool flexible = version >= 3;
+    std::vector<std::string> statesFilter;
+    if (version >= 4) {
+        // KIP-518: an optional case-insensitive state filter. An unknown state
+        // simply matches nothing (Kafka does not reject it).
+        const int32_t count = flexible ? reader.readCompactArrayLength() : reader.readArrayLength();
+        for (int32_t i = 0; i < count; ++i) {
+            statesFilter.push_back(flexible ? reader.readCompactString() : reader.readString());
+        }
+        // GroupType filter (v5+, KIP-848) is not advertised; nothing to read.
+        if (version >= 5) {
+            const int32_t types = flexible ? reader.readCompactArrayLength() : reader.readArrayLength();
+            for (int32_t i = 0; i < types; ++i) {
+                (void)(flexible ? reader.readCompactString() : reader.readString());
+            }
+        }
+        if (flexible) skipTags(reader, "list groups request");
     }
+    auto lowercase = [](std::string value) {
+        for (char& c : value) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        return value;
+    };
+    std::vector<std::string> wanted;
+    wanted.reserve(statesFilter.size());
+    for (const std::string& state : statesFilter) wanted.push_back(lowercase(state));
+    const std::vector<GroupDescription> groups = broker.describeGroups({}, username);
+    std::vector<const GroupDescription*> listed;
+    for (const GroupDescription& group : groups) {
+        if (!wanted.empty()) {
+            const std::string state = lowercase(group.state);
+            bool match = false;
+            for (const std::string& filter : wanted) {
+                if (filter == state) { match = true; break; }
+            }
+            if (!match) continue;
+        }
+        listed.push_back(&group);
+    }
+    if (version >= 1) writer.writeInt32(0);
+    writer.writeInt16(Error::NONE);
+    if (flexible) writer.writeCompactArrayLength(listed.size());
+    else writer.writeArrayLength(listed.size());
+    for (const GroupDescription* group : listed) {
+        if (flexible) {
+            writer.writeCompactString(group->groupID);
+            writer.writeCompactString(group->protocolType);
+            if (version >= 4) writer.writeCompactString(group->state);
+            writer.writeUnsignedVarint(0);   // group tagged fields
+        } else {
+            writer.writeString(group->groupID);
+            writer.writeString(group->protocolType);
+            if (version >= 4) writer.writeString(group->state);
+        }
+    }
+    if (flexible) writer.writeUnsignedVarint(0);   // response tagged fields
 }
 
 void handleDeleteRecords(Writer& writer, Broker& broker, Reader& reader,
@@ -2468,7 +2557,7 @@ std::vector<uint8_t> handleRequest(Broker& broker, MQTT::Auth* auth, Session& se
         handleDescribeGroups(writer, broker, reader, header.apiVersion, session.user);
         break;
     case LIST_GROUPS:
-        handleListGroups(writer, broker, session.user);
+        handleListGroups(writer, broker, reader, header.apiVersion, session.user);
         break;
     case DELETE_GROUPS:
         handleDeleteGroups(writer, broker, reader, session.user);

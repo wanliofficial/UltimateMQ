@@ -211,6 +211,15 @@ struct JoinGroupResult {
     std::vector<GroupMember> members;
 };
 
+//! One entry of the batched LeaveGroup (v3+) response. A member identified only
+//! by its instance id (empty member id) is an administrative static-member
+//! removal, exactly as Kafka allows.
+struct LeaveMemberResult {
+    std::string memberID;
+    std::string groupInstanceId;
+    int16_t error = 0;
+};
+
 struct InitProducerResult {
     int16_t error = 0;
     int64_t producerID = -1;
@@ -389,6 +398,18 @@ public:
                         const std::string& groupInstanceId = {});
     void leaveGroup(const std::string& group, const std::string& memberID,
                     const std::string& username = {});
+    //! Batched LeaveGroup (v3+): every identity is removed independently and
+    //! gets its own error (UNKNOWN_MEMBER_ID for an unknown member, NONE
+    //! otherwise). The group only rebalances when at least one removal
+    //! succeeded. A static member may be addressed by instance id alone.
+    std::vector<LeaveMemberResult> leaveGroupMembers(
+        const std::string& group,
+        const std::vector<std::pair<std::string, std::string>>& members,
+        const std::string& username = {});
+    //! DescribeGroups v3+ authorized-operations bitmask for one group: READ,
+    //! WRITE, DELETE and DESCRIBE as AclOperation bit positions.
+    int32_t groupAuthorizedOperations(const std::string& group,
+                                      const std::string& username) const;
     void syncGroup(const std::string& group, const std::string& memberID,
                    int32_t generation,
                    std::vector<std::pair<std::string, std::vector<uint8_t>>> assignments,
