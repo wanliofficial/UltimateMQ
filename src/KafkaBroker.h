@@ -4,12 +4,14 @@
 #include "Auth.h"
 #include "KafkaLog.h"
 #include <chrono>
+#include <atomic>
 #include <condition_variable>
 #include <cstdint>
 #include <functional>
 #include <deque>
 #include <map>
 #include <mutex>
+#include <atomic>
 #include <condition_variable>
 #include <optional>
 #include <set>
@@ -243,6 +245,12 @@ public:
     void setDelayedJoinWindow(std::chrono::milliseconds window) { delayedJoinWindow = window; }
     std::chrono::milliseconds delayedJoinWindowValue() const { return delayedJoinWindow; }
 
+    //! Ask delayed handlers to return immediately. Fetch long-polls in 10 ms
+    //! slices for up to fetch.max.wait.ms; without this a shutdown would wait
+    //! out the longest pending poll before the worker pool could be joined.
+    void beginShutdown() { shutdownRequested.store(true, std::memory_order_release); }
+    bool shuttingDown() const { return shutdownRequested.load(std::memory_order_acquire); }
+
     void failNextFileSyncForTest() { failNextFileSync = true; }
     void failNextDirectorySyncForTest() { failNextDirectorySync = true; }
 
@@ -331,6 +339,7 @@ private:
     //! JoinGroup delayed-join window (see joinGroupWith); defaults to zero,
     //! which reproduces the historical immediate-rebalance behaviour.
     std::chrono::milliseconds delayedJoinWindow{0};
+    std::atomic<bool> shutdownRequested{false};
 
     Topic& requireTopic(const std::string& name, const std::string& username, bool write);
     void checkWritePermission(const std::string& topic, const std::string& username) const;

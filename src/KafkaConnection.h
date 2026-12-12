@@ -20,6 +20,38 @@ struct RequestHeader {
     std::string clientID;
 };
 
+//! Per-connection protocol state that outlives a single request: the
+//! authenticated identity and the acks=0 "send no response" latch. It is kept
+//! apart from the socket so the I/O loop can own the descriptor while a worker
+//! thread runs the handler - exactly one request per connection is in flight,
+//! so the state needs no lock of its own.
+struct Session {
+    //! Authenticated user, empty for an unauthenticated connection.
+    std::string user;
+    bool authenticated = false;
+    //! Whether this listener requires SASL before any other request.
+    bool authenticationRequired = false;
+    //! Set by a failed SASL_AUTHENTICATE: the response still goes out, then the
+    //! connection is closed.
+    bool authenticationFailed = false;
+    //! Produce with acks=0: the request is applied but no response is sent.
+    bool suppressResponse = false;
+};
+
+//! Read the Apache RequestHeader (v1/v2) that precedes every request body.
+RequestHeader parseRequestHeader(Reader& reader);
+
+//! Whether this API key/version uses the flexible (compact, tagged) request
+//! header. Everything except AlterPartitions uses header v1, as KIP-511
+//! requires for ApiVersions too.
+bool hasFlexibleRequestHeader(const RequestHeader& header);
+
+//! Run one request body through the handler table. Returns the response payload
+//! (correlation id first, no length prefix); an empty result combined with
+//! session.suppressResponse means "no response at all".
+std::vector<uint8_t> handleRequest(Broker& broker, MQTT::Auth* auth, Session& session,
+                                   int descriptor, const RequestHeader& header, Reader& reader);
+
 class Connection : public std::enable_shared_from_this<Connection> {
 public:
     Connection(int socket, Broker* broker, std::shared_ptr<MQTT::TLSContext> TLS,
@@ -32,7 +64,7 @@ public:
     void run();
     void shutdown();
     void close();
-    void setUsername(std::string username) { user = std::move(username); }
+    void setUsername(std::string username) { session.user = std::move(username); }
 
 private:
     int descriptor;
@@ -41,13 +73,9 @@ private:
     std::unique_ptr<MQTT::SecureTransport> transport;
     size_t maxRequestBytes;
     MQTT::Auth* auth = nullptr;
-    bool authenticationRequired;
-    bool authenticated = false;
-    bool authenticationFailed = false;
+    Session session;
     std::atomic<bool> closed{false};
     std::mutex closeMutex;
-    std::string user;
-    bool suppressResponse = false;
 
     bool readExact(uint8_t* data, size_t size);
     bool writeAll(const uint8_t* data, size_t size);
