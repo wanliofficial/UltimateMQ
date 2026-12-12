@@ -21,10 +21,12 @@ constexpr int32_t STATE_MAGIC = 0x4B464D34;      // v1: metadata + inline record
 constexpr int32_t STATE_MAGIC_V2 = 0x4B464D35;   // v2: metadata only, records live in the log
 constexpr int32_t STATE_MAGIC_V3 = 0x4B464D37;   // v3: per-partition leader epoch cache
 constexpr int32_t STATE_MAGIC_V4 = 0x4B464D38;   // v4: producer transactional flag
+constexpr int32_t STATE_MAGIC_V5 = 0x4B464D39;   // v5: Kafka ACL bindings appended
 constexpr int32_t OFFSET_CHECKPOINT_MAGIC = 0x4B464D36; // v1: per-partition offsets, written in place
 constexpr size_t MAX_TOPICS = 10000;
 constexpr size_t MAX_PARTITIONS = 10000;
 constexpr int64_t MAX_STATE_BYTES = 2LL * 1024 * 1024 * 1024;
+constexpr size_t MAX_ACL_BINDINGS = 100000;
 
 // Consumer protocol metadata (KIP-35), the payload a consumer puts in its
 // JoinGroup protocol list: version, subscribed topics, user data. Only the
@@ -210,13 +212,13 @@ Broker::Broker(MQTT::Auth* auth, int32_t brokerID, std::string stateFile,
       allowTopicAutoCreate(allowTopicAutoCreate) {}
 
 void Broker::checkWritePermission(const std::string& topic, const std::string& username) const {
-    if (auth && auth->isForbidden(username, topic, true)) {
+    if (auth && auth->isKafkaTopicForbidden(username, topic, true)) {
         throw BrokerError(Error::TOPIC_AUTHORIZATION_FAILED, "topic write denied");
     }
 }
 
 void Broker::checkReadPermission(const std::string& topic, const std::string& username) const {
-    if (auth && auth->isForbidden(username, topic, false)) {
+    if (auth && auth->isKafkaTopicForbidden(username, topic, false)) {
         throw BrokerError(Error::TOPIC_AUTHORIZATION_FAILED, "topic read denied");
     }
 }
@@ -356,7 +358,7 @@ std::vector<TopicMetadata> Broker::topics(const std::vector<std::string>& reques
     if (requested.empty()) {
         if (!allTopics) return result;
         for (const auto& entry : topicMap) {
-            if (!auth || !auth->isForbidden(username, entry.first, false)) {
+            if (!auth || !auth->isKafkaTopicForbidden(username, entry.first, false)) {
                 result.push_back({entry.first, entry.second.configs, Error::NONE});
             }
         }
@@ -366,7 +368,7 @@ std::vector<TopicMetadata> Broker::topics(const std::vector<std::string>& reques
         auto found = topicMap.find(name);
         if (found == topicMap.end() && allowAutoCreate && allowTopicAutoCreate &&
             validTopicName(name) && topicMap.size() < MAX_TOPICS &&
-            (!auth || !auth->isForbidden(username, name, true))) {
+            (!auth || !auth->isKafkaTopicForbidden(username, name, true))) {
             Topic topic;
             topic.name = name;
             if (!openNewPartitions(topic, 0, 1)) continue;
@@ -377,7 +379,7 @@ std::vector<TopicMetadata> Broker::topics(const std::vector<std::string>& reques
                 found = topicMap.end();
             }
         }
-        if (found == topicMap.end() || (auth && auth->isForbidden(username, name, false))) {
+        if (found == topicMap.end() || (auth && auth->isKafkaTopicForbidden(username, name, false))) {
             result.push_back({name, {}, Error::UNKNOWN_TOPIC_OR_PARTITION});
         } else {
             result.push_back({name, found->second.configs, Error::NONE});
@@ -779,7 +781,7 @@ Broker::addPartitionsToTxn(const std::string& transactionalID, int64_t producerI
         auto found = topicMap.find(topic.first);
         for (int32_t partition : topic.second) {
             int16_t error = Error::NONE;
-            if (auth && auth->isForbidden(username, topic.first, true)) {
+            if (auth && auth->isKafkaTopicForbidden(username, topic.first, true)) {
                 error = Error::TOPIC_AUTHORIZATION_FAILED;
             } else if (found == topicMap.end() || found->second.partitions.count(partition) == 0) {
                 error = Error::UNKNOWN_TOPIC_OR_PARTITION;
@@ -2065,6 +2067,41 @@ void Broker::incrementTopicConfigs(const std::string& topicName,
     dirty = true;
 }
 
+bool Broker::aclClusterForbidden(const std::string& username,
+                                 MQTT::Auth::KafkaOperation operation) const {
+    return auth && auth->isKafkaForbidden(username, "kafka-cluster", operation);
+}
+
+std::vector<MQTT::Auth::AclBinding> Broker::describeAcls(
+    const MQTT::Auth::AclFilter& filter) const {
+    std::lock_guard<std::mutex> lock(mutex);
+    if (!auth) return {};
+    return auth->describeAcls(filter);
+}
+
+bool Broker::createAcls(const std::vector<MQTT::Auth::AclBinding>& bindings) {
+    std::lock_guard<std::mutex> lock(mutex);
+    if (!auth) return false;
+    if (!auth->createAcls(bindings)) return false;
+    // ACL changes are durable state, so a graceful stop (which flushes) carries
+    // them across a restart exactly like topic configs do.
+    dirty = true;
+    return true;
+}
+
+std::vector<MQTT::Auth::AclDeleteResult> Broker::deleteAcls(
+    const std::vector<MQTT::Auth::AclFilter>& filters) {
+    std::lock_guard<std::mutex> lock(mutex);
+    if (!auth) return {};
+    std::vector<MQTT::Auth::AclDeleteResult> results = auth->deleteAcls(filters);
+    bool changed = false;
+    for (const MQTT::Auth::AclDeleteResult& result : results) {
+        if (!result.matched.empty()) changed = true;
+    }
+    if (changed) dirty = true;
+    return results;
+}
+
 std::vector<LogDirPartitionInfo> Broker::logDirInfo(
     const std::map<std::string, std::vector<int32_t>>& requested, bool allTopics,
     const std::string& username) const {
@@ -2072,7 +2109,7 @@ std::vector<LogDirPartitionInfo> Broker::logDirInfo(
     std::vector<LogDirPartitionInfo> result;
     auto addPartition = [&](const std::string& topicName, int32_t partitionID,
                             const Partition& partition) {
-        if (auth && auth->isForbidden(username, topicName, false)) return;
+        if (auth && auth->isKafkaTopicForbidden(username, topicName, false)) return;
         LogDirPartitionInfo info;
         info.topic = topicName;
         info.partition = partitionID;
@@ -2214,6 +2251,18 @@ uint32_t Broker::stateFingerprint() const {
         }
     }
     body.writeInt64(nextProducerID);
+    const std::vector<MQTT::Auth::AclBinding> aclBindings =
+        auth ? auth->aclBindings() : std::vector<MQTT::Auth::AclBinding>();
+    body.writeArrayLength(aclBindings.size());
+    for (const MQTT::Auth::AclBinding& binding : aclBindings) {
+        body.writeInt8(binding.resourceType);
+        body.writeString(binding.resourceName);
+        body.writeInt8(binding.patternType);
+        body.writeString(binding.principal);
+        body.writeString(binding.host);
+        body.writeInt8(binding.operation);
+        body.writeInt8(binding.permissionType);
+    }
     return crc32c(body.finish());
 }
 
@@ -2386,9 +2435,24 @@ bool Broker::writeSnapshot(const std::string& path) const {
         }
     }
     body.writeInt64(nextProducerID);
+    // v5 only: the Kafka ACL binding store written through APIs 29-31. Appended
+    // at the tail so the body keeps its prefix identical across versions.
+    {
+        const std::vector<MQTT::Auth::AclBinding> bindings = auth ? auth->aclBindings() : std::vector<MQTT::Auth::AclBinding>();
+        body.writeArrayLength(bindings.size());
+        for (const MQTT::Auth::AclBinding& binding : bindings) {
+            body.writeInt8(binding.resourceType);
+            body.writeString(binding.resourceName);
+            body.writeInt8(binding.patternType);
+            body.writeString(binding.principal);
+            body.writeString(binding.host);
+            body.writeInt8(binding.operation);
+            body.writeInt8(binding.permissionType);
+        }
+    }
     const std::vector<uint8_t> payload = body.finish();
     Writer output;
-    output.writeInt32(STATE_MAGIC_V4);
+    output.writeInt32(STATE_MAGIC_V5);
     output.writeInt32(static_cast<int32_t>(crc32c(payload)));
     output.writeRaw(payload);
     const std::vector<uint8_t> bytes = output.finish();
@@ -2484,12 +2548,15 @@ bool Broker::load() {
     std::map<std::tuple<std::string, int32_t, int64_t>, SequenceState> loadedSequences;
     int64_t loadedNextProducerID = 1;
     bool legacy = false;
+    std::vector<MQTT::Auth::AclBinding> loadedAclBindings;
     try {
         Reader reader(std::move(bytes));
         const int32_t magic = reader.readInt32();
         legacy = magic == STATE_MAGIC;
-        const bool epochSnapshot = magic == STATE_MAGIC_V3 || magic == STATE_MAGIC_V4;
-        const bool transactionalFlag = magic == STATE_MAGIC_V4;
+        const bool epochSnapshot = magic == STATE_MAGIC_V3 || magic == STATE_MAGIC_V4 ||
+                                    magic == STATE_MAGIC_V5;
+        const bool transactionalFlag = magic == STATE_MAGIC_V4 || magic == STATE_MAGIC_V5;
+        const bool aclSection = magic == STATE_MAGIC_V5;
         if (!legacy && magic != STATE_MAGIC_V2 && !epochSnapshot) return false;
         const uint32_t checksum = static_cast<uint32_t>(reader.readInt32());
         std::vector<uint8_t> payload = reader.readRaw(reader.remaining());
@@ -2650,6 +2717,24 @@ bool Broker::load() {
         }
         loadedNextProducerID = body.readInt64();
         if (loadedNextProducerID < 1) return false;
+        if (aclSection) {
+            const int32_t aclCount = body.readArrayLength();
+            if (aclCount < 0 || static_cast<size_t>(aclCount) > MAX_ACL_BINDINGS) return false;
+            for (int32_t index = 0; index < aclCount; ++index) {
+                MQTT::Auth::AclBinding binding;
+                binding.resourceType = body.readInt8();
+                binding.resourceName = body.readString();
+                binding.patternType = body.readInt8();
+                binding.principal = body.readString();
+                binding.host = body.readString();
+                binding.operation = body.readInt8();
+                binding.permissionType = body.readInt8();
+                // Reject anything that is not a real binding; the create path
+                // validates the same rules at write time.
+                if (!MQTT::Auth::validateAclBinding(binding).empty()) return false;
+                loadedAclBindings.push_back(binding);
+            }
+        }
         if (body.remaining() != 0) return false;
     } catch (const std::exception&) {
         return false;
@@ -2882,6 +2967,7 @@ bool Broker::load() {
     producerEpochs = std::move(loadedEpochs);
     sequences = std::move(loadedSequences);
     nextProducerID = loadedNextProducerID;
+    if (auth) auth->setAclBindings(std::move(loadedAclBindings));
     dirty = needsRewrite;
     // Remember what is already durable so the next flush only rewrites the
     // snapshot when the state half actually changed.

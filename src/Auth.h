@@ -5,6 +5,7 @@
 #include <map>
 #include <string>
 #include <cstdint>
+#include <mutex>
 #include <vector>
 #include <utility>
 #include <optional>
@@ -84,10 +85,83 @@ public:
 
     enum class KafkaOperation {
         GROUP_READ, GROUP_WRITE, GROUP_DESCRIBE, GROUP_DELETE,
-        TRANSACTIONAL_ID_WRITE, TRANSACTIONAL_ID_DESCRIBE, CLUSTER_ADMIN
+        TRANSACTIONAL_ID_WRITE, TRANSACTIONAL_ID_DESCRIBE, CLUSTER_ADMIN,
+        CLUSTER_DESCRIBE
     };
     bool isKafkaForbidden(const std::string& username, const std::string& resource,
                           KafkaOperation operation) const;
+
+    //! True when a Kafka *topic* operation is forbidden. This is the Kafka
+    //! counterpart of isForbidden(): the legacy MQTT-style topic rules and the
+    //! Kafka ACL bindings both apply, and a DENY binding vetoes a legacy grant.
+    bool isKafkaTopicForbidden(const std::string& username, const std::string& topic,
+                               bool write) const;
+
+    // ---- Kafka ACL bindings (APIs 29/30/31) --------------------------------
+    //
+    // Apache's authorizer stores (resource, principal, host, operation,
+    // permission) tuples. The numeric values below are Kafka's wire enums, so
+    // they can be used directly when encoding DescribeAcls/CreateAcls responses.
+    enum ResourceType : int8_t {
+        RESOURCE_UNKNOWN = 0, RESOURCE_ANY = 1, RESOURCE_TOPIC = 2, RESOURCE_GROUP = 3,
+        RESOURCE_CLUSTER = 4, RESOURCE_TRANSACTIONAL_ID = 5, RESOURCE_DELEGATION_TOKEN = 6,
+        RESOURCE_USER = 7
+    };
+    enum AclOperation : int8_t {
+        ACL_OPERATION_UNKNOWN = 0, ACL_ANY = 1, ACL_ALL = 2, ACL_READ = 3, ACL_WRITE = 4,
+        ACL_CREATE = 5, ACL_DELETE = 6, ACL_ALTER = 7, ACL_DESCRIBE = 8,
+        ACL_CLUSTER_ACTION = 9, ACL_DESCRIBE_CONFIGS = 10, ACL_ALTER_CONFIGS = 11,
+        ACL_IDEMPOTENT_WRITE = 12, ACL_CREATE_TOKENS = 13, ACL_DESCRIBE_TOKENS = 14
+    };
+    enum PatternType : int8_t {
+        PATTERN_UNKNOWN = 0, PATTERN_ANY = 1, PATTERN_MATCH = 2, PATTERN_LITERAL = 3,
+        PATTERN_PREFIXED = 4
+    };
+    enum PermissionType : int8_t {
+        PERMISSION_UNKNOWN = 0, PERMISSION_ANY = 1, PERMISSION_DENY = 2, PERMISSION_ALLOW = 3
+    };
+
+    struct AclBinding {
+        int8_t resourceType = RESOURCE_UNKNOWN;
+        std::string resourceName;
+        int8_t patternType = PATTERN_LITERAL;
+        std::string principal;      // "User:alice", "User:*" is a wildcard at auth time
+        std::string host = "*";
+        int8_t operation = ACL_OPERATION_UNKNOWN;
+        int8_t permissionType = PERMISSION_ALLOW;
+        bool operator==(const AclBinding& other) const;
+    };
+
+    //! DescribeAcls / DeleteAcls filter. An empty string (or ANY enum) is a
+    //! wildcard; \c patternType may be MATCH to match the binding's own pattern.
+    struct AclFilter {
+        int8_t resourceType = RESOURCE_ANY;
+        std::string resourceName;
+        int8_t patternType = PATTERN_ANY;
+        std::string principal;
+        std::string host;
+        int8_t operation = ACL_ANY;
+        int8_t permissionType = PERMISSION_ANY;
+    };
+
+    struct AclDeleteResult {
+        int16_t error = 0;
+        std::vector<AclBinding> matched;
+    };
+
+    //! Validate a create request the way Kafka's AclBinding constructor does.
+    //! Returns an empty string when valid, otherwise the INVALID_REQUEST text.
+    static std::string validateAclBinding(const AclBinding& binding);
+
+    std::vector<AclBinding> describeAcls(const AclFilter& filter) const;
+    //! Append bindings that are not already present (create is idempotent, so a
+    //! duplicate is a silent no-op). Returns true when the store changed.
+    bool createAcls(const std::vector<AclBinding>& bindings);
+    std::vector<AclDeleteResult> deleteAcls(const std::vector<AclFilter>& filters);
+
+    //! Whole store, in insertion order. Used by the broker snapshot.
+    std::vector<AclBinding> aclBindings() const;
+    void setAclBindings(std::vector<AclBinding> bindings);
 
     //! Resolve the reason code to send back for a failed authenticate() call
     static ReasonCode badCredentialsReason() { return ReasonCode::BAD_USERNAME_OR_PASSWORD; }
@@ -125,6 +199,25 @@ private:
     std::map<std::string, std::vector<std::pair<std::string, bool>>> acl_;
     std::map<std::string, std::vector<std::pair<std::string, KafkaOperation>>> kafkaAcl_;
     bool kafkaAclEnabled_ = false;
+
+    //! Kafka ACL bindings written through CreateAcls/DeleteAcls (API 30/31).
+    //! Mutated by the admin handlers on worker threads while isKafkaForbidden()
+    //! reads it concurrently, hence the dedicated mutex. Legacy file rules stay
+    //! immutable after load and need no lock.
+    mutable std::mutex aclMutex_;
+    std::vector<AclBinding> aclBindings_;
+
+    //! Tri-state outcome of evaluating the binding store for one resource. A
+    //! resource no binding mentions is NoOpinion: the broker behaves as if
+    //! allow.everyone.if.no.acl.found=true, so adding an ACL for one topic does
+    //! not silently lock every other topic down.
+    enum class AclDecision { Allowed, Forbidden, NoOpinion };
+    AclDecision evaluateAclBindings(const std::string& username, int8_t resourceType,
+                                    const std::string& resourceName, int8_t operation) const;
+    static bool filterMatchesBinding(const AclFilter& filter, const AclBinding& binding);
+    static bool bindingNameMatches(int8_t patternType, const std::string& pattern,
+                                   const std::string& name);
+    static bool bindingPrincipalMatches(const std::string& principal, const std::string& username);
 
     bool checkAcl(const std::string& username, const std::string& topic, bool write) const;
     static std::string sha256(const std::string& data);

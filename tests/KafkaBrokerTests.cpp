@@ -1096,4 +1096,38 @@ TEST(KafkaBrokerTest, AlterConfigsSurviveRestart) {
     std::filesystem::remove_all(path + ".d");
 }
 
+TEST(KafkaBrokerTest, AclBindingsSurviveASnapshotRoundTrip) {
+    const std::string path = temporaryStatePath() + ".acls";
+    std::remove(path.c_str());
+    {
+        MQTT::Auth auth;
+        Broker writer(&auth, 1, path);
+        MQTT::Auth::AclBinding binding;
+        binding.resourceType = MQTT::Auth::RESOURCE_TOPIC;
+        binding.resourceName = "orders.";
+        binding.patternType = MQTT::Auth::PATTERN_PREFIXED;
+        binding.principal = "User:alice";
+        binding.host = "*";
+        binding.operation = MQTT::Auth::ACL_READ;
+        binding.permissionType = MQTT::Auth::PERMISSION_DENY;
+        ASSERT_TRUE(writer.createAcls({binding}));
+        ASSERT_TRUE(writer.flush());
+    }
+    {
+        MQTT::Auth auth;
+        Broker reader(&auth, 1, path);
+        ASSERT_TRUE(reader.load());
+        const auto bindings = auth.aclBindings();
+        ASSERT_EQ(bindings.size(), 1U);
+        EXPECT_EQ(bindings[0].resourceType, MQTT::Auth::RESOURCE_TOPIC);
+        EXPECT_EQ(bindings[0].resourceName, "orders.");
+        EXPECT_EQ(bindings[0].patternType, MQTT::Auth::PATTERN_PREFIXED);
+        EXPECT_EQ(bindings[0].principal, "User:alice");
+        EXPECT_EQ(bindings[0].operation, MQTT::Auth::ACL_READ);
+        EXPECT_EQ(bindings[0].permissionType, MQTT::Auth::PERMISSION_DENY);
+        EXPECT_TRUE(auth.isKafkaTopicForbidden("alice", "orders.eu", false));
+    }
+    std::remove(path.c_str());
+}
+
 } // namespace Kafka

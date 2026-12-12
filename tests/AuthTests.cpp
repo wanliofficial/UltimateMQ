@@ -331,4 +331,186 @@ TEST(AuthTest, RetainedMessagesAreFilteredByReadAcl)
     }
 }
 
+namespace {
+Auth::AclBinding aclBinding(Auth::ResourceType type, const std::string& name,
+                             Auth::AclOperation operation,
+                             Auth::PermissionType permission = Auth::PERMISSION_ALLOW,
+                             Auth::PatternType pattern = Auth::PATTERN_LITERAL,
+                             const std::string& principal = "User:*",
+                             const std::string& host = "*") {
+    Auth::AclBinding binding;
+    binding.resourceType = type;
+    binding.resourceName = name;
+    binding.patternType = pattern;
+    binding.principal = principal;
+    binding.host = host;
+    binding.operation = operation;
+    binding.permissionType = permission;
+    return binding;
+}
+
+Auth::AclFilter aclFilter(Auth::ResourceType type, const std::string& name,
+                          Auth::PatternType pattern = Auth::PATTERN_ANY) {
+    Auth::AclFilter filter;
+    filter.resourceType = type;
+    filter.resourceName = name;
+    filter.patternType = pattern;
+    return filter;
+}
+} // namespace
+
+TEST(AuthAclTest, CreateIsIdempotentAndDeleteEchoesTheMatchedBindings)
+{
+    Auth auth;
+    EXPECT_TRUE(auth.describeAcls(aclFilter(Auth::RESOURCE_ANY, "")).empty());
+
+    const auto read = aclBinding(Auth::RESOURCE_TOPIC, "orders", Auth::ACL_READ);
+    const auto write = aclBinding(Auth::RESOURCE_TOPIC, "orders", Auth::ACL_WRITE);
+    EXPECT_TRUE(auth.createAcls({read, write}));
+    // A duplicate is a silent no-op, exactly like AclAuthorizer.addAcls.
+    EXPECT_FALSE(auth.createAcls({read}));
+    EXPECT_EQ(auth.describeAcls(aclFilter(Auth::RESOURCE_ANY, "")).size(), 2U);
+
+    const auto results =
+        auth.deleteAcls({aclFilter(Auth::RESOURCE_TOPIC, "orders", Auth::PATTERN_MATCH)});
+    ASSERT_EQ(results.size(), 1U);
+    EXPECT_EQ(results[0].error, 0);
+    EXPECT_EQ(results[0].matched.size(), 2U);
+    EXPECT_TRUE(auth.describeAcls(aclFilter(Auth::RESOURCE_ANY, "")).empty());
+}
+
+TEST(AuthAclTest, DescribeHonoursThePatternTypeFilter)
+{
+    Auth auth;
+    auth.createAcls({aclBinding(Auth::RESOURCE_TOPIC, "orders", Auth::ACL_READ),
+                     aclBinding(Auth::RESOURCE_TOPIC, "orders.", Auth::ACL_WRITE,
+                                Auth::PERMISSION_ALLOW, Auth::PATTERN_PREFIXED)});
+
+    // A LITERAL/PREFIXED filter only matches bindings of that pattern type,
+    // while MATCH resolves the name against the binding's own pattern.
+    EXPECT_EQ(auth.describeAcls(aclFilter(Auth::RESOURCE_TOPIC, "orders",
+                                         Auth::PATTERN_LITERAL))
+                  .size(),
+              1U);
+    EXPECT_EQ(auth.describeAcls(aclFilter(Auth::RESOURCE_TOPIC, "orders.",
+                                         Auth::PATTERN_PREFIXED))
+                  .size(),
+              1U);
+    EXPECT_EQ(auth.describeAcls(aclFilter(Auth::RESOURCE_TOPIC, "orders.eu",
+                                         Auth::PATTERN_MATCH))
+                  .size(),
+              1U);
+    EXPECT_EQ(auth.describeAcls(aclFilter(Auth::RESOURCE_TOPIC, "orders.eu",
+                                         Auth::PATTERN_LITERAL))
+                  .size(),
+              0U);
+    // An empty name is a wildcard, so the resource type alone filters.
+    EXPECT_EQ(auth.describeAcls(aclFilter(Auth::RESOURCE_ANY, "")).size(), 2U);
+    EXPECT_TRUE(auth.describeAcls(aclFilter(Auth::RESOURCE_GROUP, "")).empty());
+}
+
+TEST(AuthAclTest, DenyWinsOverAllowAndAnEmptyStoreHasNoOpinion)
+{
+    Auth auth;
+    // No binding mentions the topic, so the broker stays open.
+    EXPECT_FALSE(auth.isKafkaTopicForbidden("alice", "orders", false));
+
+    auth.createAcls({aclBinding(Auth::RESOURCE_TOPIC, "orders", Auth::ACL_READ)});
+    EXPECT_FALSE(auth.isKafkaTopicForbidden("alice", "orders", false));
+    // A resource with bindings but none for WRITE is forbidden: Kafka's
+    // allow.everyone.if.no.acl.found only covers resources with no ACL at all.
+    EXPECT_TRUE(auth.isKafkaTopicForbidden("alice", "orders", true));
+    // Another topic is untouched by the binding above.
+    EXPECT_FALSE(auth.isKafkaTopicForbidden("alice", "payments", false));
+
+    auth.createAcls(
+        {aclBinding(Auth::RESOURCE_TOPIC, "orders", Auth::ACL_READ, Auth::PERMISSION_DENY)});
+    EXPECT_TRUE(auth.isKafkaTopicForbidden("alice", "orders", false));
+
+    auth.deleteAcls({aclFilter(Auth::RESOURCE_TOPIC, "orders")});
+    EXPECT_FALSE(auth.isKafkaTopicForbidden("alice", "orders", false));
+}
+
+TEST(AuthAclTest, PrefixedBindingsCoverEveryTopicUnderThePrefix)
+{
+    Auth auth;
+    auth.createAcls({aclBinding(Auth::RESOURCE_TOPIC, "orders.", Auth::ACL_READ,
+                                Auth::PERMISSION_ALLOW, Auth::PATTERN_PREFIXED)});
+
+    EXPECT_FALSE(auth.isKafkaTopicForbidden("alice", "orders.eu", false));
+    EXPECT_FALSE(auth.isKafkaTopicForbidden("alice", "orders.", false));
+    // A resource with no name under the prefix is a different resource.
+    EXPECT_FALSE(auth.isKafkaTopicForbidden("alice", "payment", false));
+}
+
+TEST(AuthAclTest, BindingsGateGroupAndClusterOperations)
+{
+    Auth auth;
+    auth.createAcls({
+        aclBinding(Auth::RESOURCE_GROUP, "workers", Auth::ACL_READ),
+        aclBinding(Auth::RESOURCE_CLUSTER, "kafka-cluster", Auth::ACL_ALTER),
+    });
+
+    EXPECT_FALSE(auth.isKafkaForbidden("alice", "workers", Auth::KafkaOperation::GROUP_READ));
+    EXPECT_TRUE(auth.isKafkaForbidden("alice", "workers", Auth::KafkaOperation::GROUP_DELETE));
+    EXPECT_FALSE(
+        auth.isKafkaForbidden("alice", "kafka-cluster", Auth::KafkaOperation::CLUSTER_ADMIN));
+    // Cluster DESCRIBE is a distinct operation from ALTER.
+    EXPECT_TRUE(
+        auth.isKafkaForbidden("alice", "kafka-cluster", Auth::KafkaOperation::CLUSTER_DESCRIBE));
+    // Unrelated groups stay open, as with any resource without a binding.
+    EXPECT_FALSE(auth.isKafkaForbidden("alice", "other", Auth::KafkaOperation::GROUP_READ));
+}
+
+TEST(AuthAclTest, ClusterDescribeDenyDoesNotGrantAlter)
+{
+    Auth auth;
+    auth.createAcls({aclBinding(Auth::RESOURCE_CLUSTER, "kafka-cluster", Auth::ACL_DESCRIBE,
+                                Auth::PERMISSION_DENY)});
+    // The cluster resource has a binding but none for ALTER, so ALTER is denied
+    // by the per-resource rule (allow.everyone.if.no.acl.found=false).
+    EXPECT_TRUE(auth.isKafkaForbidden("alice", "kafka-cluster",
+                                      Auth::KafkaOperation::CLUSTER_ADMIN));
+    EXPECT_TRUE(auth.isKafkaForbidden("alice", "kafka-cluster",
+                                      Auth::KafkaOperation::CLUSTER_DESCRIBE));
+}
+
+TEST(AuthAclTest, ValidateRejectsTheShapesKafkaRejects)
+{
+    EXPECT_EQ(Auth::validateAclBinding(aclBinding(Auth::RESOURCE_TOPIC, "orders",
+                                                  Auth::ACL_READ)),
+              "");
+
+    EXPECT_FALSE(Auth::validateAclBinding(aclBinding(Auth::RESOURCE_UNKNOWN, "orders",
+                                                    Auth::ACL_READ))
+                     .empty());
+    EXPECT_FALSE(Auth::validateAclBinding(aclBinding(Auth::RESOURCE_TOPIC, "",
+                                                    Auth::ACL_READ))
+                     .empty());
+    // The CLUSTER resource has exactly one legal name.
+    EXPECT_FALSE(Auth::validateAclBinding(aclBinding(Auth::RESOURCE_CLUSTER, "cluster",
+                                                    Auth::ACL_ALTER))
+                     .empty());
+    EXPECT_FALSE(Auth::validateAclBinding(aclBinding(Auth::RESOURCE_TOPIC, "orders",
+                                                    Auth::ACL_READ, Auth::PERMISSION_ALLOW,
+                                                    Auth::PATTERN_ANY))
+                     .empty());
+    EXPECT_FALSE(Auth::validateAclBinding(aclBinding(Auth::RESOURCE_TOPIC, "orders",
+                                                    Auth::ACL_READ,
+                                                    Auth::PERMISSION_ALLOW,
+                                                    Auth::PATTERN_LITERAL, ""))
+                     .empty());
+    EXPECT_FALSE(Auth::validateAclBinding(aclBinding(Auth::RESOURCE_TOPIC, "orders",
+                                                    Auth::ACL_READ,
+                                                    Auth::PERMISSION_ALLOW,
+                                                    Auth::PATTERN_LITERAL, "User:*", ""))
+                     .empty());
+    EXPECT_FALSE(Auth::validateAclBinding(aclBinding(Auth::RESOURCE_TOPIC, "orders",
+                                                    Auth::ACL_ANY))
+                     .empty());
+    EXPECT_FALSE(Auth::validateAclBinding(aclBinding(Auth::RESOURCE_TOPIC, "orders",
+                                                    Auth::ACL_READ, Auth::PERMISSION_ANY))
+                     .empty());
+}
+
 } // namespace MQTT
