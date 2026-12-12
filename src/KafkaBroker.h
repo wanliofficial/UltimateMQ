@@ -33,6 +33,15 @@ struct TopicMetadata {
     int16_t error = 0;
 };
 
+//! One entry of an AlterConfigs / IncrementalAlterConfigs request. For the
+//! full-replace API (33) every operation is SET; the incremental API (44) may
+//! also carry DELETE (APPEND/SUBTRACT are rejected for scalar configs).
+struct AlterConfigEntry {
+    std::string name;
+    std::string value;
+    int8_t operation = 0; // 0=SET, 1=DELETE, 2=APPEND, 3=SUBTRACT
+};
+
 struct PartitionMetadata {
     std::string topic;
     int32_t partition = 0;
@@ -201,6 +210,10 @@ public:
     //! at first startup; this broker has no cluster-wide configuration, so the
     //! id is a fixed string that every node reports identically.
     const std::string& clusterID() const;
+    //! Defaults for every topic config key this broker understands. Keys a
+    //! topic has not overridden are reported with these values and
+    //! config_source=DEFAULT.
+    static const std::map<std::string, std::string>& defaultTopicConfigs();
     const std::string& advertisedHost() const { return host; }
     uint16_t advertisedPort() const { return port; }
     size_t maxMessageBytes() const { return maxMessageSize; }
@@ -253,6 +266,19 @@ public:
         const std::string& username);
     //! Directory that holds every partition log (DescribeLogDirs `log_dir`).
     std::string logDirectory() const;
+    //! AlterConfigs (API 33): replace a topic's entire dynamic config set with
+    //! the given entries. The topic must already exist; every key/value is
+    //! validated with the same rules as CreateTopics. validateOnly checks
+    //! without persisting.
+    void alterTopicConfigs(const std::string& topic,
+                           const std::vector<AlterConfigEntry>& configs,
+                           bool validateOnly, const std::string& username);
+    //! IncrementalAlterConfigs (API 44): apply per-key operations (SET/DELETE)
+    //! to an existing topic's config without touching the others. APPEND and
+    //! SUBTRACT are rejected because this broker's configs are all scalars.
+    void incrementTopicConfigs(const std::string& topic,
+                               const std::vector<AlterConfigEntry>& entries,
+                               bool validateOnly, const std::string& username);
     //! Per-partition disk usage for DescribeLogDirs. An empty \p requested with
     //! \p allTopics lists everything; a topic mapped to an empty partition list
     //! means all of that topic's partitions. Topics the caller may not describe

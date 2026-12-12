@@ -49,6 +49,8 @@ constexpr int16_t END_TXN = 26;
 constexpr int16_t WRITE_TXN_MARKERS = 27;
 constexpr int16_t TXN_OFFSET_COMMIT = 28;
 constexpr int16_t DESCRIBE_CONFIGS = 32;
+constexpr int16_t ALTER_CONFIGS = 33;
+constexpr int16_t INCREMENTAL_ALTER_CONFIGS = 44;
 constexpr int16_t DESCRIBE_LOG_DIRS = 35;
 constexpr int16_t SASL_AUTHENTICATE = 36;
 constexpr int16_t CREATE_PARTITIONS = 37;
@@ -87,7 +89,9 @@ const std::vector<APIRange>& apiRanges() {
         {LIST_GROUPS, 0, 0},
         {API_VERSIONS, 0, 2},     {CREATE_TOPICS, 0, 0},
         {DELETE_TOPICS, 0, 0},    {DELETE_RECORDS, 0, 0},
-        {DESCRIBE_CONFIGS, 0, 1}, {CREATE_PARTITIONS, 0, 0},
+        {DESCRIBE_CONFIGS, 0, 1}, {ALTER_CONFIGS, 0, 1},
+        {INCREMENTAL_ALTER_CONFIGS, 0, 0},
+        {CREATE_PARTITIONS, 0, 0},
         {DESCRIBE_LOG_DIRS, 1, 1},
         {SASL_HANDSHAKE, 0, 1},
         {SASL_AUTHENTICATE, 0, 0},
@@ -846,26 +850,115 @@ void handleDescribeConfigs(Writer& writer, Broker& broker, Reader& reader,
             writer.writeArrayLength(0);
             continue;
         }
-        const std::map<std::string, std::string>& configs = meta.front().configs;
-        std::vector<std::pair<std::string, std::string>> entries;
+        const std::map<std::string, std::string>& overrides = meta.front().configs;
+        // Report the full known-config universe so callers can discover keys they
+        // have not overridden yet (kafka-python's alter_configs validates SET
+        // keys against this set). Overridden keys are DYNAMIC_TOPIC_CONFIG;
+        // everything else is DEFAULT_CONFIG with the broker default value.
+        std::map<std::string, std::string> effective = Broker::defaultTopicConfigs();
+        for (const auto& override : overrides) effective[override.first] = override.second;
+        std::vector<std::string> names;
         if (resource.allKeys) {
-            for (const auto& config : configs) entries.push_back(config);
+            for (const auto& config : effective) names.push_back(config.first);
         } else {
             for (const std::string& key : resource.keys) {
-                auto found = configs.find(key);
-                if (found != configs.end()) entries.push_back(*found);
+                if (effective.find(key) != effective.end()) names.push_back(key);
             }
         }
-        writer.writeArrayLength(entries.size());
-        for (const auto& entry : entries) {
-            writer.writeString(entry.first);
-            writer.writeNullableString(&entry.second);
+        writer.writeArrayLength(names.size());
+        for (const std::string& key : names) {
+            const auto override = overrides.find(key);
+            const bool isDefault = override == overrides.end();
+            writer.writeString(key);
+            writer.writeNullableString(&effective[key]);
             writer.writeBoolean(false);            // read_only
-            if (version >= 1) writer.writeInt8(1); // config_source (DYNAMIC_TOPIC_CONFIG)
-            if (version == 0) writer.writeBoolean(false); // is_default (v0 only)
+            if (version >= 1) {
+                // DEFAULT_CONFIG (5) when the topic falls back to the broker
+                // default, DYNAMIC_TOPIC_CONFIG (1) when overridden.
+                writer.writeInt8(isDefault ? 5 : 1);
+            }
+            if (version == 0) writer.writeBoolean(isDefault); // is_default (v0 only)
             writer.writeBoolean(false);            // is_sensitive
             if (version >= 1) writer.writeArrayLength(0); // synonyms
         }
+    }
+}
+
+//! AlterConfigs (API 33) and IncrementalAlterConfigs (API 44). Both are
+//! non-flexible here (33 v0-1, 44 v0) and share one request shape; the
+//! incremental form adds a per-entry operation byte. A full replace (33)
+//! validates every value first and then swaps the topic's whole config map,
+//! while the incremental form (44) applies SET/DELETE per key. The response is
+//! one result per resource, so a bad topic does not sink its siblings.
+void handleAlterConfigs(Writer& writer, Broker& broker, Reader& reader,
+                        const std::string& username, bool incremental) {
+    struct Resource {
+        uint8_t type = 0;
+        std::string name;
+        std::vector<AlterConfigEntry> entries;
+    };
+    struct Result {
+        uint8_t type = 0;
+        std::string name;
+        int16_t error = 0;
+        std::string message;
+    };
+    std::vector<Resource> resources;
+    const int32_t resourceCount = reader.readArrayLength();
+    for (int32_t i = 0; i < resourceCount; ++i) {
+        Resource resource;
+        resource.type = reader.readInt8();
+        resource.name = reader.readString();
+        const int32_t configCount = reader.readArrayLength();
+        for (int32_t c = 0; c < configCount; ++c) {
+            AlterConfigEntry entry;
+            entry.name = reader.readString();
+            if (incremental) entry.operation = static_cast<int8_t>(reader.readInt8());
+            const std::string value = reader.readNullableString();
+            entry.value = value;
+            resource.entries.push_back(std::move(entry));
+        }
+        resources.push_back(std::move(resource));
+    }
+    const bool validateOnly = reader.readBoolean();
+
+    std::vector<Result> results;
+    results.reserve(resources.size());
+    for (const Resource& resource : resources) {
+        Result result;
+        result.type = resource.type;
+        result.name = resource.name;
+        if (resource.type != 2) { // ConfigResource.Type.TOPIC
+            result.error = Error::INVALID_REQUEST;
+            result.message = "only topic configs are supported";
+        } else {
+            try {
+                if (incremental) {
+                    broker.incrementTopicConfigs(resource.name, resource.entries,
+                                                 validateOnly, username);
+                } else {
+                    broker.alterTopicConfigs(resource.name, resource.entries,
+                                             validateOnly, username);
+                }
+            } catch (const BrokerError& error) {
+                result.error = error.code;
+                result.message = error.what();
+            }
+        }
+        results.push_back(std::move(result));
+    }
+
+    writer.writeInt32(0); // throttle_time_ms
+    writer.writeArrayLength(results.size());
+    for (const Result& result : results) {
+        writer.writeInt16(result.error);
+        if (result.message.empty()) {
+            writer.writeNullableString(nullptr);
+        } else {
+            writer.writeNullableString(&result.message);
+        }
+        writer.writeInt8(result.type);
+        writer.writeString(result.name);
     }
 }
 
@@ -1814,6 +1907,12 @@ std::vector<uint8_t> handleRequest(Broker& broker, MQTT::Auth* auth, Session& se
         break;
     case ALTER_PARTITIONS:
         handleAlterPartitions(writer, broker, reader, session.user);
+        break;
+    case ALTER_CONFIGS:
+        handleAlterConfigs(writer, broker, reader, session.user, false);
+        break;
+    case INCREMENTAL_ALTER_CONFIGS:
+        handleAlterConfigs(writer, broker, reader, session.user, true);
         break;
     default:
         writeUnsupported(writer, header);

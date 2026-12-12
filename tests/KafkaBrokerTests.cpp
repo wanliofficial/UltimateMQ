@@ -1008,4 +1008,92 @@ TEST(KafkaBrokerTest, DescribeProducersRebuildsFromTheLogAfterRestart) {
     std::filesystem::remove_all(path + ".d");
 }
 
+TEST(KafkaBrokerTest, AlterConfigsReplacesTopicConfigs) {
+    Broker broker;
+    broker.createTopic("cfg", 1, 1, {{"retention.ms", "1000"}}, {});
+
+    // Full replace: the sent set becomes the whole dynamic config.
+    broker.alterTopicConfigs("cfg", {{"cleanup.policy", "compact", 0},
+                                     {"segment.bytes", "2048", 0}}, false, {});
+    auto meta = broker.topics({"cfg"}, false, "", false);
+    ASSERT_EQ(meta.size(), 1U);
+    EXPECT_EQ(meta[0].configs.at("cleanup.policy"), "compact");
+    EXPECT_EQ(meta[0].configs.at("segment.bytes"), "2048");
+    EXPECT_EQ(meta[0].configs.count("retention.ms"), 0U); // omitted key reset
+
+    // validate_only checks the values but does not persist.
+    broker.alterTopicConfigs("cfg", {{"retention.ms", "5000", 0}}, true, {});
+    meta = broker.topics({"cfg"}, false, "", false);
+    EXPECT_EQ(meta[0].configs.count("retention.ms"), 0U);
+
+    // A bad value leaves the previous config untouched.
+    EXPECT_THROW(broker.alterTopicConfigs("cfg", {{"segment.bytes", "10", 0}}, false, {}),
+                 BrokerError);
+    meta = broker.topics({"cfg"}, false, "", false);
+    EXPECT_EQ(meta[0].configs.at("segment.bytes"), "2048");
+
+    // Unknown key and unknown topic are both rejected.
+    EXPECT_THROW(broker.alterTopicConfigs("cfg", {{"nope.key", "1", 0}}, false, {}),
+                 BrokerError);
+    EXPECT_THROW(broker.alterTopicConfigs("missing", {{"retention.ms", "1", 0}}, false, {}),
+                 BrokerError);
+}
+
+TEST(KafkaBrokerTest, IncrementalAlterConfigsSetDeleteAndRejectsAppend) {
+    Broker broker;
+    broker.createTopic("inc", 1, 1, {{"retention.ms", "1000"}, {"segment.bytes", "4096"}}, {});
+
+    // SET upserts one key and leaves the others alone.
+    broker.incrementTopicConfigs("inc", {{"retention.ms", "2000", 0},
+                                         {"cleanup.policy", "compact", 0}}, false, {});
+    auto meta = broker.topics({"inc"}, false, "", false);
+    EXPECT_EQ(meta[0].configs.at("retention.ms"), "2000");
+    EXPECT_EQ(meta[0].configs.at("cleanup.policy"), "compact");
+    EXPECT_EQ(meta[0].configs.at("segment.bytes"), "4096"); // untouched
+
+    // DELETE removes just that key.
+    broker.incrementTopicConfigs("inc", {{"cleanup.policy", "", 1}}, false, {});
+    meta = broker.topics({"inc"}, false, "", false);
+    EXPECT_EQ(meta[0].configs.count("cleanup.policy"), 0U);
+    EXPECT_EQ(meta[0].configs.at("retention.ms"), "2000");
+
+    // validate_only does not persist.
+    broker.incrementTopicConfigs("inc", {{"retention.ms", "9999", 0}}, true, {});
+    meta = broker.topics({"inc"}, false, "", false);
+    EXPECT_EQ(meta[0].configs.at("retention.ms"), "2000");
+
+    // APPEND (2) / SUBTRACT (3) are rejected for scalar configs.
+    EXPECT_THROW(broker.incrementTopicConfigs("inc", {{"retention.ms", "1", 2}}, false, {}),
+                 BrokerError);
+    EXPECT_THROW(broker.incrementTopicConfigs("inc", {{"retention.ms", "1", 3}}, false, {}),
+                 BrokerError);
+    EXPECT_THROW(broker.incrementTopicConfigs("inc", {{"retention.ms", "bad", 0}}, false, {}),
+                 BrokerError);
+}
+
+TEST(KafkaBrokerTest, AlterConfigsSurviveRestart) {
+    const std::string path = temporaryStatePath() + ".cfg";
+    std::filesystem::remove(path);
+    std::filesystem::remove(path + ".offset");
+    std::filesystem::remove_all(path + ".d");
+    {
+        Broker writer(nullptr, 1, path);
+        writer.createTopic("cfg", 1, 1, {}, {});
+        writer.alterTopicConfigs("cfg", {{"retention.ms", "1234", 0}}, false, {});
+        writer.incrementTopicConfigs("cfg", {{"cleanup.policy", "compact", 0}}, false, {});
+        ASSERT_TRUE(writer.flush());
+    }
+    {
+        Broker reader(nullptr, 1, path);
+        ASSERT_TRUE(reader.load());
+        const auto meta = reader.topics({"cfg"}, false, "", false);
+        ASSERT_EQ(meta.size(), 1U);
+        EXPECT_EQ(meta[0].configs.at("retention.ms"), "1234");
+        EXPECT_EQ(meta[0].configs.at("cleanup.policy"), "compact");
+    }
+    std::filesystem::remove(path);
+    std::filesystem::remove(path + ".offset");
+    std::filesystem::remove_all(path + ".d");
+}
+
 } // namespace Kafka
