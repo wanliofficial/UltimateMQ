@@ -458,29 +458,30 @@ bool aclBindingLess(const Auth::AclBinding& a, const Auth::AclBinding& b) {
 }
 } // namespace
 
+bool Auth::legacyKafkaGrant(const std::string& username, const std::string& resource,
+                            KafkaOperation operation) const {
+    if (!kafkaAclEnabled_) return false;
+    for (const std::string& key : {username, std::string("*")}) {
+        auto found = kafkaAcl_.find(key);
+        if (found == kafkaAcl_.end()) continue;
+        for (const auto& rule : found->second) {
+            if (rule.second != operation) continue;
+            const std::string& pattern = rule.first;
+            if (pattern == "*" || pattern == resource ||
+                (pattern.back() == '*' &&
+                 resource.compare(0, pattern.size() - 1, pattern, 0, pattern.size() - 1) == 0)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 bool Auth::isKafkaForbidden(const std::string& username, const std::string& resource,
                             KafkaOperation operation) const {
     // Legacy file rules are evaluated first: an explicit grant is honoured even
     // after the ACL binding store has been populated.
-    bool fileGranted = false;
-    if (kafkaAclEnabled_) {
-        for (const std::string& key : {username, std::string("*")}) {
-            auto found = kafkaAcl_.find(key);
-            if (found == kafkaAcl_.end()) continue;
-            for (const auto& rule : found->second) {
-                if (rule.second != operation) continue;
-                const std::string& pattern = rule.first;
-                if (pattern == "*" || pattern == resource ||
-                    (pattern.back() == '*' &&
-                     resource.compare(0, pattern.size() - 1, pattern, 0, pattern.size() - 1) == 0)) {
-                    fileGranted = true;
-                    break;
-                }
-            }
-            if (fileGranted) break;
-        }
-    }
-    if (fileGranted) return false;
+    if (legacyKafkaGrant(username, resource, operation)) return false;
 
     // Kafka ACL bindings use their own resource types and operation codes.
     int8_t resourceType = RESOURCE_UNKNOWN;
@@ -531,12 +532,151 @@ bool Auth::isKafkaForbidden(const std::string& username, const std::string& reso
     return kafkaAclEnabled_;
 }
 
-bool Auth::isKafkaTopicForbidden(const std::string& username, const std::string& topic,
-                                 bool write) const {
-    if (isForbidden(username, topic, write)) return true;
-    return evaluateAclBindings(username, RESOURCE_TOPIC, topic, write ? ACL_WRITE : ACL_READ) ==
-           AclDecision::Forbidden;
+bool Auth::kafkaResourceAllowed(const std::string& username, int8_t resourceType,
+                                const std::string& resourceName, int8_t operation,
+                                const std::string& legacyName) const {
+    // Legacy grants are honoured first, exactly as isKafkaForbidden() does.
+    if (resourceType == RESOURCE_TOPIC) {
+        // A legacy read or write grant also implies DESCRIBE, matching Kafka's
+        // AclAuthorizer inheritance. CREATE has no legacy equivalent.
+        if (operation == ACL_READ && checkAcl(username, legacyName, false)) return true;
+        if (operation == ACL_WRITE && checkAcl(username, legacyName, true)) return true;
+        if (operation == ACL_DESCRIBE &&
+            (checkAcl(username, legacyName, false) || checkAcl(username, legacyName, true))) {
+            return true;
+        }
+    } else {
+        switch (resourceType) {
+        case RESOURCE_GROUP:
+            // The file distinguishes group-read from group-write, but a Kafka
+            // binding only has READ, so either grant satisfies it.
+            if (operation == ACL_READ &&
+                (legacyKafkaGrant(username, legacyName, KafkaOperation::GROUP_READ) ||
+                 legacyKafkaGrant(username, legacyName, KafkaOperation::GROUP_WRITE))) {
+                return true;
+            }
+            if (operation == ACL_DESCRIBE &&
+                legacyKafkaGrant(username, legacyName, KafkaOperation::GROUP_DESCRIBE)) {
+                return true;
+            }
+            if (operation == ACL_DELETE &&
+                legacyKafkaGrant(username, legacyName, KafkaOperation::GROUP_DELETE)) {
+                return true;
+            }
+            break;
+        case RESOURCE_TRANSACTIONAL_ID:
+            if (operation == ACL_WRITE &&
+                legacyKafkaGrant(username, legacyName, KafkaOperation::TRANSACTIONAL_ID_WRITE)) {
+                return true;
+            }
+            if (operation == ACL_DESCRIBE &&
+                legacyKafkaGrant(username, legacyName, KafkaOperation::TRANSACTIONAL_ID_DESCRIBE)) {
+                return true;
+            }
+            break;
+        case RESOURCE_CLUSTER:
+            if (operation == ACL_ALTER &&
+                legacyKafkaGrant(username, legacyName, KafkaOperation::CLUSTER_ADMIN)) {
+                return true;
+            }
+            if (operation == ACL_DESCRIBE &&
+                legacyKafkaGrant(username, legacyName, KafkaOperation::CLUSTER_DESCRIBE)) {
+                return true;
+            }
+            break;
+        default:
+            break;
+        }
+    }
+
+    switch (evaluateAclBindings(username, resourceType, resourceName, operation)) {
+    case AclDecision::Allowed:
+        return true;
+    case AclDecision::Forbidden:
+        return false;
+    case AclDecision::NoOpinion:
+        break;
+    }
+    // No binding mentions the resource: same fallback isKafkaForbidden uses.
+    return !(resourceType == RESOURCE_TOPIC ? aclEnabled_ : kafkaAclEnabled_);
 }
+
+bool Auth::isKafkaTopicForbidden(const std::string& username, const std::string& topic,
+                                 KafkaTopicOperation operation) const {
+    int8_t operationCode = ACL_OPERATION_UNKNOWN;
+    switch (operation) {
+    case KafkaTopicOperation::READ: operationCode = ACL_READ; break;
+    case KafkaTopicOperation::WRITE: operationCode = ACL_WRITE; break;
+    case KafkaTopicOperation::DESCRIBE: operationCode = ACL_DESCRIBE; break;
+    case KafkaTopicOperation::CREATE: operationCode = ACL_CREATE; break;
+    }
+    return !kafkaResourceAllowed(username, RESOURCE_TOPIC, topic, operationCode, topic);
+}
+
+//! AclEntry.supportedOperations(resourceType). Apache returns a Set; the bit
+//! order does not matter, so this stays a sorted vector for determinism.
+namespace {
+const std::vector<int8_t>& supportedAclOperations(int8_t resourceType) {
+    static const std::vector<int8_t> topic = {
+        Auth::ACL_READ, Auth::ACL_WRITE, Auth::ACL_CREATE, Auth::ACL_DESCRIBE,
+        Auth::ACL_DELETE, Auth::ACL_ALTER, Auth::ACL_DESCRIBE_CONFIGS,
+        Auth::ACL_ALTER_CONFIGS};
+    static const std::vector<int8_t> group = {
+        Auth::ACL_READ, Auth::ACL_DESCRIBE, Auth::ACL_DELETE};
+    static const std::vector<int8_t> cluster = {
+        Auth::ACL_CREATE, Auth::ACL_CLUSTER_ACTION, Auth::ACL_DESCRIBE_CONFIGS,
+        Auth::ACL_ALTER_CONFIGS, Auth::ACL_IDEMPOTENT_WRITE, Auth::ACL_ALTER,
+        Auth::ACL_DESCRIBE};
+    static const std::vector<int8_t> transactionalId = {Auth::ACL_DESCRIBE, Auth::ACL_WRITE};
+    static const std::vector<int8_t> delegationToken = {Auth::ACL_DESCRIBE};
+    static const std::vector<int8_t> user = {Auth::ACL_CREATE_TOKENS, Auth::ACL_DESCRIBE_TOKENS};
+    switch (resourceType) {
+    case Auth::RESOURCE_TOPIC: return topic;
+    case Auth::RESOURCE_GROUP: return group;
+    case Auth::RESOURCE_CLUSTER: return cluster;
+    case Auth::RESOURCE_TRANSACTIONAL_ID: return transactionalId;
+    case Auth::RESOURCE_DELEGATION_TOKEN: return delegationToken;
+    case Auth::RESOURCE_USER: return user;
+    default: break;
+    }
+    static const std::vector<int8_t> none;
+    return none;
+}
+} // namespace
+
+int32_t Auth::kafkaAuthorizedOperations(const std::string& username, int8_t resourceType,
+                                        const std::string& resourceName) const {
+    int32_t operations = 0;
+    // The legacy file spells the cluster resource "cluster", while a binding
+    // (and the Metadata response) calls it "kafka-cluster".
+    const std::string legacyName = resourceType == RESOURCE_CLUSTER ? "cluster" : resourceName;
+    for (int8_t operation : supportedAclOperations(resourceType)) {
+        if (kafkaResourceAllowed(username, resourceType, resourceName, operation, legacyName)) {
+            operations |= (1 << operation);
+        }
+    }
+    return operations;
+}
+
+int32_t Auth::allAclOperations(int8_t resourceType) {
+    int32_t operations = 0;
+    for (int8_t operation : supportedAclOperations(resourceType)) operations |= (1 << operation);
+    return operations;
+}
+
+namespace {
+//! AclAuthorizer#allowAclExists: an ALLOW on READ/WRITE/DELETE/ALTER also
+//! permits DESCRIBE, and ALTER_CONFIGS permits DESCRIBE_CONFIGS. Kafka applies
+//! this only to ALLOW entries; a DENY matches its operation exactly.
+bool aclAllowImplies(int8_t granted, int8_t requested) {
+    if (requested == Auth::ACL_DESCRIBE) {
+        return granted == Auth::ACL_READ || granted == Auth::ACL_WRITE ||
+               granted == Auth::ACL_DELETE || granted == Auth::ACL_ALTER;
+    }
+    if (requested == Auth::ACL_DESCRIBE_CONFIGS) return granted == Auth::ACL_ALTER_CONFIGS;
+    return false;
+}
+} // namespace
 
 bool Auth::AclBinding::operator==(const AclBinding& other) const {
     return resourceType == other.resourceType && resourceName == other.resourceName &&
@@ -616,7 +756,14 @@ Auth::AclDecision Auth::evaluateAclBindings(const std::string& username, int8_t 
         // Host-specific rules never match: the broker does not thread the peer
         // address into authorization, so only the "*" wildcard is effective.
         if (binding.host != "*") continue;
-        if (binding.operation != ACL_ALL && binding.operation != operation) continue;
+        // AclAuthorizer#allowAclExists: an ALLOW on READ/WRITE/DELETE/ALTER also
+        // permits DESCRIBE, and ALTER_CONFIGS permits DESCRIBE_CONFIGS. DENY is
+        // always exact, so a DENY on DESCRIBE does not withhold READ.
+        const bool matches =
+            binding.operation == ACL_ALL || binding.operation == operation ||
+            (binding.permissionType == PERMISSION_ALLOW &&
+             aclAllowImplies(binding.operation, operation));
+        if (!matches) continue;
         if (binding.permissionType == PERMISSION_DENY) {
             denied = true;
         } else if (binding.permissionType == PERMISSION_ALLOW) {

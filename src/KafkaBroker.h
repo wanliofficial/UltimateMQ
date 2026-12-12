@@ -33,6 +33,12 @@ struct TopicMetadata {
     int16_t error = 0;
 };
 
+//! KIP-516 topic id: a deterministic 16-byte value derived from the topic name
+//! (FNV-1a over both halves, shaped as an RFC 4122 v4 UUID). Deterministic so
+//! the id survives a restart, and shared by Metadata and
+//! DescribeTopicPartitions.
+std::vector<uint8_t> topicIDFor(const std::string& name);
+
 //! One entry of an AlterConfigs / IncrementalAlterConfigs request. For the
 //! full-replace API (33) every operation is SET; the incremental API (44) may
 //! also carry DELETE (APPEND/SUBTRACT are rejected for scalar configs).
@@ -225,6 +231,13 @@ public:
     std::vector<TopicMetadata> topics(const std::vector<std::string>& requested,
                                       bool allowAutoCreate, const std::string& username,
                                       bool allTopics = false);
+    //! KIP-516 reverse lookup: Metadata v12 may name a topic by id instead of by
+    //! name. Empty when no topic has that id.
+    std::optional<std::string> topicNameForID(const std::vector<uint8_t>& id) const;
+    //! KIP-430 authorized operations: the bitfield Metadata (v8+) and
+    //! DescribeCluster report for a resource.
+    int32_t aclAuthorizedOperations(const std::string& username, int8_t resourceType,
+                                    const std::string& resourceName) const;
     std::vector<PartitionMetadata> partitions(const std::string& topic) const;
     void validatePartitionElection(const std::string& topic, int32_t partition,
                                    const std::string& username);

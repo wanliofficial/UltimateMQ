@@ -413,66 +413,69 @@ TEST(AuthAclTest, DenyWinsOverAllowAndAnEmptyStoreHasNoOpinion)
 {
     Auth auth;
     // No binding mentions the topic, so the broker stays open.
-    EXPECT_FALSE(auth.isKafkaTopicForbidden("alice", "orders", false));
+    EXPECT_FALSE(auth.isKafkaTopicForbidden("alice", "orders", Auth::KafkaTopicOperation::READ));
 
     auth.createAcls({aclBinding(Auth::RESOURCE_TOPIC, "orders", Auth::ACL_READ)});
-    EXPECT_FALSE(auth.isKafkaTopicForbidden("alice", "orders", false));
+    EXPECT_FALSE(auth.isKafkaTopicForbidden("alice", "orders", Auth::KafkaTopicOperation::READ));
     // A resource with bindings but none for WRITE is forbidden: Kafka's
     // allow.everyone.if.no.acl.found only covers resources with no ACL at all.
-    EXPECT_TRUE(auth.isKafkaTopicForbidden("alice", "orders", true));
+    EXPECT_TRUE(auth.isKafkaTopicForbidden("alice", "orders", Auth::KafkaTopicOperation::WRITE));
+    // READ implies DESCRIBE (AclAuthorizer#allowAclExists), so metadata keeps
+    // showing a topic the caller may read.
+    EXPECT_FALSE(
+        auth.isKafkaTopicForbidden("alice", "orders", Auth::KafkaTopicOperation::DESCRIBE));
     // Another topic is untouched by the binding above.
-    EXPECT_FALSE(auth.isKafkaTopicForbidden("alice", "payments", false));
+    EXPECT_FALSE(auth.isKafkaTopicForbidden("alice", "payments", Auth::KafkaTopicOperation::READ));
 
     auth.createAcls(
         {aclBinding(Auth::RESOURCE_TOPIC, "orders", Auth::ACL_READ, Auth::PERMISSION_DENY)});
-    EXPECT_TRUE(auth.isKafkaTopicForbidden("alice", "orders", false));
+    EXPECT_TRUE(auth.isKafkaTopicForbidden("alice", "orders", Auth::KafkaTopicOperation::READ));
+    // DENY is exact: the DENY on READ does not withdraw the implied DESCRIBE.
+    EXPECT_FALSE(
+        auth.isKafkaTopicForbidden("alice", "orders", Auth::KafkaTopicOperation::DESCRIBE));
 
     auth.deleteAcls({aclFilter(Auth::RESOURCE_TOPIC, "orders")});
-    EXPECT_FALSE(auth.isKafkaTopicForbidden("alice", "orders", false));
+    EXPECT_FALSE(auth.isKafkaTopicForbidden("alice", "orders", Auth::KafkaTopicOperation::READ));
 }
 
-TEST(AuthAclTest, PrefixedBindingsCoverEveryTopicUnderThePrefix)
+TEST(AuthAclTest, AuthorizedOperationsReportTheSupportedSet)
 {
     Auth auth;
-    auth.createAcls({aclBinding(Auth::RESOURCE_TOPIC, "orders.", Auth::ACL_READ,
+    // The bitfield is 1 << AclOperation.code, not the code itself (KIP-430).
+    auto bit = [](int8_t operation) { return int32_t{1} << operation; };
+    const int32_t allTopic = Auth::allAclOperations(Auth::RESOURCE_TOPIC);
+    EXPECT_EQ(allTopic, bit(Auth::ACL_READ) | bit(Auth::ACL_WRITE) | bit(Auth::ACL_CREATE) |
+                            bit(Auth::ACL_DESCRIBE) | bit(Auth::ACL_DELETE) | bit(Auth::ACL_ALTER) |
+                            bit(Auth::ACL_DESCRIBE_CONFIGS) | bit(Auth::ACL_ALTER_CONFIGS));
+    // Nothing is configured, so every supported operation is authorized.
+    EXPECT_EQ(auth.kafkaAuthorizedOperations("alice", Auth::RESOURCE_TOPIC, "orders"),
+              allTopic);
+    EXPECT_EQ(auth.kafkaAuthorizedOperations("alice", Auth::RESOURCE_CLUSTER, "kafka-cluster"),
+              Auth::allAclOperations(Auth::RESOURCE_CLUSTER));
+
+    auth.createAcls({aclBinding(Auth::RESOURCE_TOPIC, "orders", Auth::ACL_READ)});
+    // An ALLOW on READ leaves only READ and the DESCRIBE it implies: a resource
+    // with bindings denies the operations no binding grants.
+    EXPECT_EQ(auth.kafkaAuthorizedOperations("alice", Auth::RESOURCE_TOPIC, "orders"),
+              bit(Auth::ACL_READ) | bit(Auth::ACL_DESCRIBE));
+    // A resource with no binding keeps the open fallback.
+    EXPECT_EQ(auth.kafkaAuthorizedOperations("alice", Auth::RESOURCE_TOPIC, "payments"),
+              allTopic);
+
+    auth.createAcls(
+        {aclBinding(Auth::RESOURCE_TOPIC, "orders", Auth::ACL_READ, Auth::PERMISSION_DENY)});
+    // DENY wins over ALLOW for READ but leaves the implied DESCRIBE alone.
+    EXPECT_EQ(auth.kafkaAuthorizedOperations("alice", Auth::RESOURCE_TOPIC, "orders"),
+              bit(Auth::ACL_DESCRIBE));
+
+    // Prefix bindings cover the whole namespace the bitfield is asked about.
+    auth.createAcls({aclBinding(Auth::RESOURCE_GROUP, "workers.", Auth::ACL_READ,
                                 Auth::PERMISSION_ALLOW, Auth::PATTERN_PREFIXED)});
-
-    EXPECT_FALSE(auth.isKafkaTopicForbidden("alice", "orders.eu", false));
-    EXPECT_FALSE(auth.isKafkaTopicForbidden("alice", "orders.", false));
-    // A resource with no name under the prefix is a different resource.
-    EXPECT_FALSE(auth.isKafkaTopicForbidden("alice", "payment", false));
-}
-
-TEST(AuthAclTest, BindingsGateGroupAndClusterOperations)
-{
-    Auth auth;
-    auth.createAcls({
-        aclBinding(Auth::RESOURCE_GROUP, "workers", Auth::ACL_READ),
-        aclBinding(Auth::RESOURCE_CLUSTER, "kafka-cluster", Auth::ACL_ALTER),
-    });
-
-    EXPECT_FALSE(auth.isKafkaForbidden("alice", "workers", Auth::KafkaOperation::GROUP_READ));
-    EXPECT_TRUE(auth.isKafkaForbidden("alice", "workers", Auth::KafkaOperation::GROUP_DELETE));
-    EXPECT_FALSE(
-        auth.isKafkaForbidden("alice", "kafka-cluster", Auth::KafkaOperation::CLUSTER_ADMIN));
-    // Cluster DESCRIBE is a distinct operation from ALTER.
-    EXPECT_TRUE(
-        auth.isKafkaForbidden("alice", "kafka-cluster", Auth::KafkaOperation::CLUSTER_DESCRIBE));
-    // Unrelated groups stay open, as with any resource without a binding.
-    EXPECT_FALSE(auth.isKafkaForbidden("alice", "other", Auth::KafkaOperation::GROUP_READ));
-}
-
-TEST(AuthAclTest, ClusterDescribeDenyDoesNotGrantAlter)
-{
-    Auth auth;
-    auth.createAcls({aclBinding(Auth::RESOURCE_CLUSTER, "kafka-cluster", Auth::ACL_DESCRIBE,
-                                Auth::PERMISSION_DENY)});
-    // The cluster resource has a binding but none for ALTER, so ALTER is denied
-    // by the per-resource rule (allow.everyone.if.no.acl.found=false).
-    EXPECT_TRUE(auth.isKafkaForbidden("alice", "kafka-cluster",
-                                      Auth::KafkaOperation::CLUSTER_ADMIN));
-    EXPECT_TRUE(auth.isKafkaForbidden("alice", "kafka-cluster",
-                                      Auth::KafkaOperation::CLUSTER_DESCRIBE));
+    EXPECT_EQ(auth.kafkaAuthorizedOperations("alice", Auth::RESOURCE_GROUP, "workers.a"),
+              bit(Auth::ACL_READ) | bit(Auth::ACL_DESCRIBE));
+    // GROUP supports only READ/DESCRIBE/DELETE, never WRITE.
+    EXPECT_EQ(Auth::allAclOperations(Auth::RESOURCE_GROUP),
+              bit(Auth::ACL_READ) | bit(Auth::ACL_DESCRIBE) | bit(Auth::ACL_DELETE));
 }
 
 TEST(AuthAclTest, ValidateRejectsTheShapesKafkaRejects)

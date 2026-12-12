@@ -1125,9 +1125,66 @@ TEST(KafkaBrokerTest, AclBindingsSurviveASnapshotRoundTrip) {
         EXPECT_EQ(bindings[0].principal, "User:alice");
         EXPECT_EQ(bindings[0].operation, MQTT::Auth::ACL_READ);
         EXPECT_EQ(bindings[0].permissionType, MQTT::Auth::PERMISSION_DENY);
-        EXPECT_TRUE(auth.isKafkaTopicForbidden("alice", "orders.eu", false));
+        EXPECT_TRUE(auth.isKafkaTopicForbidden("alice", "orders.eu", MQTT::Auth::KafkaTopicOperation::READ));
     }
     std::remove(path.c_str());
+}
+
+TEST(KafkaBrokerTest, MetadataReportsUnauthorizedTopicsAsSuch)
+{
+    MQTT::Auth auth;
+    Broker broker(&auth, 1);
+    broker.createTopic("visible", 1, 1, {}, {});
+    broker.createTopic("config-only", 1, 1, {}, {});
+    broker.createTopic("hidden", 1, 1, {}, {});
+
+    MQTT::Auth::AclBinding read;
+    read.resourceType = MQTT::Auth::RESOURCE_TOPIC;
+    read.resourceName = "visible";
+    read.principal = "User:*";
+    read.operation = MQTT::Auth::ACL_READ;
+    MQTT::Auth::AclBinding config = read;
+    config.resourceName = "config-only";
+    config.operation = MQTT::Auth::ACL_DESCRIBE_CONFIGS;
+    MQTT::Auth::AclBinding deny = read;
+    deny.resourceName = "hidden";
+    deny.permissionType = MQTT::Auth::PERMISSION_DENY;
+    deny.operation = MQTT::Auth::ACL_DESCRIBE;
+    ASSERT_TRUE(auth.createAcls({read, config, deny}));
+    EXPECT_FALSE(auth.isKafkaTopicForbidden("alice", "visible",
+                                            MQTT::Auth::KafkaTopicOperation::DESCRIBE));
+    EXPECT_EQ(auth.kafkaAuthorizedOperations("alice", MQTT::Auth::RESOURCE_TOPIC, "visible"),
+              (1 << MQTT::Auth::ACL_READ) | (1 << MQTT::Auth::ACL_DESCRIBE));
+
+    const auto named = broker.topics({"visible", "config-only", "hidden"}, false, "alice", false);
+    ASSERT_EQ(named.size(), 3U);
+    // READ implies DESCRIBE, so the readable topic stays visible.
+    EXPECT_EQ(named[0].error, Error::NONE);
+    // A binding on the topic that grants nothing DESCRIBE accepts (READ, WRITE,
+    // DELETE, ALTER or DESCRIBE itself) hides it...
+    EXPECT_EQ(named[1].error, Error::TOPIC_AUTHORIZATION_FAILED);
+    // ...and so does an explicit DENY, but a *named* topic is reported as
+    // unauthorized rather than as missing (KafkaApis only hides existence in
+    // the "all topics" listing).
+    EXPECT_EQ(named[2].error, Error::TOPIC_AUTHORIZATION_FAILED);
+
+    // With no name requested, unauthorized topics are simply omitted.
+    const auto all = broker.topics({}, false, "alice", true);
+    ASSERT_EQ(all.size(), 1U);
+    EXPECT_EQ(all[0].name, "visible");
+}
+
+TEST(KafkaBrokerTest, TopicIDLookupRoundsTripThroughTheName)
+{
+    Broker broker;
+    broker.createTopic("orders", 1, 1, {}, {});
+    const std::vector<uint8_t> id = topicIDFor("orders");
+    ASSERT_EQ(id.size(), 16U);
+    // The id is deterministic, so it survives a restart.
+    EXPECT_EQ(topicIDFor("orders"), id);
+    EXPECT_NE(topicIDFor("payments"), id);
+    EXPECT_EQ(broker.topicNameForID(id), std::optional<std::string>("orders"));
+    EXPECT_EQ(broker.topicNameForID(std::vector<uint8_t>(16, 7)), std::nullopt);
 }
 
 } // namespace Kafka
