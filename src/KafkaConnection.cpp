@@ -53,6 +53,7 @@ constexpr int16_t CREATE_PARTITIONS = 37;
 constexpr int16_t ALTER_PARTITIONS = 56;
 constexpr int16_t ELECT_LEADERS = 43;
 constexpr int16_t DELETE_GROUPS = 42;
+constexpr int16_t OFFSET_DELETE = 47;
 
 void skipTags(Reader& reader, const char* location) {
     const size_t tagOffset = reader.remaining();
@@ -85,7 +86,7 @@ const std::vector<APIRange>& apiRanges() {
         {ADD_OFFSETS_TO_TXN, 0, 0}, {END_TXN, 0, 2},
         {WRITE_TXN_MARKERS, 0, 0}, {TXN_OFFSET_COMMIT, 0, 1},
         {ALTER_PARTITIONS, 0, 0}, {ELECT_LEADERS, 0, 1},
-        {DELETE_GROUPS, 0, 1},
+        {DELETE_GROUPS, 0, 1}, {OFFSET_DELETE, 0, 0},
     };
     return ranges;
 }
@@ -607,6 +608,45 @@ void handleDescribeGroups(Writer& writer, Broker& broker, Reader& reader, int16_
             writer.writeString(member.clientHost);
             writer.writeNullableBytes(&member.metadata);
             writer.writeNullableBytes(nullptr);
+        }
+    }
+}
+
+void handleOffsetDelete(Writer& writer, Broker& broker, Reader& reader,
+                        const std::string& username) {
+    const std::string group = reader.readString();
+    struct TopicRequest {
+        std::string name;
+        std::vector<int32_t> partitions;
+    };
+    std::vector<TopicRequest> topics;
+    const int32_t topicCount = reader.readArrayLength();
+    for (int32_t i = 0; i < topicCount; ++i) {
+        TopicRequest topic;
+        topic.name = reader.readString();
+        const int32_t partitionCount = reader.readArrayLength();
+        for (int32_t p = 0; p < partitionCount; ++p) topic.partitions.push_back(reader.readInt32());
+        topics.push_back(std::move(topic));
+    }
+    std::vector<std::pair<std::string, int32_t>> requested;
+    for (const TopicRequest& topic : topics) {
+        for (int32_t partition : topic.partitions) requested.emplace_back(topic.name, partition);
+    }
+    const Broker::OffsetDeleteResult result = broker.deleteGroupOffsets(group, requested, username);
+    // OffsetDeleteResponse (v0): the group-level error code comes first, then
+    // throttle_time_ms, then one entry per requested topic.
+    writer.writeInt16(result.error);
+    writer.writeInt32(0);
+    writer.writeArrayLength(topics.size());
+    for (const TopicRequest& topic : topics) {
+        writer.writeString(topic.name);
+        writer.writeArrayLength(topic.partitions.size());
+        for (int32_t partition : topic.partitions) {
+            const auto key = std::make_pair(topic.name, partition);
+            auto found = result.partitions.find(key);
+            writer.writeInt32(partition);
+            writer.writeInt16(found == result.partitions.end() ? Error::UNKNOWN_SERVER_ERROR
+                                                              : found->second);
         }
     }
 }
@@ -1397,6 +1437,9 @@ std::vector<uint8_t> Connection::dispatch(const RequestHeader& header, Reader& r
         break;
     case DELETE_GROUPS:
         handleDeleteGroups(writer, *broker, reader, user);
+        break;
+    case OFFSET_DELETE:
+        handleOffsetDelete(writer, *broker, reader, user);
         break;
     case CREATE_TOPICS:
         handleCreateTopics(writer, *broker, reader, user);

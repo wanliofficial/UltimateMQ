@@ -215,6 +215,20 @@ public:
     //! GROUP_ID_NOT_FOUND; the ACL check is reported per group.
     std::map<std::string, int16_t> deleteGroups(const std::vector<std::string>& groups,
                                                 const std::string& username = {});
+    //! OffsetDelete (API 47): removes the committed offsets of the given
+    //! topic-partitions for a group. Returns the group-level error plus the
+    //! per-partition results, following Kafka's coordinator: an empty group
+    //! drops every requested offset, a consumer group that is still
+    //! subscribed to a topic answers GROUP_SUBSCRIBED_TO_TOPIC for it, and any
+    //! other non-empty group is refused with NON_EMPTY_GROUP.
+    struct OffsetDeleteResult {
+        int16_t error = 0;
+        std::map<std::pair<std::string, int32_t>, int16_t> partitions;
+    };
+    OffsetDeleteResult deleteGroupOffsets(
+        const std::string& group,
+        const std::vector<std::pair<std::string, int32_t>>& partitions,
+        const std::string& username = {});
 
     OffsetResult deleteRecords(const std::string& topic, int32_t partition,
                                int64_t beforeOffset, const std::string& username = {});
