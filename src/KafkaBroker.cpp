@@ -1227,7 +1227,7 @@ void Broker::createPartitions(const std::string& name, int32_t newCount,
 void Broker::commitOffset(const std::string& group, int32_t generation,
                           const std::string& memberID, const std::string& topic,
                           int32_t partition, int64_t offset, const std::string& username,
-                          int32_t leaderEpoch) {
+                          int32_t leaderEpoch, const std::string& groupInstanceId) {
     if (group.empty()) throw BrokerError(Error::INVALID_GROUP_ID, "empty group id");
     if (offset < -1) throw BrokerError(Error::INVALID_COMMIT_OFFSET_SIZE, "invalid offset");
     checkGroupPermission(group, username, MQTT::Auth::KafkaOperation::GROUP_READ);
@@ -1250,6 +1250,11 @@ void Broker::commitOffset(const std::string& group, int32_t generation,
         Group& state = groupFound->second;
         auto member = state.members.find(memberID);
         if (member == state.members.end()) throw BrokerError(Error::UNKNOWN_MEMBER_ID, "unknown member");
+        // KIP-345: a static member's instance id must match the member it
+        // commits as; otherwise a stale incarnation is committing.
+        if (!groupInstanceId.empty() && member->second.groupInstanceId != groupInstanceId) {
+            throw BrokerError(Error::FENCED_INSTANCE_ID, "instance id is fenced");
+        }
         if (state.generation != generation) throw BrokerError(Error::ILLEGAL_GENERATION, "illegal generation");
         if (state.state != Group::State::STABLE) {
             throw BrokerError(Error::REBALANCE_IN_PROGRESS, "group is rebalancing");
@@ -1359,7 +1364,9 @@ JoinGroupResult Broker::joinGroupWith(const std::string& group,
                                       int32_t rebalanceTimeout,
                                       const std::vector<uint8_t>& metadata,
                                       const std::string& username,
-                                      std::chrono::milliseconds delayedJoin) {
+                                      std::chrono::milliseconds delayedJoin,
+                                      const std::string& groupInstanceId,
+                                      bool requireKnownMemberId) {
     checkGroupPermission(group, username, MQTT::Auth::KafkaOperation::GROUP_WRITE);
     if (sessionTimeout < 6000 || sessionTimeout > 1800000 || heartbeatInterval < 1000 ||
         rebalanceTimeout < 0 || rebalanceTimeout > 2147483647) {
@@ -1373,7 +1380,43 @@ JoinGroupResult Broker::joinGroupWith(const std::string& group,
         throw BrokerError(Error::INCONSISTENT_GROUP_PROTOCOL, "group protocol mismatch");
     }
     std::string memberID = requestedMemberID;
-    if (memberID.empty()) memberID = clientID + "-" + randomSuffix();
+    // KIP-345: a static member is identified across restarts by its instance id,
+    // so it can rejoin without a member id and take over the previous mapping.
+    if (!groupInstanceId.empty()) {
+        std::string existingInstanceMember;
+        for (const auto& entry : state.members) {
+            if (entry.second.groupInstanceId == groupInstanceId)
+                existingInstanceMember = entry.first;
+        }
+        if (!existingInstanceMember.empty() && !memberID.empty() &&
+            memberID != existingInstanceMember) {
+            // A different member id claims an instance id another live member
+            // owns: reject the impostor rather than silently stealing it.
+            throw BrokerError(Error::FENCED_INSTANCE_ID, "instance id is fenced");
+        }
+        if (memberID.empty()) {
+            // New incarnation: a static member may reconnect without a member
+            // id. Replace (fence) the previous incarnation so a stale process
+            // still holding its old id is rejected on its next heartbeat.
+            if (!existingInstanceMember.empty()) {
+                state.members.erase(existingInstanceMember);
+                if (state.leader == existingInstanceMember) state.leader.clear();
+            }
+            memberID = clientID + "-" + randomSuffix();
+        }
+    } else if (memberID.empty()) {
+        memberID = clientID + "-" + randomSuffix();
+        // KIP-394 (JoinGroup v4+): a dynamic member must first obtain a broker
+        // id. Return MEMBER_ID_REQUIRED with the new id without touching the
+        // group; the client rejoins with it immediately.
+        if (requireKnownMemberId) {
+            JoinGroupResult pending;
+            pending.error = Error::MEMBER_ID_REQUIRED;
+            pending.generation = -1;
+            pending.memberID = memberID;
+            return pending;
+        }
+    }
     auto existing = state.members.find(memberID);
     const bool membershipChanged = existing == state.members.end() || state.state == Group::State::STABLE;
     if (membershipChanged) {
@@ -1386,6 +1429,7 @@ JoinGroupResult Broker::joinGroupWith(const std::string& group,
     member.memberID = memberID;
     member.clientID = clientID;
     member.clientHost = clientHost;
+    member.groupInstanceId = groupInstanceId;
     member.metadata = metadata;
     // OffsetDelete needs to know which topics the group is still consuming;
     // the subscription lives in the consumer protocol metadata.
@@ -1457,7 +1501,8 @@ void Broker::expireGroupsLocked() {
 }
 
 void Broker::heartbeatGroup(const std::string& group, const std::string& memberID,
-                            int32_t generation, const std::string& username) {
+                            int32_t generation, const std::string& username,
+                            const std::string& groupInstanceId) {
     checkGroupPermission(group, username, MQTT::Auth::KafkaOperation::GROUP_WRITE);
     std::lock_guard<std::mutex> lock(mutex);
     expireGroupsLocked();
@@ -1465,7 +1510,22 @@ void Broker::heartbeatGroup(const std::string& group, const std::string& memberI
     if (found == groups.end()) throw BrokerError(Error::UNKNOWN_MEMBER_ID, "unknown group");
     Group& state = found->second;
     auto member = state.members.find(memberID);
-    if (member == state.members.end()) throw BrokerError(Error::UNKNOWN_MEMBER_ID, "unknown member");
+    if (member == state.members.end()) {
+        // KIP-345: an unknown member id whose instance id still maps to a live
+        // member means a stale static incarnation was replaced - fence it so it
+        // stops instead of rejoining forever.
+        if (!groupInstanceId.empty()) {
+            for (const auto& entry : state.members) {
+                if (entry.second.groupInstanceId == groupInstanceId) {
+                    throw BrokerError(Error::FENCED_INSTANCE_ID, "instance id is fenced");
+                }
+            }
+        }
+        throw BrokerError(Error::UNKNOWN_MEMBER_ID, "unknown member");
+    }
+    if (!groupInstanceId.empty() && member->second.groupInstanceId != groupInstanceId) {
+        throw BrokerError(Error::FENCED_INSTANCE_ID, "instance id is fenced");
+    }
     if (generation != state.generation) throw BrokerError(Error::ILLEGAL_GENERATION, "illegal generation");
     if (state.state == Group::State::PREPARING_REBALANCE) {
         throw BrokerError(Error::REBALANCE_IN_PROGRESS, "group is rebalancing");
@@ -1511,7 +1571,7 @@ void Broker::expireTransactionsLocked() {
 void Broker::syncGroup(
     const std::string& group, const std::string& memberID, int32_t generation,
     std::vector<std::pair<std::string, std::vector<uint8_t>>> groupAssignments,
-    const std::string& username) {
+    const std::string& username, const std::string& groupInstanceId) {
     checkGroupPermission(group, username, MQTT::Auth::KafkaOperation::GROUP_WRITE);
     std::unique_lock<std::mutex> lock(mutex);
     auto found = groups.find(group);
@@ -1519,6 +1579,11 @@ void Broker::syncGroup(
     Group& state = found->second;
     auto member = state.members.find(memberID);
     if (member == state.members.end()) throw BrokerError(Error::UNKNOWN_MEMBER_ID, "unknown member");
+    // KIP-345: a static member's (member id, instance id) pair must still agree;
+    // a stale incarnation that lost the instance id is fenced.
+    if (!groupInstanceId.empty() && member->second.groupInstanceId != groupInstanceId) {
+        throw BrokerError(Error::FENCED_INSTANCE_ID, "instance id is fenced");
+    }
     if (generation != state.generation) throw BrokerError(Error::ILLEGAL_GENERATION, "illegal generation");
     if (state.state == Group::State::PREPARING_REBALANCE) {
         throw BrokerError(Error::REBALANCE_IN_PROGRESS, "group is rebalancing");

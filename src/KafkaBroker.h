@@ -182,6 +182,9 @@ struct GroupMember {
     std::string memberID;
     std::string clientID;
     std::string clientHost;
+    //! KIP-345 static membership: the durable instance id, empty for a dynamic
+    //! member. Distinct members never share one.
+    std::string groupInstanceId;
     std::vector<uint8_t> metadata;
     std::vector<std::string> subscriptions;
     int32_t sessionTimeout = 30000;
@@ -199,6 +202,9 @@ struct GroupDescription {
 };
 
 struct JoinGroupResult {
+    //! MEMBER_ID_REQUIRED (KIP-394) is returned in-band: the broker hands the
+    //! client an id and the client immediately rejoins with it.
+    int16_t error = 0;
     int32_t generation = 0;
     std::string leaderID;
     std::string memberID;
@@ -349,7 +355,7 @@ public:
     void commitOffset(const std::string& group, int32_t generation,
                       const std::string& memberID, const std::string& topic,
                       int32_t partition, int64_t offset, const std::string& username,
-                      int32_t leaderEpoch = -1);
+                      int32_t leaderEpoch = -1, const std::string& groupInstanceId = {});
     std::map<std::pair<std::string, int32_t>, OffsetResult>
     fetchOffsets(const std::string& group,
                  const std::vector<std::pair<std::string, int32_t>>& partitions,
@@ -375,15 +381,19 @@ public:
                                   int32_t rebalanceTimeout,
                                   const std::vector<uint8_t>& metadata,
                                   const std::string& username,
-                                  std::chrono::milliseconds delayedJoin);
+                                  std::chrono::milliseconds delayedJoin,
+                                  const std::string& groupInstanceId = {},
+                                  bool requireKnownMemberId = false);
     void heartbeatGroup(const std::string& group, const std::string& memberID,
-                        int32_t generation, const std::string& username = {});
+                        int32_t generation, const std::string& username = {},
+                        const std::string& groupInstanceId = {});
     void leaveGroup(const std::string& group, const std::string& memberID,
                     const std::string& username = {});
     void syncGroup(const std::string& group, const std::string& memberID,
                    int32_t generation,
                    std::vector<std::pair<std::string, std::vector<uint8_t>>> assignments,
-                   const std::string& username = {});
+                   const std::string& username = {},
+                   const std::string& groupInstanceId = {});
     std::vector<uint8_t> memberAssignment(const std::string& group,
                                           const std::string& memberID,
                                           int32_t generation);

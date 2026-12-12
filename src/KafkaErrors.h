@@ -64,6 +64,10 @@ constexpr int16_t NON_EMPTY_GROUP = 68;
 constexpr int16_t GROUP_ID_NOT_FOUND = 69;
 constexpr int16_t GROUP_SUBSCRIBED_TO_TOPIC = 86;
 constexpr int16_t UNKNOWN_COMPRESSION_TYPE = 76;
+//! KIP-394 (JoinGroup v4+): the member must first obtain a broker-assigned id.
+constexpr int16_t MEMBER_ID_REQUIRED = 79;
+//! KIP-345: a static member's instance id maps to a different live member.
+constexpr int16_t FENCED_INSTANCE_ID = 82;
 constexpr int16_t INVALID_RECORD = 87;
 constexpr int16_t INVALID_TIMESTAMP_RECORD = 89;
 constexpr int16_t TRANSACTIONAL_ID_AUTHORIZATION_FAILED = 53;

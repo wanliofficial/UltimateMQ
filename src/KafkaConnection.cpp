@@ -86,10 +86,10 @@ const std::vector<APIRange>& apiRanges() {
         {PRODUCE, 0, 3},          {FETCH, 0, 11},
         {METADATA, 0, 12},        {LIST_OFFSETS, 0, 4},
         {OFFSET_FOR_LEADER_EPOCH, 0, 3},
-        {OFFSET_COMMIT, 0, 6},    {OFFSET_FETCH, 0, 5},
-        {FIND_COORDINATOR, 0, 1}, {JOIN_GROUP, 0, 1},
-        {HEARTBEAT, 0, 0},        {LEAVE_GROUP, 0, 0},
-        {SYNC_GROUP, 0, 0},       {DESCRIBE_GROUPS, 0, 0},
+        {OFFSET_COMMIT, 0, 7},    {OFFSET_FETCH, 0, 5},
+        {FIND_COORDINATOR, 0, 1}, {JOIN_GROUP, 0, 5},
+        {HEARTBEAT, 0, 3},        {LEAVE_GROUP, 0, 0},
+        {SYNC_GROUP, 0, 3},       {DESCRIBE_GROUPS, 0, 0},
         {LIST_GROUPS, 0, 0},
         {API_VERSIONS, 0, 2},     {CREATE_TOPICS, 0, 0},
         {DELETE_TOPICS, 0, 0},    {DELETE_RECORDS, 0, 0},
@@ -688,6 +688,9 @@ void handleOffsetCommit(Writer& writer, Broker& broker, Reader& reader,
         generation = reader.readInt32();
         memberID = reader.readString();
     }
+    // KIP-345 (v7+): the static member's durable instance id, ahead of the
+    // (now removed) retention time.
+    const std::string groupInstanceID = version >= 7 ? reader.readNullableString() : std::string();
     // v2-v4 carry a per-request retention time; v5 removed it (retention is a
     // broker configuration now).
     if (version >= 2 && version <= 4) (void)reader.readInt64();
@@ -711,7 +714,7 @@ void handleOffsetCommit(Writer& writer, Broker& broker, Reader& reader,
             (void)reader.readNullableString();
             try {
                 broker.commitOffset(group, generation, memberID, topic.topic,
-                                    partition, offset, username, leaderEpoch);
+                                    partition, offset, username, leaderEpoch, groupInstanceID);
                 topic.partitions.push_back({partition, Error::NONE});
             } catch (const BrokerError& error) {
                 topic.partitions.push_back({partition, error.code});
@@ -799,6 +802,9 @@ void handleJoinGroup(Writer& writer, Broker& broker, Reader& reader,
     const int32_t sessionTimeout = reader.readInt32();
     const int32_t rebalanceTimeout = version >= 1 ? reader.readInt32() : sessionTimeout;
     const std::string memberID = reader.readString();
+    // KIP-345: v5 adds the durable instance id of a static member (null for a
+    // dynamic one, which readNullableString reports as empty).
+    const std::string groupInstanceID = version >= 5 ? reader.readNullableString() : std::string();
     const std::string protocolType = reader.readString();
     std::string protocol;
     std::vector<uint8_t> metadata;
@@ -813,28 +819,46 @@ void handleJoinGroup(Writer& writer, Broker& broker, Reader& reader,
     }
     const std::string clientHost = peerHost(descriptor);
     const int32_t heartbeatInterval = std::max(1000, sessionTimeout / 3);
+    // Writes the shared prefix (throttle, error, generation) plus the
+    // member-specific tail. MEMBER_ID_REQUIRED and every error share this path.
+    auto writeResponse = [&](int16_t error, int32_t generation, const std::string& proto,
+                             const std::string& leader, const std::string& member,
+                             const std::vector<GroupMember>& members) {
+        if (version >= 2) writer.writeInt32(0);
+        writer.writeInt16(error);
+        writer.writeInt32(generation);
+        // protocol_type is v7+; a v5 response omits it.
+        if (version >= 7) writer.writeString(proto.empty() && error != Error::NONE ? "" : proto);
+        // protocol_name is nullable only from v7; before that it is a plain string.
+        if (version >= 7) writer.writeNullableString(error == Error::NONE ? &proto : nullptr);
+        else writer.writeString(proto);
+        writer.writeString(leader);
+        // skip_assignment (v9+) is not advertised; no field is written.
+        writer.writeString(member);
+        writer.writeArrayLength(members.size());
+        for (const GroupMember& m : members) {
+            writer.writeString(m.memberID);
+            if (version >= 5) {
+                if (m.groupInstanceId.empty()) writer.writeNullableString(nullptr);
+                else writer.writeNullableString(&m.groupInstanceId);
+            }
+            writer.writeNullableBytes(&m.metadata);
+        }
+    };
     try {
         const JoinGroupResult groupResult = broker.joinGroupWith(
             group, memberID, clientID, clientHost, sessionTimeout, heartbeatInterval,
             protocolType, protocol, rebalanceTimeout, metadata, username,
-            broker.delayedJoinWindowValue());
-        writer.writeInt16(Error::NONE);
-        writer.writeInt32(groupResult.generation);
-        writer.writeString(protocol);
-        writer.writeString(groupResult.leaderID);
-        writer.writeString(groupResult.memberID);
-        writer.writeArrayLength(groupResult.members.size());
-        for (const GroupMember& member : groupResult.members) {
-            writer.writeString(member.memberID);
-            writer.writeNullableBytes(&member.metadata);
+            broker.delayedJoinWindowValue(), groupInstanceID, version >= 4);
+        if (groupResult.error != Error::NONE) {
+            // KIP-394: hand the client the id it must rejoin with.
+            writeResponse(groupResult.error, -1, "", "", groupResult.memberID, {});
+            return;
         }
+        writeResponse(Error::NONE, groupResult.generation, protocol, groupResult.leaderID,
+                      groupResult.memberID, groupResult.members);
     } catch (const BrokerError& error) {
-        writer.writeInt16(error.code);
-        writer.writeInt32(-1);
-        writer.writeString("");
-        writer.writeString("");
-        writer.writeString("");
-        writer.writeArrayLength(0);
+        writeResponse(error.code, -1, "", "", "", {});
     }
 }
 
@@ -843,9 +867,11 @@ void handleHeartbeat(Writer& writer, Broker& broker, Reader& reader, int16_t ver
     const std::string group = reader.readString();
     const int32_t generation = reader.readInt32();
     const std::string memberID = reader.readString();
+    // KIP-345 (v3+): the static member's durable instance id (null when dynamic).
+    const std::string groupInstanceID = version >= 3 ? reader.readNullableString() : std::string();
     if (version >= 1) writer.writeInt32(0);
     try {
-        broker.heartbeatGroup(group, memberID, generation, username);
+        broker.heartbeatGroup(group, memberID, generation, username, groupInstanceID);
         writer.writeInt16(Error::NONE);
     } catch (const BrokerError& error) {
         writer.writeInt16(error.code);
@@ -870,6 +896,8 @@ void handleSyncGroup(Writer& writer, Broker& broker, Reader& reader, int16_t ver
     const std::string group = reader.readString();
     const int32_t generation = reader.readInt32();
     const std::string memberID = reader.readString();
+    // KIP-345 (v3+): the static member's durable instance id (null when dynamic).
+    const std::string groupInstanceID = version >= 3 ? reader.readNullableString() : std::string();
     const int32_t assignmentCount = reader.readArrayLength();
     std::vector<std::pair<std::string, std::vector<uint8_t>>> assignments;
     for (int32_t i = 0; i < assignmentCount; ++i) {
@@ -879,7 +907,8 @@ void handleSyncGroup(Writer& writer, Broker& broker, Reader& reader, int16_t ver
     }
     if (version >= 1) writer.writeInt32(0);
     try {
-        broker.syncGroup(group, memberID, generation, std::move(assignments), username);
+        broker.syncGroup(group, memberID, generation, std::move(assignments), username,
+                         groupInstanceID);
         const std::vector<uint8_t> result = broker.memberAssignment(group, memberID, generation);
         writer.writeInt16(Error::NONE);
         writer.writeBytes(result);
