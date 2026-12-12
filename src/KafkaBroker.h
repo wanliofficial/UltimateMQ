@@ -338,10 +338,16 @@ public:
         const std::map<std::string, std::vector<int32_t>>& requested, bool allTopics,
         const std::string& username) const;
 
+    //! KIP-360 aware InitProducerId. A producer may present the id and epoch it
+    //! already holds to resume after a recoverable error; only the current pair
+    //! is allowed to bump the epoch, everything else is PRODUCER_FENCED. A null
+    //! transactional id (plain idempotent producer) always gets a fresh id.
     InitProducerResult initProducerID(const std::string& transactionalID,
                                       int32_t transactionTimeoutMs,
                                       const std::string& clientID,
-                                      const std::string& username = {});
+                                      const std::string& username = {},
+                                      int64_t expectedProducerID = -1,
+                                      int16_t expectedEpoch = -1);
     std::map<std::pair<std::string, int32_t>, int16_t> addPartitionsToTxn(
         const std::string& transactionalID, int64_t producerID, int16_t producerEpoch,
         const std::vector<std::pair<std::string, std::vector<int32_t>>>& partitions,

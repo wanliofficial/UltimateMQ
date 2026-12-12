@@ -120,6 +120,14 @@ std::string Reader::readNullableString() {
     return std::string(bytes.begin(), bytes.end());
 }
 
+bool Reader::readNullableString(std::string& value) {
+    const int32_t length = readInt16();
+    if (length < 0) return false;
+    const std::vector<uint8_t> bytes = readRaw(static_cast<size_t>(length));
+    value.assign(bytes.begin(), bytes.end());
+    return true;
+}
+
 std::vector<uint8_t> Reader::readBytes() {
     const int32_t length = readInt32();
     if (length < 0) throw ProtocolError("null non-nullable Kafka bytes");
@@ -196,6 +204,14 @@ std::string Reader::readCompactNullableString() {
     if (length == 0) return {};
     const std::vector<uint8_t> bytes = readRaw(length - 1);
     return std::string(bytes.begin(), bytes.end());
+}
+
+bool Reader::readCompactNullableString(std::string& value) {
+    const uint32_t length = readUnsignedVarint();
+    if (length == 0) return false;
+    const std::vector<uint8_t> bytes = readRaw(length - 1);
+    value.assign(bytes.begin(), bytes.end());
+    return true;
 }
 
 void Writer::writeInt8(uint8_t value) {

@@ -1139,6 +1139,105 @@ TEST(KafkaBrokerTest, DescribeProducersRebuildsFromTheLogAfterRestart) {
     std::filesystem::remove_all(path + ".d");
 }
 
+TEST(KafkaBrokerTest, InitProducerIdBumpsEpochForTheCurrentProducer) {
+    Broker broker;
+    const InitProducerResult fresh = broker.initProducerID("bump", 30000, "client", {});
+    ASSERT_EQ(fresh.error, Error::NONE);
+    EXPECT_EQ(fresh.producerEpoch, 0);
+
+    // Without an expected pair the coordinator still bumps in place, which is
+    // what an older client that just retried InitProducerId sees.
+    const InitProducerResult bumped = broker.initProducerID("bump", 30000, "client", {});
+    EXPECT_EQ(bumped.error, Error::NONE);
+    EXPECT_EQ(bumped.producerID, fresh.producerID);
+    EXPECT_EQ(bumped.producerEpoch, fresh.producerEpoch + 1);
+
+    // KIP-360 explicit resume: presenting the id and epoch we hold bumps it
+    // again instead of allocating a new producer id.
+    const InitProducerResult resumed =
+        broker.initProducerID("bump", 30000, "client", {}, bumped.producerID, bumped.producerEpoch);
+    EXPECT_EQ(resumed.error, Error::NONE);
+    EXPECT_EQ(resumed.producerID, fresh.producerID);
+    EXPECT_EQ(resumed.producerEpoch, bumped.producerEpoch + 1);
+}
+
+TEST(KafkaBrokerTest, InitProducerIdFencesStaleProducerWithoutTouchingState) {
+    Broker broker;
+    broker.createTopic("ft", 1, 1, {}, {});
+    const InitProducerResult first = broker.initProducerID("fence", 30000, "client", {});
+    const InitProducerResult second = broker.initProducerID("fence", 30000, "client", {});
+    ASSERT_EQ(first.error, Error::NONE);
+    ASSERT_EQ(second.error, Error::NONE);
+    EXPECT_EQ(second.producerID, first.producerID);
+    EXPECT_EQ(second.producerEpoch, first.producerEpoch + 1);
+
+    // The superseded incarnation is fenced (KIP-360) and learns nothing.
+    const InitProducerResult fenced =
+        broker.initProducerID("fence", 30000, "client", {}, first.producerID, first.producerEpoch);
+    EXPECT_EQ(fenced.error, Error::PRODUCER_FENCED);
+    EXPECT_EQ(fenced.producerID, -1);
+    EXPECT_EQ(fenced.producerEpoch, -1);
+
+    // The fencing attempt must not disturb the live producer.
+    const TransactionDescription description = broker.describeTransaction("fence", {});
+    EXPECT_EQ(description.error, Error::NONE);
+    EXPECT_EQ(description.producerID, second.producerID);
+    EXPECT_EQ(description.producerEpoch, second.producerEpoch);
+    EXPECT_EQ(description.state, "Empty");
+    EXPECT_EQ(broker.addPartitionsToTxn("fence", second.producerID, second.producerEpoch,
+                                       {{"ft", {0}}}, {}).at({"ft", 0}), Error::NONE);
+}
+
+TEST(KafkaBrokerTest, IdempotentProducerGetsAFreshIdOnEveryInit) {
+    Broker broker;
+    const InitProducerResult first = broker.initProducerID("", 0, "plain-client", {});
+    const InitProducerResult second = broker.initProducerID("", 0, "plain-client", {});
+    ASSERT_EQ(first.error, Error::NONE);
+    ASSERT_EQ(second.error, Error::NONE);
+    EXPECT_EQ(first.producerEpoch, 0);
+    EXPECT_EQ(second.producerEpoch, 0);
+    EXPECT_NE(second.producerID, first.producerID);
+}
+
+TEST(KafkaBrokerTest, InitProducerIdRotationLeavesALoadableSnapshot) {
+    const std::string path = temporaryStatePath() + ".bump";
+    std::filesystem::remove(path);
+    std::filesystem::remove(path + ".offset");
+    std::filesystem::remove_all(path + ".d");
+    int64_t producerID = -1;
+    int16_t producerEpoch = -1;
+    {
+        Broker writer(nullptr, 1, path);
+        writer.createTopic("bt", 1, 1, {}, {});
+        // Two initialisations rotate the idempotent producer, which used to
+        // leave stale sequence entries with a sentinel epoch in the snapshot.
+        ASSERT_EQ(writer.initProducerID("", 0, "plain", {}).error, Error::NONE);
+        const InitProducerResult init = writer.initProducerID("", 0, "plain", {});
+        ASSERT_EQ(init.error, Error::NONE);
+        const InitProducerResult bumped = writer.initProducerID("", 0, "plain", {});
+        ASSERT_EQ(bumped.error, Error::NONE);
+        const InitProducerResult txn = writer.initProducerID("bt-tx", 30000, "client", {});
+        ASSERT_EQ(txn.error, Error::NONE);
+        const InitProducerResult resumed =
+            writer.initProducerID("bt-tx", 30000, "client", {}, txn.producerID, txn.producerEpoch);
+        ASSERT_EQ(resumed.error, Error::NONE);
+        producerID = resumed.producerID;
+        producerEpoch = resumed.producerEpoch;
+        ASSERT_TRUE(writer.flush());
+    }
+    {
+        Broker reader(nullptr, 1, path);
+        ASSERT_TRUE(reader.load());
+        const TransactionDescription description = reader.describeTransaction("bt-tx", {});
+        EXPECT_EQ(description.error, Error::NONE);
+        EXPECT_EQ(description.producerID, producerID);
+        EXPECT_EQ(description.producerEpoch, producerEpoch);
+    }
+    std::filesystem::remove(path);
+    std::filesystem::remove(path + ".offset");
+    std::filesystem::remove_all(path + ".d");
+}
+
 TEST(KafkaBrokerTest, AlterConfigsReplacesTopicConfigs) {
     Broker broker;
     broker.createTopic("cfg", 1, 1, {{"retention.ms", "1000"}}, {});

@@ -30,6 +30,28 @@ TEST(KafkaWireTest, RoundTripsPrimitiveValues) {
     EXPECT_EQ(reader.remaining(), 0);
 }
 
+TEST(KafkaWireTest, NullableStringOverloadsPreserveNullVersusEmpty) {
+    Writer writer;
+    writer.writeNullableString(nullptr);
+    const std::string empty;
+    writer.writeNullableString(&empty);
+    writer.writeCompactNullableString(nullptr);
+    writer.writeCompactNullableString(&empty);
+
+    Reader reader(writer.finish());
+    std::string value = "untouched";
+    EXPECT_FALSE(reader.readNullableString(value));
+    EXPECT_EQ(value, "untouched");
+    EXPECT_TRUE(reader.readNullableString(value));
+    EXPECT_TRUE(value.empty());
+    value = "untouched";
+    EXPECT_FALSE(reader.readCompactNullableString(value));
+    EXPECT_EQ(value, "untouched");
+    EXPECT_TRUE(reader.readCompactNullableString(value));
+    EXPECT_TRUE(value.empty());
+    EXPECT_EQ(reader.remaining(), 0U);
+}
+
 TEST(KafkaWireTest, VarintsUseZigZagEncoding) {
     Writer writer;
     writer.writeVarint(-1);

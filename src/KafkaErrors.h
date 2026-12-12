@@ -52,6 +52,9 @@ constexpr int16_t INVALID_PRECONDITION = 44;
 constexpr int16_t UNKNOWN_SERVER_ERROR = -1;
 constexpr int16_t OUT_OF_ORDER_SEQUENCE_NUMBER = 45;
 constexpr int16_t INVALID_PRODUCER_EPOCH = 47;
+//! KIP-360: a newer producer incarnation owns the transactional id (the
+//! richer successor of INVALID_PRODUCER_EPOCH, which older clients still get).
+constexpr int16_t PRODUCER_FENCED = 90;
 constexpr int16_t INVALID_TXN_STATE = 48;
 constexpr int16_t INVALID_TXN_TIMEOUT = 50;
 constexpr int16_t CONCURRENT_TRANSACTIONS = 51;

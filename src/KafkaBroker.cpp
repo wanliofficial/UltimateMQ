@@ -770,7 +770,7 @@ Broker::ProducerState& Broker::requireProducerLocked(const std::string& transact
         throw BrokerError(Error::UNKNOWN_PRODUCER_ID, "unknown producer");
     }
     if (found->second.producerEpoch != producerEpoch) {
-        throw BrokerError(Error::INVALID_PRODUCER_EPOCH, "producer epoch mismatch");
+        throw BrokerError(Error::PRODUCER_FENCED, "producer epoch mismatch");
     }
     return found->second;
 }
@@ -778,7 +778,9 @@ Broker::ProducerState& Broker::requireProducerLocked(const std::string& transact
 InitProducerResult Broker::initProducerID(const std::string& transactionalID,
                                           int32_t transactionTimeoutMs,
                                           const std::string& clientID,
-                                          const std::string& username) {
+                                          const std::string& username,
+                                          int64_t expectedProducerID,
+                                          int16_t expectedEpoch) {
     if (!transactionalID.empty() && auth &&
         auth->isKafkaForbidden(username, transactionalID, MQTT::Auth::KafkaOperation::TRANSACTIONAL_ID_WRITE)) {
         return {Error::TRANSACTIONAL_ID_AUTHORIZATION_FAILED, -1, -1};
@@ -788,30 +790,93 @@ InitProducerResult Broker::initProducerID(const std::string& transactionalID,
         return {Error::INVALID_TXN_TIMEOUT, -1, -1};
     }
     std::lock_guard<std::mutex> lock(mutex);
-    const std::string key = transactionalID.empty() ? "client:" + clientID : transactionalID;
-    ProducerState& state = producerStates[key];
+    const bool idempotent = transactionalID.empty();
+    const std::string key = idempotent ? "client:" + clientID : transactionalID;
+    auto resetSequences = [&](int64_t producerID, int16_t epoch) {
+        for (auto& entry : sequences) {
+            if (std::get<2>(entry.first) != producerID) continue;
+            entry.second.producerEpoch = epoch;
+            entry.second.nextSequence = 0;
+            entry.second.offsets.clear();
+        }
+    };
+    auto dropSequences = [&](int64_t producerID) {
+        // A rotated-out producer id is never reusable, so its cached per
+        // partition sequences can go entirely. Keeping them with a sentinel
+        // epoch would make the persisted snapshot unloadable (the loader
+        // rejects negative epochs) and would grow the state without bound.
+        for (auto entry = sequences.begin(); entry != sequences.end();) {
+            if (std::get<2>(entry->first) == producerID) entry = sequences.erase(entry);
+            else ++entry;
+        }
+    };
+    auto rotate = [&](ProducerState& state) {
+        // Allocate a brand-new producer id, exactly as Kafka does when the
+        // current epoch is exhausted or a client asks for a fresh id.
+        if (state.producerID >= 0) dropSequences(state.producerID);
+        state.producerID = nextProducerID++;
+        state.producerEpoch = 0;
+        producerEpochs[state.producerID] = 0;
+        for (const auto& topic : topicMap) {
+            for (const auto& partition : topic.second.partitions) {
+                SequenceState sequence;
+                sequence.producerEpoch = 0;
+                sequences[std::make_tuple(topic.first, partition.first, state.producerID)] = sequence;
+            }
+        }
+    };
+
+    // An idempotent producer never carries state across initialisations: Kafka
+    // hands out a new producer id on every InitProducerId with a null id.
+    if (idempotent) {
+        ProducerState& state = producerStates[key];
+        if (state.stage == ProducerState::Stage::ONGOING) finishTxnLocked(key, state, false);
+        state.transactional = false;
+        rotate(state);
+        state.transactionTimeoutMs = transactionTimeoutMs;
+        state.stage = ProducerState::Stage::EMPTY;
+        state.partitionOffsets.clear();
+        state.pendingGroups.clear();
+        state.pendingOffsets.clear();
+        dirty = true;
+        return {Error::NONE, state.producerID, state.producerEpoch};
+    }
+
+    auto found = producerStates.find(key);
+    if (found == producerStates.end()) {
+        ProducerState& state = producerStates[key];
+        state.transactional = true;
+        rotate(state);
+        state.transactionTimeoutMs = transactionTimeoutMs;
+        state.stage = ProducerState::Stage::EMPTY;
+        dirty = true;
+        return {Error::NONE, state.producerID, state.producerEpoch};
+    }
+
+    ProducerState& state = found->second;
+    // KIP-360: a producer that presents its id and epoch is resuming after a
+    // recoverable error. Only the current (id, epoch) pair may bump; anything
+    // else is a stale incarnation and gets fenced, without touching the txn.
+    if (expectedProducerID != -1 &&
+        (expectedProducerID != state.producerID || expectedEpoch != state.producerEpoch)) {
+        return {Error::PRODUCER_FENCED, -1, -1};
+    }
     if (state.stage == ProducerState::Stage::ONGOING) finishTxnLocked(key, state, false);
-    state.transactional = !transactionalID.empty();
-    state.producerID = nextProducerID++;
-    state.producerEpoch = 0;
-    producerEpochs[state.producerID] = 0;
+    state.transactional = true;
     state.transactionTimeoutMs = transactionTimeoutMs;
     state.stage = ProducerState::Stage::EMPTY;
     state.partitionOffsets.clear();
     state.pendingGroups.clear();
     state.pendingOffsets.clear();
-    for (auto& entry : sequences) {
-        if (std::get<2>(entry.first) == state.producerID) {
-            entry.second.producerEpoch = -1;
-            entry.second.offsets.clear();
-        }
-    }
-    for (const auto& topic : topicMap) {
-        for (const auto& partition : topic.second.partitions) {
-            SequenceState sequence;
-            sequence.producerEpoch = 0;
-            sequences[std::make_tuple(topic.first, partition.first, state.producerID)] = sequence;
-        }
+    if (state.producerEpoch >= std::numeric_limits<int16_t>::max()) {
+        // Epoch space exhausted: roll to a new producer id, epoch 0.
+        rotate(state);
+    } else {
+        // Bump in place and reset this producer's per-partition sequences so
+        // the new epoch starts again at sequence 0.
+        ++state.producerEpoch;
+        producerEpochs[state.producerID] = state.producerEpoch;
+        resetSequences(state.producerID, state.producerEpoch);
     }
     dirty = true;
     return {Error::NONE, state.producerID, state.producerEpoch};
@@ -958,7 +1023,11 @@ void Broker::finishTxnLocked(const std::string& transactionalID, ProducerState& 
                            partition.abortedTransactions.size(), partition.timestamp,
                            partition.producerStates});
     }
-    if (completed.empty() || completed.size() == producer.partitionOffsets.size()) {
+    // Only a commit writes group offsets. Aborting (including the implicit
+    // abort an InitProducerId performs on a live transaction) must never look
+    // at the groups: the producer may have named a group that never joined,
+    // and that must not prevent the abort marker from being written.
+    if (commit && (completed.empty() || completed.size() == producer.partitionOffsets.size())) {
         for (const auto& entry : producer.pendingOffsets) {
             const std::string& group = std::get<0>(entry.first);
             // Reject before mutating anything: addOffsetsToTxn accepts any
