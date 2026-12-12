@@ -56,6 +56,8 @@ constexpr int16_t ALTER_PARTITIONS = 56;
 constexpr int16_t ELECT_LEADERS = 43;
 constexpr int16_t DELETE_GROUPS = 42;
 constexpr int16_t OFFSET_DELETE = 47;
+constexpr int16_t LIST_PARTITION_REASSIGNMENTS = 46;
+constexpr int16_t DESCRIBE_CLUSTER = 60;
 constexpr int16_t DESCRIBE_PRODUCERS = 61;
 constexpr int16_t DESCRIBE_TRANSACTIONS = 65;
 constexpr int16_t LIST_TRANSACTIONS = 66;
@@ -92,6 +94,7 @@ const std::vector<APIRange>& apiRanges() {
         {INIT_PRODUCER_ID, 0, 0},  {ADD_PARTITIONS_TO_TXN, 0, 0},
         {ADD_OFFSETS_TO_TXN, 0, 0}, {END_TXN, 0, 2},
         {WRITE_TXN_MARKERS, 0, 0}, {TXN_OFFSET_COMMIT, 0, 1},
+        {LIST_PARTITION_REASSIGNMENTS, 0, 0}, {DESCRIBE_CLUSTER, 0, 1},
         {DESCRIBE_PRODUCERS, 0, 0},
         {ALTER_PARTITIONS, 0, 0}, {ELECT_LEADERS, 0, 1},
         {DELETE_GROUPS, 0, 1}, {OFFSET_DELETE, 0, 0},
@@ -106,6 +109,8 @@ const std::vector<APIRange>& apiRanges() {
 bool isFlexible(int16_t apiKey, int16_t apiVersion) {
     switch (apiKey) {
     case ALTER_PARTITIONS:
+    case LIST_PARTITION_REASSIGNMENTS:
+    case DESCRIBE_CLUSTER:
     case DESCRIBE_PRODUCERS:
     case DESCRIBE_TRANSACTIONS:
     case LIST_TRANSACTIONS:
@@ -172,7 +177,10 @@ void writeMetadata(Writer& writer, Broker& broker, Reader& reader,
     if (version >= 1) {
         writer.writeNullableString(nullptr);
     }
-    if (version >= 2) writer.writeNullableString(nullptr);
+    if (version >= 2) {
+        const std::string& clusterID = broker.clusterID();
+        writer.writeNullableString(&clusterID);
+    }
     if (version >= 1) writer.writeInt32(broker.brokerID());
 
     const bool allTopics = requestedCount < 0 || (version == 0 && requestedCount == 0);
@@ -1281,6 +1289,57 @@ void handleDescribeLogDirs(Writer& writer, Broker& broker, Reader& reader, int16
     }
 }
 
+//! DescribeCluster (API 60, flexible from v0). Answers with this broker as the
+//! only node and as the controller, which is what AdminClient's
+//! cluster discovery and controller routing need.
+void handleDescribeCluster(Writer& writer, Broker& broker, Reader& reader, int16_t version) {
+    // v0 carries a single flag: include_cluster_authorized_operations; v1 adds
+    // the endpoint type the caller asked about.
+    (void)reader.readBoolean();
+    if (version >= 1) (void)reader.readInt8();
+    skipTags(reader, "describe cluster request");
+    writer.writeInt32(0);                          // throttle_time_ms
+    writer.writeInt16(Error::NONE);                // error_code
+    writer.writeCompactNullableString(nullptr);    // error_message
+    // 1 = EndpointType.BROKER: this broker answers as itself.
+    if (version >= 1) writer.writeInt8(1);
+    writer.writeCompactString(broker.clusterID());
+    writer.writeInt32(broker.brokerID());          // controller_id: this broker
+    writer.writeCompactArrayLength(1);
+    writer.writeInt32(broker.brokerID());
+    writer.writeCompactString(broker.advertisedHost());
+    writer.writeInt32(broker.advertisedPort());
+    writer.writeCompactNullableString(nullptr);    // rack: none
+    writer.writeUnsignedVarint(0);                 // broker tagged fields
+    // No authorizer is configured, so no operation is granted: INT32_MIN is
+    // Kafka's "authorized operations not available" marker.
+    writer.writeInt32(std::numeric_limits<int32_t>::min());
+    writer.writeUnsignedVarint(0);                 // response tagged fields
+}
+
+//! ListPartitionReassignments (API 46, flexible from v0). This broker never
+//! moves replicas, so the answer is always "nothing in flight"; the request is
+//! still parsed in full so the stream stays aligned.
+void handleListPartitionReassignments(Writer& writer, Broker& broker, Reader& reader) {
+    (void)broker; // no reassignment bookkeeping exists
+    (void)reader.readInt32(); // timeout_ms: nothing to wait for
+    const int32_t topicCount = reader.readCompactNullableArrayLength();
+    for (int32_t topicIndex = 0; topicIndex < topicCount; ++topicIndex) {
+        (void)reader.readCompactString();
+        const int32_t partitionCount = reader.readCompactArrayLength();
+        for (int32_t partitionIndex = 0; partitionIndex < partitionCount; ++partitionIndex) {
+            (void)reader.readInt32();
+        }
+        skipTags(reader, "list partition reassignments topic");
+    }
+    skipTags(reader, "list partition reassignments request");
+    writer.writeInt32(0);                          // throttle_time_ms
+    writer.writeInt16(Error::NONE);                // error_code
+    writer.writeCompactNullableString(nullptr);    // error_message
+    writer.writeCompactArrayLength(0);             // ongoing reassignments
+    writer.writeUnsignedVarint(0);                 // response tagged fields
+}
+
 //! DescribeProducers (API 61, flexible from v0). Reports the producers that
 //! recently wrote to the requested partitions, newest first, so tooling can
 //! spot a producer whose transaction never completed.
@@ -1705,6 +1764,12 @@ std::vector<uint8_t> handleRequest(Broker& broker, MQTT::Auth* auth, Session& se
         break;
     case DESCRIBE_LOG_DIRS:
         handleDescribeLogDirs(writer, broker, reader, header.apiVersion, session.user);
+        break;
+    case DESCRIBE_CLUSTER:
+        handleDescribeCluster(writer, broker, reader, header.apiVersion);
+        break;
+    case LIST_PARTITION_REASSIGNMENTS:
+        handleListPartitionReassignments(writer, broker, reader);
         break;
     case DESCRIBE_PRODUCERS:
         handleDescribeProducers(writer, broker, reader, session.user);

@@ -197,6 +197,10 @@ public:
                     bool allowTopicAutoCreate = true);
 
     int32_t brokerID() const { return id; }
+    //! Stable cluster identifier (Kafka's cluster id). Apache generates a UUID
+    //! at first startup; this broker has no cluster-wide configuration, so the
+    //! id is a fixed string that every node reports identically.
+    const std::string& clusterID() const;
     const std::string& advertisedHost() const { return host; }
     uint16_t advertisedPort() const { return port; }
     size_t maxMessageBytes() const { return maxMessageSize; }

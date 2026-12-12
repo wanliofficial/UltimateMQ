@@ -378,6 +378,11 @@ std::vector<TopicMetadata> Broker::topics(const std::vector<std::string>& reques
     return result;
 }
 
+const std::string& Broker::clusterID() const {
+    static const std::string id = "flowmq-cluster";
+    return id;
+}
+
 std::vector<PartitionMetadata> Broker::partitions(const std::string& topic) const {
     std::lock_guard<std::mutex> lock(mutex);
     std::vector<PartitionMetadata> result;
