@@ -90,6 +90,34 @@ bool topicCompacts(const std::map<std::string, std::string>& configs) {
     return found != configs.end() && found->second.find("compact") != std::string::npos;
 }
 
+//! Validate one topic config key/value pair. Shared by CreateTopics (initial
+//! config), AlterConfigs (full replace) and IncrementalAlterConfigs (SET). Any
+//! unsupported key or out-of-range value throws INVALID_CONFIG, exactly as the
+//! broker rejects a bad CreateTopics config.
+void validateTopicConfig(const std::string& key, const std::string& value) {
+    if (key == "cleanup.policy") {
+        if (value != "delete" && value != "compact" &&
+            value != "compact,delete" && value != "delete,compact") {
+            throw BrokerError(Error::INVALID_CONFIG, "unsupported cleanup policy");
+        }
+    } else if (key == "retention.ms" || key == "retention.bytes" ||
+               key == "max.message.bytes" || key == "segment.bytes" ||
+               key == "delete.retention.ms") {
+        const int64_t parsed = configInteger({{key, value}}, key, -1);
+        if (parsed < -1 || (key == "max.message.bytes" && parsed < 1) ||
+            (key == "segment.bytes" && parsed < 1024) ||
+            (key == "delete.retention.ms" && parsed < 0)) {
+            throw BrokerError(Error::INVALID_CONFIG, "invalid topic configuration");
+        }
+    } else if (key == "min.insync.replicas") {
+        if (configInteger({{key, value}}, key, 1) != 1) {
+            throw BrokerError(Error::INVALID_CONFIG, "min.insync.replicas must be 1");
+        }
+    } else {
+        throw BrokerError(Error::INVALID_CONFIG, "unsupported topic configuration");
+    }
+}
+
 std::string randomSuffix() {
     std::random_device random;
     std::ostringstream output;
@@ -232,27 +260,7 @@ void Broker::createTopic(const std::string& name, int32_t partitions,
                           "single-node broker supports replication factor 1");
     }
     for (const auto& config : configs) {
-        if (config.first == "cleanup.policy") {
-            if (config.second != "delete" && config.second != "compact" &&
-                config.second != "compact,delete" && config.second != "delete,compact") {
-                throw BrokerError(Error::INVALID_CONFIG, "unsupported cleanup policy");
-            }
-        } else if (config.first == "retention.ms" || config.first == "retention.bytes" ||
-                   config.first == "max.message.bytes" || config.first == "segment.bytes" ||
-                   config.first == "delete.retention.ms") {
-            const int64_t value = configInteger(configs, config.first, -1);
-            if (value < -1 || (config.first == "max.message.bytes" && value < 1) ||
-                (config.first == "segment.bytes" && value < 1024) ||
-                (config.first == "delete.retention.ms" && value < 0)) {
-                throw BrokerError(Error::INVALID_CONFIG, "invalid topic configuration");
-            }
-        } else if (config.first == "min.insync.replicas") {
-            if (configInteger(configs, config.first, 1) != 1) {
-                throw BrokerError(Error::INVALID_CONFIG, "min.insync.replicas must be 1");
-            }
-        } else {
-            throw BrokerError(Error::INVALID_CONFIG, "unsupported topic configuration");
-        }
+        validateTopicConfig(config.first, config.second);
     }
     checkClusterPermission(username);
     checkWritePermission(name, username);
@@ -381,6 +389,23 @@ std::vector<TopicMetadata> Broker::topics(const std::vector<std::string>& reques
 const std::string& Broker::clusterID() const {
     static const std::string id = "flowmq-cluster";
     return id;
+}
+
+const std::map<std::string, std::string>& Broker::defaultTopicConfigs() {
+    // The full set of topic config keys this broker understands, with Apache
+    // Kafka's documented defaults. DescribeConfigs reports a key the topic has
+    // not overridden with this value and config_source=DEFAULT, which is what
+    // kafka-python's alter_configs(raise_on_unknown=True) validates against.
+    static const std::map<std::string, std::string> defaults = {
+        {"cleanup.policy", "delete"},
+        {"retention.ms", "604800000"},
+        {"retention.bytes", "-1"},
+        {"segment.bytes", "1073741824"},
+        {"max.message.bytes", "1048588"},
+        {"min.insync.replicas", "1"},
+        {"delete.retention.ms", "86400000"},
+    };
+    return defaults;
 }
 
 std::vector<PartitionMetadata> Broker::partitions(const std::string& topic) const {
@@ -1985,7 +2010,62 @@ std::vector<PartitionProducers> Broker::describeProducers(
 
 std::string Broker::logDirectory() const {
     return logRoot();
-}std::vector<LogDirPartitionInfo> Broker::logDirInfo(
+}
+
+void Broker::alterTopicConfigs(const std::string& topicName,
+                               const std::vector<AlterConfigEntry>& configs,
+                               bool validateOnly, const std::string& username) {
+    std::lock_guard<std::mutex> lock(mutex);
+    // Gate on topic write before the existence check so a denied caller cannot
+    // probe which topics exist (matches requireTopic's ordering).
+    checkWritePermission(topicName, username);
+    auto found = topicMap.find(topicName);
+    if (found == topicMap.end()) {
+        throw BrokerError(Error::UNKNOWN_TOPIC_OR_PARTITION, "unknown topic " + topicName);
+    }
+    // AlterConfigs is a full replace: the sent set becomes the topic's entire
+    // dynamic config, exactly as Apache resets omitted keys to their defaults.
+    // Validate everything first so a bad entry leaves nothing half-applied.
+    std::map<std::string, std::string> next;
+    for (const AlterConfigEntry& entry : configs) {
+        validateTopicConfig(entry.name, entry.value);
+        next[entry.name] = entry.value;
+    }
+    if (validateOnly) return;
+    found->second.configs = std::move(next);
+    dirty = true;
+}
+
+void Broker::incrementTopicConfigs(const std::string& topicName,
+                                   const std::vector<AlterConfigEntry>& entries,
+                                   bool validateOnly, const std::string& username) {
+    std::lock_guard<std::mutex> lock(mutex);
+    checkWritePermission(topicName, username);
+    auto found = topicMap.find(topicName);
+    if (found == topicMap.end()) {
+        throw BrokerError(Error::UNKNOWN_TOPIC_OR_PARTITION, "unknown topic " + topicName);
+    }
+    Topic& topic = found->second;
+    for (const AlterConfigEntry& entry : entries) {
+        if (entry.operation == 0) { // SET
+            validateTopicConfig(entry.name, entry.value);
+            if (validateOnly) continue;
+            topic.configs[entry.name] = entry.value;
+        } else if (entry.operation == 1) { // DELETE
+            if (validateOnly) continue;
+            topic.configs.erase(entry.name);
+        } else {
+            // APPEND (2) / SUBTRACT (3) apply to LIST configs; every config this
+            // broker understands is a scalar, so reject them as Apache does for
+            // a ConfigDef without a custom transformer.
+            throw BrokerError(Error::INVALID_CONFIG,
+                              "APPEND/SUBTRACT not supported for this config");
+        }
+    }
+    dirty = true;
+}
+
+std::vector<LogDirPartitionInfo> Broker::logDirInfo(
     const std::map<std::string, std::vector<int32_t>>& requested, bool allTopics,
     const std::string& username) const {
     std::lock_guard<std::mutex> lock(mutex);
