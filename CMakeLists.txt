@@ -62,6 +62,7 @@ add_library(umq_lib STATIC
     src/AMQPStore.cpp
     src/KafkaWire.cpp
     src/KafkaBroker.cpp
+    src/KafkaLog.cpp
     src/KafkaProtocol.cpp
     src/KafkaConnection.cpp
     src/KafkaServer.cpp

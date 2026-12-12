@@ -2,6 +2,7 @@
 #define KAFKA_BROKER_H
 
 #include "Auth.h"
+#include "KafkaLog.h"
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -9,6 +10,7 @@
 #include <deque>
 #include <map>
 #include <mutex>
+#include <condition_variable>
 #include <optional>
 #include <set>
 #include <string>
@@ -21,26 +23,6 @@ struct BrokerError : std::runtime_error {
     int16_t code;
     explicit BrokerError(int16_t errorCode, const std::string& message)
         : std::runtime_error(message), code(errorCode) {}
-};
-
-struct RecordHeader {
-    std::string key;
-    std::vector<uint8_t> value;
-};
-
-struct Record {
-    int64_t offset = 0;
-    int64_t timestamp = 0;
-    std::optional<std::vector<uint8_t>> key;
-    std::optional<std::vector<uint8_t>> value;
-    std::vector<RecordHeader> headers;
-    int64_t producerID = -1;
-    int16_t producerEpoch = -1;
-    int32_t sequence = -1;
-    bool transactional = false;
-    bool control = false;
-    bool controlCommit = false;
-    std::string transactionalID;
 };
 
 struct TopicMetadata {
@@ -228,6 +210,11 @@ public:
     std::vector<GroupDescription> describeGroups(const std::vector<std::string>& groups,
                                                  const std::string& username = {});
 
+    OffsetResult deleteRecords(const std::string& topic, int32_t partition,
+                               int64_t beforeOffset, const std::string& username = {});
+    void createPartitions(const std::string& topic, int32_t newCount,
+                          const std::string& username = {});
+
     bool load();
     bool flush();
 
@@ -241,12 +228,13 @@ public:
 
 private:
     struct Partition {
-        int64_t logStartOffset = 0;
-        int64_t nextOffset = 0;
+        // On-disk segmented log is the authoritative record store; only the
+        // small per-partition metadata stays in memory.
+        PartitionLog log;
         int64_t timestamp = -1;
-        size_t bytes = 0;
-        std::deque<Record> records;
         std::vector<AbortedTransaction> abortedTransactions;
+        // Wall-clock of the last compaction attempt (throttles the cleaner).
+        int64_t lastCompactionMs = 0;
     };
     struct Topic {
         std::string name;
@@ -312,6 +300,12 @@ private:
     std::map<int64_t, int16_t> producerEpochs;
     int64_t nextProducerID = 1;
     bool dirty = false;
+    // Fingerprint of the last snapshot that reached disk, and whether one has
+    // ever been written. Together they let `flushLocked` skip the expensive
+    // temp-file + rename rewrite when only the offsets moved.
+    uint32_t lastStateFingerprint = 0;
+    bool statePersisted = false;
+    mutable int64_t offsetCheckpointGeneration = 0;
     mutable bool failNextFileSync = false;
     mutable bool failNextDirectorySync = false;
     //! JoinGroup delayed-join window (see joinGroupWith); defaults to zero,
@@ -324,7 +318,8 @@ private:
     void checkGroupPermission(const std::string& group, const std::string& username,
                               MQTT::Auth::KafkaOperation operation) const;
     void checkClusterPermission(const std::string& username) const;
-    void enforceRetentionLocked(Topic& topic, Partition& partition);
+    void enforceRetentionLocked(Topic& topic, Partition& partition,
+                                std::vector<Record>* removed = nullptr);
     ProduceResult appendLocked(Topic& topic, Partition& partition,
                                std::vector<ProducedRecord>& records,
                                const std::string& transactionalID = {});
@@ -343,10 +338,19 @@ private:
                                int64_t firstOffset, bool commit);
     void finishTxnLocked(const std::string& transactionalID, ProducerState& producer, bool commit,
                          const std::set<std::pair<std::string, int32_t>>* selected = nullptr);
-    bool flushLocked();
+    bool flushLocked(bool forceCompaction = false);
     void expireGroupsLocked();
     void expireTransactionsLocked();
     bool writeSnapshot(const std::string& path) const;
+    bool writeOffsetCheckpoint(const std::string& path) const;
+    uint32_t stateFingerprint() const;
+    std::string recordLogPath() const;
+    std::string logRoot() const;
+    int64_t logSegmentBytes() const;
+    int64_t topicSegmentBytes(const Topic& topic) const;
+    bool openNewPartitions(Topic& topic, int32_t first, int32_t end);
+    void removeTopicLogs(Topic& topic);
+    bool openPartitionLogs(std::map<std::string, Topic>& topics, int64_t segmentBytes);
 };
 
 } // namespace Kafka
