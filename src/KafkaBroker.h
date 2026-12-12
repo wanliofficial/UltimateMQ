@@ -279,6 +279,20 @@ public:
     void incrementTopicConfigs(const std::string& topic,
                                const std::vector<AlterConfigEntry>& entries,
                                bool validateOnly, const std::string& username);
+    //! Kafka ACL management (DescribeAcls/CreateAcls/DeleteAcls, APIs 29-31).
+    //! The bindings live in the auth store; a mutation marks the state dirty and
+    //! flushes the snapshot so an ACL survives a restart. Create is idempotent,
+    //! as in Kafka.
+    std::vector<MQTT::Auth::AclBinding> describeAcls(
+        const MQTT::Auth::AclFilter& filter) const;
+    bool createAcls(const std::vector<MQTT::Auth::AclBinding>& bindings);
+    std::vector<MQTT::Auth::AclDeleteResult> deleteAcls(
+        const std::vector<MQTT::Auth::AclFilter>& filters);
+    //! True when the caller lacks the cluster operation. DescribeAcls is gated
+    //! on CLUSTER DESCRIBE, Create/DeleteAcls on CLUSTER ALTER, mirroring
+    //! Apache's authorizeClusterOperation(request, ...).
+    bool aclClusterForbidden(const std::string& username,
+                             MQTT::Auth::KafkaOperation operation) const;
     //! Per-partition disk usage for DescribeLogDirs. An empty \p requested with
     //! \p allTopics lists everything; a topic mapped to an empty partition list
     //! means all of that topic's partitions. Topics the caller may not describe

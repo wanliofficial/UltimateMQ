@@ -61,6 +61,9 @@ constexpr int16_t OFFSET_DELETE = 47;
 constexpr int16_t LIST_PARTITION_REASSIGNMENTS = 46;
 constexpr int16_t DESCRIBE_CLUSTER = 60;
 constexpr int16_t DESCRIBE_TOPIC_PARTITIONS = 75;
+constexpr int16_t DESCRIBE_ACLS = 29;
+constexpr int16_t CREATE_ACLS = 30;
+constexpr int16_t DELETE_ACLS = 31;
 constexpr int16_t DESCRIBE_PRODUCERS = 61;
 constexpr int16_t DESCRIBE_TRANSACTIONS = 65;
 constexpr int16_t LIST_TRANSACTIONS = 66;
@@ -101,6 +104,7 @@ const std::vector<APIRange>& apiRanges() {
         {WRITE_TXN_MARKERS, 0, 0}, {TXN_OFFSET_COMMIT, 0, 1},
         {LIST_PARTITION_REASSIGNMENTS, 0, 0}, {DESCRIBE_CLUSTER, 0, 1},
         {DESCRIBE_TOPIC_PARTITIONS, 0, 0},
+        {DESCRIBE_ACLS, 1, 3}, {CREATE_ACLS, 1, 3}, {DELETE_ACLS, 1, 3},
         {DESCRIBE_PRODUCERS, 0, 0},
         {ALTER_PARTITIONS, 0, 0}, {ELECT_LEADERS, 0, 1},
         {DELETE_GROUPS, 0, 1}, {OFFSET_DELETE, 0, 0},
@@ -122,6 +126,10 @@ bool isFlexible(int16_t apiKey, int16_t apiVersion) {
     case DESCRIBE_TRANSACTIONS:
     case LIST_TRANSACTIONS:
         return true;
+    case DESCRIBE_ACLS:
+    case CREATE_ACLS:
+    case DELETE_ACLS:
+        return apiVersion >= 2;
     case API_VERSIONS:
         return apiVersion >= 3;
     default:
@@ -1131,6 +1139,246 @@ void handleDescribeTopicPartitions(Writer& writer, Broker& broker, Reader& reade
     writer.writeUnsignedVarint(0);                  // response tagged fields
 }
 
+//! DescribeAcls (API 29, valid 1-3, flexible from v2). Returns every stored
+//! binding matching the filter, grouped by resource pattern the way Apache
+//! nests `resources[].acls[]`.
+void handleDescribeAcls(Writer& writer, Broker& broker, Reader& reader, int16_t version,
+                        const std::string& username) {
+    const bool flexible = version >= 2;
+    MQTT::Auth::AclFilter filter;
+    filter.resourceType = static_cast<int8_t>(reader.readInt8());
+    filter.resourceName = flexible ? reader.readCompactNullableString() : reader.readNullableString();
+    if (version >= 1) filter.patternType = static_cast<int8_t>(reader.readInt8());
+    filter.principal = flexible ? reader.readCompactNullableString() : reader.readNullableString();
+    filter.host = flexible ? reader.readCompactNullableString() : reader.readNullableString();
+    filter.operation = static_cast<int8_t>(reader.readInt8());
+    filter.permissionType = static_cast<int8_t>(reader.readInt8());
+    if (flexible) skipTags(reader, "describe acls request");
+
+    // Reading the ACL store is a cluster DESCRIBE operation. A denied caller
+    // gets the request-level error, exactly as Apache answers.
+    const bool forbidden =
+        broker.aclClusterForbidden(username, MQTT::Auth::KafkaOperation::CLUSTER_DESCRIBE);
+    const std::vector<MQTT::Auth::AclBinding> bindings =
+        forbidden ? std::vector<MQTT::Auth::AclBinding>() : broker.describeAcls(filter);
+    const int16_t error = forbidden ? Error::CLUSTER_AUTHORIZATION_FAILED : Error::NONE;
+    const std::string message = forbidden ? std::string("not authorized to describe ACLs")
+                                          : std::string();
+
+    writer.writeInt32(0); // throttle_time_ms
+    writer.writeInt16(error);
+    if (message.empty()) {
+        if (flexible) writer.writeCompactNullableString(nullptr);
+        else writer.writeNullableString(nullptr);
+    } else {
+        if (flexible) writer.writeCompactNullableString(&message);
+        else writer.writeNullableString(&message);
+    }
+    // Apache groups the flat binding list by resource pattern: one entry per
+    // (resource type, name, pattern type) with its ACL entries nested.
+    struct ResourceGroup {
+        int8_t type = 0;
+        std::string name;
+        int8_t pattern = 0;
+        std::vector<MQTT::Auth::AclBinding> acls;
+    };
+    std::vector<ResourceGroup> groups;
+    for (const MQTT::Auth::AclBinding& binding : bindings) {
+        bool appended = false;
+        for (ResourceGroup& group : groups) {
+            if (group.type == binding.resourceType && group.name == binding.resourceName &&
+                group.pattern == binding.patternType) {
+                group.acls.push_back(binding);
+                appended = true;
+                break;
+            }
+        }
+        if (!appended) {
+            ResourceGroup group;
+            group.type = binding.resourceType;
+            group.name = binding.resourceName;
+            group.pattern = binding.patternType;
+            group.acls.push_back(binding);
+            groups.push_back(std::move(group));
+        }
+    }
+
+    if (flexible) {
+        writer.writeCompactArrayLength(groups.size());
+        for (const ResourceGroup& group : groups) {
+            writer.writeInt8(group.type);
+            writer.writeCompactString(group.name);
+            writer.writeInt8(group.pattern);
+            writer.writeCompactArrayLength(group.acls.size());
+            for (const MQTT::Auth::AclBinding& binding : group.acls) {
+                writer.writeCompactString(binding.principal);
+                writer.writeCompactString(binding.host);
+                writer.writeInt8(binding.operation);
+                writer.writeInt8(binding.permissionType);
+                writer.writeUnsignedVarint(0); // per-acl tagged fields
+            }
+            writer.writeUnsignedVarint(0);     // per-resource tagged fields
+        }
+        writer.writeUnsignedVarint(0);         // top-level tagged fields
+    } else {
+        writer.writeArrayLength(groups.size());
+        for (const ResourceGroup& group : groups) {
+            writer.writeInt8(group.type);
+            writer.writeString(group.name);
+            writer.writeInt8(group.pattern);
+            writer.writeArrayLength(group.acls.size());
+            for (const MQTT::Auth::AclBinding& binding : group.acls) {
+                writer.writeString(binding.principal);
+                writer.writeString(binding.host);
+                writer.writeInt8(binding.operation);
+                writer.writeInt8(binding.permissionType);
+            }
+        }
+    }
+}
+
+//! CreateAcls (API 30, valid 1-3, flexible from v2). Create is idempotent: a
+//! duplicate binding is a per-creation success with no change, matching Kafka's
+//! AclAuthorizer. Each request is first gated on cluster ALTER, like Apache.
+void handleCreateAcls(Writer& writer, Broker& broker, Reader& reader, int16_t version,
+                      const std::string& username) {
+    const bool flexible = version >= 2;
+    struct Creation {
+        MQTT::Auth::AclBinding binding;
+        int16_t error = 0;
+        std::string message;
+    };
+    std::vector<Creation> creations;
+    const int32_t count = flexible ? reader.readCompactArrayLength() : reader.readArrayLength();
+    for (int32_t i = 0; i < count; ++i) {
+        Creation creation;
+        MQTT::Auth::AclBinding& binding = creation.binding;
+        binding.resourceType = static_cast<int8_t>(reader.readInt8());
+        binding.resourceName = flexible ? reader.readCompactNullableString() : reader.readNullableString();
+        if (version >= 1) binding.patternType = static_cast<int8_t>(reader.readInt8());
+        binding.principal = flexible ? reader.readCompactNullableString() : reader.readNullableString();
+        binding.host = flexible ? reader.readCompactNullableString() : reader.readNullableString();
+        binding.operation = static_cast<int8_t>(reader.readInt8());
+        binding.permissionType = static_cast<int8_t>(reader.readInt8());
+        if (flexible) skipTags(reader, "create acls creation");
+        // Apache validates the binding shape before persisting anything.
+        const std::string problem = MQTT::Auth::validateAclBinding(binding);
+        if (!problem.empty()) {
+            creation.error = Error::INVALID_REQUEST;
+            creation.message = problem;
+        }
+        creations.push_back(std::move(creation));
+    }
+    if (flexible) skipTags(reader, "create acls request");
+
+    // Cluster authorisation: a caller without CLUSTER ALTER gets every creation
+    // reported as failed rather than the connection dropped.
+    bool forbidden = false;
+    if (broker.aclClusterForbidden(username, MQTT::Auth::KafkaOperation::CLUSTER_ADMIN)) {
+        forbidden = true;
+    }
+
+    std::vector<MQTT::Auth::AclBinding> toCreate;
+    if (!forbidden) {
+        for (Creation& creation : creations) {
+            if (creation.error == 0) toCreate.push_back(creation.binding);
+        }
+        broker.createAcls(toCreate);
+    }
+
+    writer.writeInt32(0);
+    if (flexible) writer.writeCompactArrayLength(creations.size());
+    else writer.writeArrayLength(creations.size());
+    for (const Creation& creation : creations) {
+        writer.writeInt16(forbidden ? Error::CLUSTER_AUTHORIZATION_FAILED : creation.error);
+        const std::string& message = forbidden ? std::string("not authorized to create ACLs")
+                                               : creation.message;
+        if (message.empty()) {
+            if (flexible) writer.writeCompactNullableString(nullptr);
+            else writer.writeNullableString(nullptr);
+        } else {
+            if (flexible) writer.writeCompactNullableString(&message);
+            else writer.writeNullableString(&message);
+        }
+        if (flexible) writer.writeUnsignedVarint(0); // per-creation tagged fields
+    }
+    if (flexible) writer.writeUnsignedVarint(0);     // top-level tagged fields
+}
+
+//! DeleteAcls (API 31, valid 1-3, flexible from v2). Removes every binding
+//! matching each filter and echoes them back.
+void handleDeleteAcls(Writer& writer, Broker& broker, Reader& reader, int16_t version,
+                      const std::string& username) {
+    const bool flexible = version >= 2;
+    std::vector<MQTT::Auth::AclFilter> filters;
+    const int32_t count = flexible ? reader.readCompactArrayLength() : reader.readArrayLength();
+    for (int32_t i = 0; i < count; ++i) {
+        MQTT::Auth::AclFilter filter;
+        filter.resourceType = static_cast<int8_t>(reader.readInt8());
+        filter.resourceName = flexible ? reader.readCompactNullableString() : reader.readNullableString();
+        if (version >= 1) filter.patternType = static_cast<int8_t>(reader.readInt8());
+        filter.principal = flexible ? reader.readCompactNullableString() : reader.readNullableString();
+        filter.host = flexible ? reader.readCompactNullableString() : reader.readNullableString();
+        filter.operation = static_cast<int8_t>(reader.readInt8());
+        filter.permissionType = static_cast<int8_t>(reader.readInt8());
+        if (flexible) skipTags(reader, "delete acls filter");
+        filters.push_back(filter);
+    }
+    if (flexible) skipTags(reader, "delete acls request");
+
+    bool forbidden =
+        broker.aclClusterForbidden(username, MQTT::Auth::KafkaOperation::CLUSTER_ADMIN);
+    std::vector<MQTT::Auth::AclDeleteResult> results;
+    if (forbidden) {
+        results.resize(filters.size());
+    } else {
+        results = broker.deleteAcls(filters);
+    }
+
+    writer.writeInt32(0);
+    if (flexible) writer.writeCompactArrayLength(results.size());
+    else writer.writeArrayLength(results.size());
+    for (size_t i = 0; i < results.size(); ++i) {
+        const MQTT::Auth::AclDeleteResult& result = results[i];
+        writer.writeInt16(forbidden ? Error::CLUSTER_AUTHORIZATION_FAILED : result.error);
+        const std::string message = forbidden ? std::string("not authorized to delete ACLs")
+                                              : std::string();
+        if (message.empty()) {
+            if (flexible) writer.writeCompactNullableString(nullptr);
+            else writer.writeNullableString(nullptr);
+        } else {
+            if (flexible) writer.writeCompactNullableString(&message);
+            else writer.writeNullableString(&message);
+        }
+        const std::vector<MQTT::Auth::AclBinding> matched =
+            forbidden ? std::vector<MQTT::Auth::AclBinding>() : result.matched;
+        if (flexible) writer.writeCompactArrayLength(matched.size());
+        else writer.writeArrayLength(matched.size());
+        for (const MQTT::Auth::AclBinding& binding : matched) {
+            writer.writeInt16(0);                    // per-matching-acl error_code
+            if (flexible) writer.writeCompactNullableString(nullptr);
+            else writer.writeNullableString(nullptr);
+            writer.writeInt8(binding.resourceType);
+            if (flexible) {
+                writer.writeCompactString(binding.resourceName);
+                writer.writeInt8(binding.patternType);
+                writer.writeCompactString(binding.principal);
+                writer.writeCompactString(binding.host);
+            } else {
+                writer.writeString(binding.resourceName);
+                writer.writeInt8(binding.patternType);
+                writer.writeString(binding.principal);
+                writer.writeString(binding.host);
+            }
+            writer.writeInt8(binding.operation);
+            writer.writeInt8(binding.permissionType);
+            if (flexible) writer.writeUnsignedVarint(0);
+        }
+        if (flexible) writer.writeUnsignedVarint(0); // per-filter tagged fields
+    }
+    if (flexible) writer.writeUnsignedVarint(0);     // top-level tagged fields
+}
+
 void handleCreatePartitions(Writer& writer, Broker& broker, Reader& reader,
                             const std::string& username) {
     struct Result {
@@ -2079,6 +2327,15 @@ std::vector<uint8_t> handleRequest(Broker& broker, MQTT::Auth* auth, Session& se
         break;
     case DESCRIBE_TOPIC_PARTITIONS:
         handleDescribeTopicPartitions(writer, broker, reader, session.user);
+        break;
+    case DESCRIBE_ACLS:
+        handleDescribeAcls(writer, broker, reader, header.apiVersion, session.user);
+        break;
+    case CREATE_ACLS:
+        handleCreateAcls(writer, broker, reader, header.apiVersion, session.user);
+        break;
+    case DELETE_ACLS:
+        handleDeleteAcls(writer, broker, reader, header.apiVersion, session.user);
         break;
     case ALTER_CONFIGS:
         handleAlterConfigs(writer, broker, reader, session.user, false);

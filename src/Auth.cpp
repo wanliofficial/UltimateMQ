@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstdlib>
+#include <tuple>
 #include <openssl/evp.h>
 
 namespace MQTT {
@@ -356,12 +357,13 @@ bool Auth::loadAcl(const std::string& path, std::string* error) {
         else if (action == "group-delete") operation = KafkaOperation::GROUP_DELETE;
         else if (action == "txn-id-write") operation = KafkaOperation::TRANSACTIONAL_ID_WRITE;
         else if (action == "txn-id-describe") operation = KafkaOperation::TRANSACTIONAL_ID_DESCRIBE;
-        else if (action == "cluster-admin") {
+        else if (action == "cluster-admin" || action == "cluster-describe") {
             if (resource != "cluster") {
                 if (error) *error = "acl file line " + std::to_string(lineNo) + ": cluster resource must be cluster";
                 return false;
             }
-            operation = KafkaOperation::CLUSTER_ADMIN;
+            operation = action == "cluster-admin" ? KafkaOperation::CLUSTER_ADMIN
+                                                 : KafkaOperation::CLUSTER_DESCRIBE;
         } else {
             if (error) *error = "acl file line " + std::to_string(lineNo) + ": unsupported action " + action;
             return false;
@@ -445,22 +447,272 @@ bool Auth::isForbidden(const std::string& username, const std::string& topic, bo
     return !checkAcl(username, topic, write);
 }
 
+namespace {
+//! Deterministic order for ACL listings, so DescribeAcls pages/serializations
+//! are stable across calls (Kafka itself returns a HashSet in arbitrary order).
+bool aclBindingLess(const Auth::AclBinding& a, const Auth::AclBinding& b) {
+    return std::tie(a.resourceType, a.resourceName, a.patternType, a.principal, a.host,
+                    a.operation, a.permissionType) <
+           std::tie(b.resourceType, b.resourceName, b.patternType, b.principal, b.host,
+                    b.operation, b.permissionType);
+}
+} // namespace
+
 bool Auth::isKafkaForbidden(const std::string& username, const std::string& resource,
                             KafkaOperation operation) const {
-    if (!kafkaAclEnabled_) return false;
-    for (const std::string& key : {username, std::string("*")}) {
-        auto found = kafkaAcl_.find(key);
-        if (found == kafkaAcl_.end()) continue;
-        for (const auto& rule : found->second) {
-            if (rule.second != operation) continue;
-            const std::string& pattern = rule.first;
-            if (pattern == "*" || pattern == resource ||
-                (pattern.back() == '*' && resource.compare(0, pattern.size() - 1, pattern, 0, pattern.size() - 1) == 0)) {
+    // Legacy file rules are evaluated first: an explicit grant is honoured even
+    // after the ACL binding store has been populated.
+    bool fileGranted = false;
+    if (kafkaAclEnabled_) {
+        for (const std::string& key : {username, std::string("*")}) {
+            auto found = kafkaAcl_.find(key);
+            if (found == kafkaAcl_.end()) continue;
+            for (const auto& rule : found->second) {
+                if (rule.second != operation) continue;
+                const std::string& pattern = rule.first;
+                if (pattern == "*" || pattern == resource ||
+                    (pattern.back() == '*' &&
+                     resource.compare(0, pattern.size() - 1, pattern, 0, pattern.size() - 1) == 0)) {
+                    fileGranted = true;
+                    break;
+                }
+            }
+            if (fileGranted) break;
+        }
+    }
+    if (fileGranted) return false;
+
+    // Kafka ACL bindings use their own resource types and operation codes.
+    int8_t resourceType = RESOURCE_UNKNOWN;
+    std::string resourceName = resource;
+    int8_t operationCode = ACL_OPERATION_UNKNOWN;
+    switch (operation) {
+    case KafkaOperation::GROUP_READ:
+    case KafkaOperation::GROUP_WRITE:
+        // Kafka gates group membership and offset commits on the group READ
+        // permission; there is no distinct group WRITE operation.
+        resourceType = RESOURCE_GROUP;
+        operationCode = ACL_READ;
+        break;
+    case KafkaOperation::GROUP_DESCRIBE:
+        resourceType = RESOURCE_GROUP;
+        operationCode = ACL_DESCRIBE;
+        break;
+    case KafkaOperation::GROUP_DELETE:
+        resourceType = RESOURCE_GROUP;
+        operationCode = ACL_DELETE;
+        break;
+    case KafkaOperation::TRANSACTIONAL_ID_WRITE:
+        resourceType = RESOURCE_TRANSACTIONAL_ID;
+        operationCode = ACL_WRITE;
+        break;
+    case KafkaOperation::TRANSACTIONAL_ID_DESCRIBE:
+        resourceType = RESOURCE_TRANSACTIONAL_ID;
+        operationCode = ACL_DESCRIBE;
+        break;
+    case KafkaOperation::CLUSTER_ADMIN:
+    case KafkaOperation::CLUSTER_DESCRIBE:
+        // Kafka names the cluster resource "kafka-cluster"; the legacy file
+        // rules above keep using the shorter "cluster".
+        resourceType = RESOURCE_CLUSTER;
+        resourceName = "kafka-cluster";
+        operationCode = operation == KafkaOperation::CLUSTER_ADMIN ? ACL_ALTER : ACL_DESCRIBE;
+        break;
+    }
+    switch (evaluateAclBindings(username, resourceType, resourceName, operationCode)) {
+    case AclDecision::Allowed:
+        return false;
+    case AclDecision::Forbidden:
+        return true;
+    case AclDecision::NoOpinion:
+        break;
+    }
+    // No binding mentions this resource, so fall back to the legacy file gate.
+    return kafkaAclEnabled_;
+}
+
+bool Auth::isKafkaTopicForbidden(const std::string& username, const std::string& topic,
+                                 bool write) const {
+    if (isForbidden(username, topic, write)) return true;
+    return evaluateAclBindings(username, RESOURCE_TOPIC, topic, write ? ACL_WRITE : ACL_READ) ==
+           AclDecision::Forbidden;
+}
+
+bool Auth::AclBinding::operator==(const AclBinding& other) const {
+    return resourceType == other.resourceType && resourceName == other.resourceName &&
+           patternType == other.patternType && principal == other.principal &&
+           host == other.host && operation == other.operation &&
+           permissionType == other.permissionType;
+}
+
+bool Auth::bindingNameMatches(int8_t patternType, const std::string& pattern,
+                              const std::string& name) {
+    if (patternType == PATTERN_PREFIXED) {
+        return name.size() >= pattern.size() && name.compare(0, pattern.size(), pattern) == 0;
+    }
+    return name == pattern;
+}
+
+bool Auth::bindingPrincipalMatches(const std::string& principal, const std::string& username) {
+    if (principal == "*" || principal == "User:*") return true;
+    return principal == "User:" + username;
+}
+
+//! Kafka's ResourcePatternFilter.matches (clients: ResourcePatternFilter.java).
+//! A null (empty) filter field is a wildcard; MATCH resolves the filter name
+//! against the binding's own pattern type, so it finds both a literal binding
+//! and a prefixed binding that covers the name.
+bool Auth::filterMatchesBinding(const AclFilter& filter, const AclBinding& binding) {
+    if (filter.resourceType != RESOURCE_ANY && filter.resourceType != binding.resourceType) {
+        return false;
+    }
+    if (filter.patternType != PATTERN_ANY && filter.patternType != PATTERN_MATCH &&
+        filter.patternType != binding.patternType) {
+        return false;
+    }
+    if (!filter.resourceName.empty()) {
+        if (filter.patternType == PATTERN_ANY || filter.patternType == binding.patternType) {
+            if (filter.resourceName != binding.resourceName) return false;
+        } else {
+            switch (binding.patternType) {
+            case PATTERN_LITERAL:
+                if (filter.resourceName != binding.resourceName && binding.resourceName != "*") {
+                    return false;
+                }
+                break;
+            case PATTERN_PREFIXED:
+                if (!bindingNameMatches(PATTERN_PREFIXED, binding.resourceName,
+                                        filter.resourceName)) {
+                    return false;
+                }
+                break;
+            default:
                 return false;
             }
         }
     }
+    if (!filter.principal.empty() && filter.principal != binding.principal) return false;
+    if (!filter.host.empty() && filter.host != binding.host) return false;
+    if (filter.operation != ACL_ANY && filter.operation != binding.operation) return false;
+    if (filter.permissionType != PERMISSION_ANY && filter.permissionType != binding.permissionType) {
+        return false;
+    }
     return true;
+}
+
+Auth::AclDecision Auth::evaluateAclBindings(const std::string& username, int8_t resourceType,
+                                            const std::string& resourceName,
+                                            int8_t operation) const {
+    std::lock_guard<std::mutex> lock(aclMutex_);
+    if (aclBindings_.empty()) return AclDecision::NoOpinion;
+    bool resourceSeen = false;
+    bool allowed = false;
+    bool denied = false;
+    for (const AclBinding& binding : aclBindings_) {
+        if (binding.resourceType != resourceType) continue;
+        if (!bindingNameMatches(binding.patternType, binding.resourceName, resourceName)) continue;
+        resourceSeen = true;
+        if (!bindingPrincipalMatches(binding.principal, username)) continue;
+        // Host-specific rules never match: the broker does not thread the peer
+        // address into authorization, so only the "*" wildcard is effective.
+        if (binding.host != "*") continue;
+        if (binding.operation != ACL_ALL && binding.operation != operation) continue;
+        if (binding.permissionType == PERMISSION_DENY) {
+            denied = true;
+        } else if (binding.permissionType == PERMISSION_ALLOW) {
+            allowed = true;
+        }
+    }
+    if (!resourceSeen) return AclDecision::NoOpinion;
+    // Kafka's rule: an explicit DENY always wins over an ALLOW.
+    if (denied) return AclDecision::Forbidden;
+    if (allowed) return AclDecision::Allowed;
+    return AclDecision::Forbidden;
+}
+
+std::string Auth::validateAclBinding(const AclBinding& binding) {
+    switch (binding.resourceType) {
+    case RESOURCE_TOPIC:
+    case RESOURCE_GROUP:
+    case RESOURCE_CLUSTER:
+    case RESOURCE_TRANSACTIONAL_ID:
+    case RESOURCE_DELEGATION_TOKEN:
+    case RESOURCE_USER:
+        break;
+    default:
+        return "Invalid resource type " + std::to_string(binding.resourceType);
+    }
+    if (binding.resourceName.empty()) return "Invalid empty resource name";
+    if (binding.resourceType == RESOURCE_CLUSTER && binding.resourceName != "kafka-cluster") {
+        return "The only valid name for the CLUSTER resource is kafka-cluster";
+    }
+    if (binding.patternType != PATTERN_LITERAL && binding.patternType != PATTERN_PREFIXED) {
+        return "Invalid pattern type " + std::to_string(binding.patternType);
+    }
+    if (binding.principal.empty()) return "Invalid empty principal";
+    if (binding.host.empty()) return "Invalid empty host";
+    if (binding.operation == ACL_OPERATION_UNKNOWN || binding.operation == ACL_ANY ||
+        binding.operation > ACL_DESCRIBE_TOKENS) {
+        return "Invalid operation " + std::to_string(binding.operation);
+    }
+    if (binding.permissionType != PERMISSION_DENY && binding.permissionType != PERMISSION_ALLOW) {
+        return "Invalid permission type " + std::to_string(binding.permissionType);
+    }
+    return {};
+}
+
+std::vector<Auth::AclBinding> Auth::describeAcls(const AclFilter& filter) const {
+    std::lock_guard<std::mutex> lock(aclMutex_);
+    std::vector<AclBinding> result;
+    for (const AclBinding& binding : aclBindings_) {
+        if (filterMatchesBinding(filter, binding)) result.push_back(binding);
+    }
+    std::sort(result.begin(), result.end(), aclBindingLess);
+    return result;
+}
+
+bool Auth::createAcls(const std::vector<AclBinding>& bindings) {
+    std::lock_guard<std::mutex> lock(aclMutex_);
+    bool changed = false;
+    for (const AclBinding& binding : bindings) {
+        const bool exists = std::find(aclBindings_.begin(), aclBindings_.end(), binding) !=
+                            aclBindings_.end();
+        if (!exists) {
+            aclBindings_.push_back(binding);
+            changed = true;
+        }
+    }
+    return changed;
+}
+
+std::vector<Auth::AclDeleteResult> Auth::deleteAcls(const std::vector<AclFilter>& filters) {
+    std::lock_guard<std::mutex> lock(aclMutex_);
+    std::vector<AclDeleteResult> results;
+    results.reserve(filters.size());
+    for (const AclFilter& filter : filters) {
+        AclDeleteResult result;
+        aclBindings_.erase(
+            std::remove_if(aclBindings_.begin(), aclBindings_.end(),
+                           [&](const AclBinding& binding) {
+                               if (!filterMatchesBinding(filter, binding)) return false;
+                               result.matched.push_back(binding);
+                               return true;
+                           }),
+            aclBindings_.end());
+        std::sort(result.matched.begin(), result.matched.end(), aclBindingLess);
+        results.push_back(std::move(result));
+    }
+    return results;
+}
+
+std::vector<Auth::AclBinding> Auth::aclBindings() const {
+    std::lock_guard<std::mutex> lock(aclMutex_);
+    return aclBindings_;
+}
+
+void Auth::setAclBindings(std::vector<AclBinding> bindings) {
+    std::lock_guard<std::mutex> lock(aclMutex_);
+    aclBindings_ = std::move(bindings);
 }
 
 bool Auth::isForbiddenSubscribe(const std::string& username, const std::string& filter) const {
