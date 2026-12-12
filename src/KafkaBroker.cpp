@@ -1451,6 +1451,52 @@ std::vector<GroupDescription> Broker::describeGroups(const std::vector<std::stri
     return result;
 }
 
+std::map<std::string, int16_t> Broker::deleteGroups(const std::vector<std::string>& requested,
+                                                    const std::string& username) {
+    std::lock_guard<std::mutex> lock(mutex);
+    expireGroupsLocked();
+    std::map<std::string, int16_t> result;
+    for (const std::string& name : requested) {
+        if (result.count(name) != 0) continue;
+        if (name.empty()) {
+            result[name] = Error::INVALID_GROUP_ID;
+            continue;
+        }
+        if (auth && auth->isKafkaForbidden(username, name,
+                                           MQTT::Auth::KafkaOperation::GROUP_DELETE)) {
+            result[name] = Error::GROUP_AUTHORIZATION_FAILED;
+            continue;
+        }
+        auto found = groups.find(name);
+        if (found == groups.end()) {
+            result[name] = Error::GROUP_ID_NOT_FOUND;
+            continue;
+        }
+        // Kafka refuses to delete a group that still has live members: the
+        // coordinator expects them to leave (or to be expired) first. A group
+        // left behind by offset commits alone is empty and therefore deletable.
+        if (!found->second.members.empty()) {
+            result[name] = Error::NON_EMPTY_GROUP;
+            continue;
+        }
+        groups.erase(found);
+        // Offsets staged by an open transaction belong to the group that is
+        // being removed; dropping them keeps EndTxn from resurrecting it (it
+        // rejects commits for unknown groups).
+        for (auto& producerEntry : producerStates) {
+            ProducerState& producer = producerEntry.second;
+            producer.pendingGroups.erase(name);
+            for (auto it = producer.pendingOffsets.begin(); it != producer.pendingOffsets.end();) {
+                if (std::get<0>(it->first) == name) it = producer.pendingOffsets.erase(it);
+                else ++it;
+            }
+        }
+        dirty = true;
+        result[name] = Error::NONE;
+    }
+    return result;
+}
+
 bool Broker::flush() {
     std::lock_guard<std::mutex> lock(mutex);
     return flushLocked(true);
