@@ -751,4 +751,32 @@ TEST(KafkaBrokerTest, LeaderEpochCacheSurvivesRestart) {
     std::filesystem::remove_all(path + ".d");
 }
 
+TEST(KafkaBrokerTest, DescribeLogDirsReportsPartitionSizes) {
+    Broker broker;
+    broker.createTopic("logs", 2, 1, {}, {});
+    std::vector<ProducedRecord> records;
+    records.push_back({std::nullopt, std::vector<uint8_t>{'v'}, 1000, {}});
+    ASSERT_EQ(broker.produce("logs", 0, records, 1, {}).error, Error::NONE);
+
+    const auto all = broker.logDirInfo({}, true, {});
+    ASSERT_EQ(all.size(), 2U);
+    int64_t filled = -1;
+    int64_t empty = -1;
+    for (const auto& entry : all) {
+        EXPECT_EQ(entry.offsetLag, 0);
+        EXPECT_GE(entry.size, 0);
+        if (entry.partition == 0) filled = entry.size;
+        if (entry.partition == 1) empty = entry.size;
+    }
+    EXPECT_GT(filled, 0);
+    EXPECT_GE(filled, empty);
+    EXPECT_FALSE(broker.logDirectory().empty());
+
+    const auto only = broker.logDirInfo({{"logs", {1}}}, false, {});
+    ASSERT_EQ(only.size(), 1U);
+    EXPECT_EQ(only[0].partition, 1);
+    EXPECT_TRUE(broker.logDirInfo({{"logs", {9}}}, false, {}).empty());
+    EXPECT_TRUE(broker.logDirInfo({{"missing", {}}}, false, {}).empty());
+}
+
 } // namespace Kafka

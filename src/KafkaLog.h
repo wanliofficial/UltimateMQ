@@ -118,6 +118,10 @@ public:
     int64_t logStartOffset() const { return logStartOffset_; }
     void setLogStartOffset(int64_t offset) { logStartOffset_ = offset; }
     int64_t bytes() const { return bytes_; }
+    //! Bytes occupied on disk by the whole partition: every segment's data,
+    //! offset index and time index. This is what DescribeLogDirs reports as
+    //! `partition_size` (Kafka's `LogSegment.size` includes the indexes too).
+    int64_t diskBytes() const;
     bool isOpen() const { return !path_.empty(); }
 
     // Removes the whole partition (topic deletion).

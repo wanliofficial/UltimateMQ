@@ -1781,6 +1781,54 @@ EpochEndOffset Broker::lastOffsetForLeaderEpoch(const std::string& topicName, in
     }
 }
 
+std::string Broker::logDirectory() const {
+    return logRoot();
+}
+
+std::vector<LogDirPartitionInfo> Broker::logDirInfo(
+    const std::map<std::string, std::vector<int32_t>>& requested, bool allTopics,
+    const std::string& username) const {
+    std::lock_guard<std::mutex> lock(mutex);
+    std::vector<LogDirPartitionInfo> result;
+    auto addPartition = [&](const std::string& topicName, int32_t partitionID,
+                            const Partition& partition) {
+        if (auth && auth->isForbidden(username, topicName, false)) return;
+        LogDirPartitionInfo info;
+        info.topic = topicName;
+        info.partition = partitionID;
+        info.size = partition.log.diskBytes();
+        // The high watermark is the log end offset on a single replica, so a
+        // follower has nothing to catch up on.
+        info.offsetLag = 0;
+        result.push_back(std::move(info));
+    };
+    if (allTopics) {
+        for (const auto& topicEntry : topicMap) {
+            for (const auto& partitionEntry : topicEntry.second.partitions) {
+                addPartition(topicEntry.first, partitionEntry.first, partitionEntry.second);
+            }
+        }
+        return result;
+    }
+    for (const auto& request : requested) {
+        auto found = topicMap.find(request.first);
+        if (found == topicMap.end()) continue;
+        if (request.second.empty()) {
+            for (const auto& partitionEntry : found->second.partitions) {
+                addPartition(request.first, partitionEntry.first, partitionEntry.second);
+            }
+        } else {
+            for (int32_t partitionID : request.second) {
+                auto partition = found->second.partitions.find(partitionID);
+                if (partition != found->second.partitions.end()) {
+                    addPartition(request.first, partitionID, partition->second);
+                }
+            }
+        }
+    }
+    return result;
+}
+
 namespace {
 
 std::string parentDirectory(const std::string& path) {
