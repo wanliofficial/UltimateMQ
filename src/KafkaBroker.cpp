@@ -19,6 +19,7 @@ namespace {
 
 constexpr int32_t STATE_MAGIC = 0x4B464D34;      // v1: metadata + inline records
 constexpr int32_t STATE_MAGIC_V2 = 0x4B464D35;   // v2: metadata only, records live in the log
+constexpr int32_t STATE_MAGIC_V3 = 0x4B464D37;   // v3: per-partition leader epoch cache
 constexpr int32_t OFFSET_CHECKPOINT_MAGIC = 0x4B464D36; // v1: per-partition offsets, written in place
 constexpr size_t MAX_TOPICS = 10000;
 constexpr size_t MAX_PARTITIONS = 10000;
@@ -371,7 +372,16 @@ std::vector<PartitionMetadata> Broker::partitions(const std::string& topic) cons
     auto found = topicMap.find(topic);
     if (found == topicMap.end()) return result;
     for (const auto& entry : found->second.partitions) {
-        result.push_back({topic, entry.first, id, {id}, {id}, Error::NONE});
+        PartitionMetadata metadata;
+        metadata.topic = topic;
+        metadata.partition = entry.first;
+        metadata.leader = id;
+        metadata.replicas = {id};
+        metadata.isr = {id};
+        metadata.error = Error::NONE;
+        metadata.leaderEpoch = entry.second.leaderEpoch;
+        // offlineReplicas stays empty: the sole replica is this broker.
+        result.push_back(std::move(metadata));
     }
     return result;
 }
@@ -991,13 +1001,16 @@ OffsetResult Broker::listOffsets(const std::string& topicName, int32_t partition
     try {
         Topic& topic = requireTopic(topicName, username, false);
         auto found = topic.partitions.find(partitionID);
-        if (found == topic.partitions.end()) return {-1, -1, Error::UNKNOWN_TOPIC_OR_PARTITION};
+        if (found == topic.partitions.end()) {
+            return {-1, -1, Error::UNKNOWN_TOPIC_OR_PARTITION, -1};
+        }
         Partition& partition = found->second;
+        const int32_t epoch = partition.leaderEpoch;
         const int64_t logStart = partition.log.logStartOffset();
         const int64_t next = partition.log.nextOffset();
         const int64_t endOffset = readCommitted ? lastStableOffsetLocked(topic, partition) : next;
-        if (timestamp == -2) return {logStart, -1, Error::NONE};
-        if (timestamp == -1) return {endOffset, partition.timestamp, Error::NONE};
+        if (timestamp == -2) return {logStart, -1, Error::NONE, epoch};
+        if (timestamp == -1) return {endOffset, partition.timestamp, Error::NONE, epoch};
         if (timestamp == -3) {
             // MAX_TIMESTAMP: the offset/timestamp of the record carrying the
             // largest timestamp, not merely the log end offset.
@@ -1006,9 +1019,9 @@ OffsetResult Broker::listOffsets(const std::string& topicName, int32_t partition
             std::string maxError;
             if (partition.log.maxTimestampRecord(endOffset, maxOffset, maxTimestamp, &maxError)
                 == PartitionLog::Status::OK && maxOffset >= 0) {
-                return {maxOffset, maxTimestamp, Error::NONE};
+                return {maxOffset, maxTimestamp, Error::NONE, epoch};
             }
-            return {endOffset, -1, Error::NONE};
+            return {endOffset, -1, Error::NONE, epoch};
         }
         int64_t foundOffset = -1;
         std::string error;
@@ -1016,17 +1029,17 @@ OffsetResult Broker::listOffsets(const std::string& topicName, int32_t partition
         if (foundOffset < 0 || foundOffset >= endOffset) {
             // No record at or after the requested timestamp: Kafka returns -1/-1
             // so offsets_for_times reports None instead of clamping to the end.
-            return {-1, -1, Error::NONE};
+            return {-1, -1, Error::NONE, epoch};
         }
         std::vector<Record> batch;
         if (partition.log.read(foundOffset, foundOffset + 1, 1 << 20, batch, &error) ==
                 PartitionLog::Status::OK &&
             !batch.empty()) {
-            return {batch.front().offset, batch.front().timestamp, Error::NONE};
+            return {batch.front().offset, batch.front().timestamp, Error::NONE, epoch};
         }
-        return {-1, -1, Error::NONE};
+        return {-1, -1, Error::NONE, epoch};
     } catch (const BrokerError& error) {
-        return {-1, -1, error.code};
+        return {-1, -1, error.code, -1};
     }
 }
 
@@ -1052,10 +1065,17 @@ OffsetResult Broker::deleteRecords(const std::string& topicName, int32_t partiti
                    partition.abortedTransactions.front().firstOffset < target) {
                 partition.abortedTransactions.erase(partition.abortedTransactions.begin());
             }
+            // Epochs that end at or before the new log start can no longer be
+            // asked about; keep the newest one so a lookup of a trimmed epoch
+            // answers with the current log start rather than a deleted offset.
+            while (partition.epochStarts.size() > 1 &&
+                   std::next(partition.epochStarts.begin())->second <= target) {
+                partition.epochStarts.erase(partition.epochStarts.begin());
+            }
             dirty = true;
             flushLocked();
         }
-        return {partition.log.logStartOffset(), -1, Error::NONE};
+        return {partition.log.logStartOffset(), -1, Error::NONE, partition.leaderEpoch};
     } catch (const BrokerError& error) {
         return {-1, -1, error.code};
     }
@@ -1715,6 +1735,52 @@ void Broker::removeTopicLogs(Topic& topic) {
     for (auto& entry : topic.partitions) entry.second.log.removeAll(nullptr);
 }
 
+EpochEndOffset Broker::lastOffsetForLeaderEpoch(const std::string& topicName, int32_t partitionID,
+                                                int32_t currentLeaderEpoch, int32_t leaderEpoch,
+                                                const std::string& username) {
+    std::lock_guard<std::mutex> lock(mutex);
+    expireTransactionsLocked();
+    try {
+        Topic& topic = requireTopic(topicName, username, false);
+        auto found = topic.partitions.find(partitionID);
+        if (found == topic.partitions.end()) {
+            return {Error::UNKNOWN_TOPIC_OR_PARTITION, -1, -1};
+        }
+        Partition& partition = found->second;
+        // KIP-320 fencing compares the caller's idea of the current epoch with
+        // ours before the cache is consulted: newer means the caller is ahead of
+        // this broker, older means the caller is stale.
+        if (currentLeaderEpoch >= 0) {
+            if (currentLeaderEpoch > partition.leaderEpoch) {
+                return {Error::UNKNOWN_LEADER_EPOCH, -1, -1};
+            }
+            if (currentLeaderEpoch < partition.leaderEpoch) {
+                return {Error::FENCED_LEADER_EPOCH, -1, -1};
+            }
+        }
+        const int64_t logEnd = partition.log.nextOffset();
+        if (leaderEpoch > partition.leaderEpoch) {
+            // The requested epoch is newer than anything this broker has seen:
+            // undefined offset, but not an error (the client retries after
+            // refreshing metadata).
+            return {Error::NONE, leaderEpoch, -1};
+        }
+        if (leaderEpoch == partition.leaderEpoch) {
+            return {Error::NONE, leaderEpoch, logEnd};
+        }
+        // An older epoch ends where the next recorded epoch begins. If the
+        // requested epoch predates every cached entry, the first cached start
+        // offset is the closest answer Kafka gives.
+        auto next = partition.epochStarts.upper_bound(leaderEpoch);
+        if (next == partition.epochStarts.end()) {
+            return {Error::NONE, leaderEpoch, logEnd};
+        }
+        return {Error::NONE, leaderEpoch, next->second};
+    } catch (const BrokerError& error) {
+        return {error.code, -1, -1};
+    }
+}
+
 namespace {
 
 std::string parentDirectory(const std::string& path) {
@@ -1749,6 +1815,12 @@ uint32_t Broker::stateFingerprint() const {
             for (const AbortedTransaction& aborted : partitionEntry.second.abortedTransactions) {
                 body.writeInt64(aborted.producerID);
                 body.writeInt64(aborted.firstOffset);
+            }
+            body.writeInt32(partitionEntry.second.leaderEpoch);
+            body.writeArrayLength(partitionEntry.second.epochStarts.size());
+            for (const auto& epoch : partitionEntry.second.epochStarts) {
+                body.writeInt32(epoch.first);
+                body.writeInt64(epoch.second);
             }
         }
     }
@@ -1915,6 +1987,12 @@ bool Broker::writeSnapshot(const std::string& path) const {
                 body.writeInt64(aborted.producerID);
                 body.writeInt64(aborted.firstOffset);
             }
+            body.writeInt32(partition.leaderEpoch);
+            body.writeArrayLength(partition.epochStarts.size());
+            for (const auto& epoch : partition.epochStarts) {
+                body.writeInt32(epoch.first);
+                body.writeInt64(epoch.second);
+            }
         }
     }
     size_t offsetCount = 0;
@@ -1980,7 +2058,7 @@ bool Broker::writeSnapshot(const std::string& path) const {
     body.writeInt64(nextProducerID);
     const std::vector<uint8_t> payload = body.finish();
     Writer output;
-    output.writeInt32(STATE_MAGIC_V2);
+    output.writeInt32(STATE_MAGIC_V3);
     output.writeInt32(static_cast<int32_t>(crc32c(payload)));
     output.writeRaw(payload);
     const std::vector<uint8_t> bytes = output.finish();
@@ -2080,7 +2158,8 @@ bool Broker::load() {
         Reader reader(std::move(bytes));
         const int32_t magic = reader.readInt32();
         legacy = magic == STATE_MAGIC;
-        if (!legacy && magic != STATE_MAGIC_V2) return false;
+        const bool epochSnapshot = magic == STATE_MAGIC_V3;
+        if (!legacy && magic != STATE_MAGIC_V2 && !epochSnapshot) return false;
         const uint32_t checksum = static_cast<uint32_t>(reader.readInt32());
         std::vector<uint8_t> payload = reader.readRaw(reader.remaining());
         if (crc32c(payload) != checksum) return false;
@@ -2135,6 +2214,21 @@ bool Broker::load() {
                     if (aborted.producerID < 0 || aborted.firstOffset < loaded.logStart ||
                         aborted.firstOffset >= loaded.next) return false;
                     partition.abortedTransactions.push_back(aborted);
+                }
+                if (epochSnapshot) {
+                    partition.leaderEpoch = body.readInt32();
+                    const int32_t epochCount = body.readArrayLength();
+                    if (partition.leaderEpoch < 0 || epochCount < 1 || epochCount > 100000) return false;
+                    partition.epochStarts.clear();
+                    for (int32_t i = 0; i < epochCount; ++i) {
+                        const int32_t epoch = body.readInt32();
+                        const int64_t start = body.readInt64();
+                        if (epoch < 0 || epoch > partition.leaderEpoch || start < 0 ||
+                            !partition.epochStarts.emplace(epoch, start).second) return false;
+                    }
+                    // The live epoch must be present: the newest entry is what
+                    // resolves to the log end offset.
+                    if (partition.epochStarts.count(partition.leaderEpoch) == 0) return false;
                 }
                 loadedPartitions[{topic.name, partitionID}] = std::move(loaded);
                 topic.partitions.emplace(partitionID, std::move(partition));
