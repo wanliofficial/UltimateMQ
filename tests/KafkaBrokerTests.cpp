@@ -693,4 +693,62 @@ TEST(KafkaBrokerTest, EmptyOffsetFetchChecksTopicACL) {
     std::remove(aclPath.c_str());
 }
 
+TEST(KafkaBrokerTest, OffsetForLeaderEpochReportsLogEndAndFences) {
+    Broker broker;
+    broker.createTopic("events", 2, 1, {}, {});
+    std::vector<ProducedRecord> records;
+    for (int i = 0; i < 3; ++i) {
+        records.push_back({std::nullopt, std::vector<uint8_t>{'v'}, 1000 + i, {}});
+    }
+    ASSERT_EQ(broker.produce("events", 0, records, 1, {}).error, Error::NONE);
+
+    // Epoch 0 is the live epoch: its end offset is the log end offset.
+    const EpochEndOffset current = broker.lastOffsetForLeaderEpoch("events", 0, 0, 0, {});
+    EXPECT_EQ(current.error, Error::NONE);
+    EXPECT_EQ(current.leaderEpoch, 0);
+    EXPECT_EQ(current.endOffset, 3);
+
+    // -1 skips the fence, as legacy clients send.
+    EXPECT_EQ(broker.lastOffsetForLeaderEpoch("events", 0, -1, 0, {}).endOffset, 3);
+
+    // A caller whose current epoch is ahead of this broker is unknown to us;
+    // an epoch newer than any recorded one is undefined, not an error.
+    EXPECT_EQ(broker.lastOffsetForLeaderEpoch("events", 0, 1, 0, {}).error,
+              Error::UNKNOWN_LEADER_EPOCH);
+    const EpochEndOffset future = broker.lastOffsetForLeaderEpoch("events", 0, 0, 5, {});
+    EXPECT_EQ(future.error, Error::NONE);
+    EXPECT_EQ(future.endOffset, -1);
+
+    EXPECT_EQ(broker.lastOffsetForLeaderEpoch("missing", 0, 0, 0, {}).error,
+              Error::UNKNOWN_TOPIC_OR_PARTITION);
+    EXPECT_EQ(broker.lastOffsetForLeaderEpoch("events", 9, 0, 0, {}).error,
+              Error::UNKNOWN_TOPIC_OR_PARTITION);
+}
+
+TEST(KafkaBrokerTest, LeaderEpochCacheSurvivesRestart) {
+    const std::string path = temporaryStatePath() + ".epoch";
+    std::filesystem::remove(path);
+    std::filesystem::remove(path + ".offset");
+    std::filesystem::remove_all(path + ".d");
+    {
+        Broker writer(nullptr, 1, path);
+        writer.createTopic("events", 1, 1, {}, {});
+        std::vector<ProducedRecord> records;
+        records.push_back({std::nullopt, std::vector<uint8_t>{'v'}, 1000, {}});
+        ASSERT_EQ(writer.produce("events", 0, records, 1, {}).error, Error::NONE);
+        ASSERT_TRUE(writer.flush());
+    }
+    {
+        Broker reader(nullptr, 1, path);
+        ASSERT_TRUE(reader.load());
+        const EpochEndOffset result = reader.lastOffsetForLeaderEpoch("events", 0, 0, 0, {});
+        EXPECT_EQ(result.error, Error::NONE);
+        EXPECT_EQ(result.leaderEpoch, 0);
+        EXPECT_EQ(result.endOffset, 1);
+    }
+    std::filesystem::remove(path);
+    std::filesystem::remove(path + ".offset");
+    std::filesystem::remove_all(path + ".d");
+}
+
 } // namespace Kafka

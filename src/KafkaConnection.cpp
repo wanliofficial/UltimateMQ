@@ -42,6 +42,7 @@ constexpr int16_t CREATE_TOPICS = 19;
 constexpr int16_t DELETE_TOPICS = 20;
 constexpr int16_t DELETE_RECORDS = 21;
 constexpr int16_t INIT_PRODUCER_ID = 22;
+constexpr int16_t OFFSET_FOR_LEADER_EPOCH = 23;
 constexpr int16_t ADD_PARTITIONS_TO_TXN = 24;
 constexpr int16_t ADD_OFFSETS_TO_TXN = 25;
 constexpr int16_t END_TXN = 26;
@@ -71,7 +72,8 @@ void skipTags(Reader& reader, const char* location) {
 const std::vector<APIRange>& apiRanges() {
     static const std::vector<APIRange> ranges = {
         {PRODUCE, 0, 3},          {FETCH, 0, 4},
-        {METADATA, 0, 4},         {LIST_OFFSETS, 0, 2},
+        {METADATA, 0, 7},         {LIST_OFFSETS, 0, 4},
+        {OFFSET_FOR_LEADER_EPOCH, 0, 3},
         {OFFSET_COMMIT, 0, 2},    {OFFSET_FETCH, 0, 1},
         {FIND_COORDINATOR, 0, 1}, {JOIN_GROUP, 0, 1},
         {HEARTBEAT, 0, 0},        {LEAVE_GROUP, 0, 0},
@@ -162,10 +164,17 @@ void writeMetadata(Writer& writer, Broker& broker, Reader& reader,
             writer.writeInt16(partition.error);
             writer.writeInt32(partition.partition);
             writer.writeInt32(partition.leader);
+            // v7 (KIP-320) puts the leader epoch before the replica lists.
+            if (version >= 7) writer.writeInt32(partition.leaderEpoch);
             writer.writeArrayLength(partition.replicas.size());
             for (int32_t replica : partition.replicas) writer.writeInt32(replica);
             writer.writeArrayLength(partition.isr.size());
             for (int32_t replica : partition.isr) writer.writeInt32(replica);
+            // v5 adds the offline replicas; this broker is the sole replica.
+            if (version >= 5) {
+                writer.writeArrayLength(partition.offlineReplicas.size());
+                for (int32_t replica : partition.offlineReplicas) writer.writeInt32(replica);
+            }
         }
     }
 }
@@ -364,6 +373,8 @@ void handleListOffsets(Writer& writer, Broker& broker, Reader& reader,
         const int32_t partitionCount = reader.readArrayLength();
         for (int32_t partitionIndex = 0; partitionIndex < partitionCount; ++partitionIndex) {
             const int32_t partition = reader.readInt32();
+            // v4 adds the caller's view of the leader epoch for fencing.
+            if (version >= 4) (void)reader.readInt32();
             const int64_t timestamp = reader.readInt64();
             if (version == 0) (void)reader.readInt32();
             topic.partitions.push_back({partition, broker.listOffsets(topic.topic, partition,
@@ -386,10 +397,53 @@ void handleListOffsets(Writer& writer, Broker& broker, Reader& reader,
             } else if (partition.second.error == Error::NONE) {
                 writer.writeInt64(partition.second.timestamp);
                 writer.writeInt64(partition.second.offset);
+                // v4 (KIP-320) reports the epoch the offset belongs to.
+                if (version >= 4) writer.writeInt32(partition.second.leaderEpoch);
             } else {
                 writer.writeInt64(-1);
                 writer.writeInt64(-1);
+                if (version >= 4) writer.writeInt32(-1);
             }
+        }
+    }
+}
+
+void handleOffsetForLeaderEpoch(Writer& writer, Broker& broker, Reader& reader,
+                                int16_t version, const std::string& username) {
+    // v3 adds replica_id; a consumer sends -1, a follower its broker id (this
+    // broker is never a follower, so the value is only read to keep the frame
+    // aligned).
+    if (version >= 3) (void)reader.readInt32();
+    struct TopicEpochs {
+        std::string topic;
+        std::vector<std::pair<int32_t, EpochEndOffset>> partitions;
+    };
+    std::vector<TopicEpochs> topics;
+    const int32_t topicCount = reader.readArrayLength();
+    for (int32_t topicIndex = 0; topicIndex < topicCount; ++topicIndex) {
+        TopicEpochs topic;
+        topic.topic = reader.readString();
+        const int32_t partitionCount = reader.readArrayLength();
+        for (int32_t partitionIndex = 0; partitionIndex < partitionCount; ++partitionIndex) {
+            const int32_t partition = reader.readInt32();
+            // v2 adds the current leader epoch used for fencing.
+            const int32_t currentLeaderEpoch = version >= 2 ? reader.readInt32() : -1;
+            const int32_t leaderEpoch = reader.readInt32();
+            topic.partitions.push_back({partition, broker.lastOffsetForLeaderEpoch(
+                topic.topic, partition, currentLeaderEpoch, leaderEpoch, username)});
+        }
+        topics.push_back(std::move(topic));
+    }
+    if (version >= 2) writer.writeInt32(0);
+    writer.writeArrayLength(topics.size());
+    for (const TopicEpochs& topic : topics) {
+        writer.writeString(topic.topic);
+        writer.writeArrayLength(topic.partitions.size());
+        for (const auto& entry : topic.partitions) {
+            writer.writeInt16(entry.second.error);
+            writer.writeInt32(entry.first);
+            if (version >= 1) writer.writeInt32(entry.second.leaderEpoch);
+            writer.writeInt64(entry.second.endOffset);
         }
     }
 }
@@ -1413,6 +1467,9 @@ std::vector<uint8_t> handleRequest(Broker& broker, MQTT::Auth* auth, Session& se
         break;
     case LIST_OFFSETS:
         handleListOffsets(writer, broker, reader, header.apiVersion, session.user);
+        break;
+    case OFFSET_FOR_LEADER_EPOCH:
+        handleOffsetForLeaderEpoch(writer, broker, reader, header.apiVersion, session.user);
         break;
     case OFFSET_COMMIT:
         handleOffsetCommit(writer, broker, reader, header.apiVersion, session.user);

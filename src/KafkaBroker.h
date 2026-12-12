@@ -40,6 +40,12 @@ struct PartitionMetadata {
     std::vector<int32_t> replicas;
     std::vector<int32_t> isr;
     int16_t error = 0;
+    //! Leader epoch, surfaced by Metadata v7+ (KIP-320). Single-broker
+    //! partitions start at epoch 0 and only move if leadership moves.
+    int32_t leaderEpoch = 0;
+    //! Replicas that are currently offline (Metadata v5+). Always empty here:
+    //! the only replica is this broker.
+    std::vector<int32_t> offlineReplicas;
 };
 
 struct ProducedRecord {
@@ -76,6 +82,17 @@ struct OffsetResult {
     int64_t offset = -1;
     int64_t timestamp = -1;
     int16_t error = 0;
+    //! Leader epoch the offset belongs to (ListOffsets v4+). -1 when unset.
+    int32_t leaderEpoch = -1;
+};
+
+//! Answer to OffsetForLeaderEpoch (API 23): the end offset of a leader epoch,
+//! i.e. the first offset of the next epoch (or the log end offset for the
+//! current epoch).
+struct EpochEndOffset {
+    int16_t error = 0;
+    int32_t leaderEpoch = -1;
+    int64_t endOffset = -1;
 };
 
 struct GroupMember {
@@ -145,6 +162,12 @@ public:
     OffsetResult listOffsets(const std::string& topic, int32_t partition,
                              int64_t timestamp, const std::string& username,
                              bool readCommitted = false);
+    //! KIP-320 offset validation: the end offset of \p leaderEpoch. A
+    //! \p currentLeaderEpoch newer than ours is UNKNOWN_LEADER_EPOCH, older is
+    //! FENCED_LEADER_EPOCH; -1 skips the fence (legacy clients).
+    EpochEndOffset lastOffsetForLeaderEpoch(const std::string& topic, int32_t partition,
+                                            int32_t currentLeaderEpoch, int32_t leaderEpoch,
+                                            const std::string& username);
 
     InitProducerResult initProducerID(const std::string& transactionalID,
                                       int32_t transactionTimeoutMs,
@@ -263,6 +286,12 @@ private:
         std::vector<AbortedTransaction> abortedTransactions;
         // Wall-clock of the last compaction attempt (throttles the cleaner).
         int64_t lastCompactionMs = 0;
+        //! Current leader epoch (KIP-320). Single broker: stays 0.
+        int32_t leaderEpoch = 0;
+        //! epoch -> first offset written under that epoch. The end offset of an
+        //! epoch is the start offset of the next one; the newest epoch ends at
+        //! the log end offset. Persisted; seeded with the initial epoch.
+        std::map<int32_t, int64_t> epochStarts{{0, 0}};
     };
     struct Topic {
         std::string name;
