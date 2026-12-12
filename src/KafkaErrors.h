@@ -60,6 +60,7 @@ constexpr int16_t SASL_AUTHENTICATION_FAILED = 58;
 constexpr int16_t UNKNOWN_PRODUCER_ID = 59;
 constexpr int16_t NON_EMPTY_GROUP = 68;
 constexpr int16_t GROUP_ID_NOT_FOUND = 69;
+constexpr int16_t GROUP_SUBSCRIBED_TO_TOPIC = 86;
 constexpr int16_t UNKNOWN_COMPRESSION_TYPE = 76;
 constexpr int16_t INVALID_RECORD = 87;
 constexpr int16_t INVALID_TIMESTAMP_RECORD = 89;

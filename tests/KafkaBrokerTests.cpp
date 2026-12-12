@@ -601,6 +601,51 @@ TEST(KafkaBrokerTest, DeleteGroupsRequiresGroupDeletePermission) {
     std::remove(aclPath.c_str());
 }
 
+TEST(KafkaBrokerTest, DeletesGroupOffsets) {
+    Broker broker;
+    broker.createTopic("events", 1, 1, {}, {});
+    broker.createTopic("other", 1, 1, {}, {});
+    broker.commitOffset("idle", -1, "", "events", 0, 5, {});
+    broker.commitOffset("idle", -1, "", "other", 0, 9, {});
+
+    const Broker::OffsetDeleteResult result = broker.deleteGroupOffsets(
+        "idle", {{"events", 0}, {"missing", 0}, {"events", 3}}, {});
+    EXPECT_EQ(result.error, Error::NONE);
+    EXPECT_EQ(result.partitions.at({"events", 0}), Error::NONE);
+    // Unknown topics and partitions are answered before the coordinator runs.
+    EXPECT_EQ(result.partitions.at({"missing", 0}), Error::UNKNOWN_TOPIC_OR_PARTITION);
+    EXPECT_EQ(result.partitions.at({"events", 3}), Error::UNKNOWN_TOPIC_OR_PARTITION);
+    // Only the requested offset went away.
+    EXPECT_EQ(broker.fetchOffsets("idle", {{"events", 0}}, {}).at({"events", 0}).offset, -1);
+    EXPECT_EQ(broker.fetchOffsets("idle", {{"other", 0}}, {}).at({"other", 0}).offset, 9);
+    EXPECT_EQ(broker.deleteGroupOffsets("absent", {{"events", 0}}, {}).error,
+              Error::GROUP_ID_NOT_FOUND);
+
+    // A live consumer group keeps the offsets of the topics it still
+    // subscribes to, but may drop the ones it unsubscribed from.
+    Writer subscription;
+    subscription.writeInt16(0);
+    subscription.writeArrayLength(1);
+    subscription.writeString("events");
+    subscription.writeBytes({});
+    broker.commitOffset("live", -1, "", "events", 0, 5, {});
+    broker.commitOffset("live", -1, "", "other", 0, 7, {});
+    broker.joinGroup("live", "m", "c", "127.0.0.1", 10000, 3000, "consumer", "range", 10000,
+                     subscription.finish());
+    const Broker::OffsetDeleteResult guarded =
+        broker.deleteGroupOffsets("live", {{"events", 0}, {"other", 0}}, {});
+    EXPECT_EQ(guarded.error, Error::NONE);
+    EXPECT_EQ(guarded.partitions.at({"events", 0}), Error::GROUP_SUBSCRIBED_TO_TOPIC);
+    EXPECT_EQ(guarded.partitions.at({"other", 0}), Error::NONE);
+    EXPECT_EQ(broker.fetchOffsets("live", {{"events", 0}}, {}).at({"events", 0}).offset, 5);
+    EXPECT_EQ(broker.fetchOffsets("live", {{"other", 0}}, {}).at({"other", 0}).offset, -1);
+
+    // A non-consumer group with members cannot lose offsets at all.
+    broker.joinGroup("worker", "w", "c", "127.0.0.1", 10000, 3000, "connect", "range", 10000, {});
+    EXPECT_EQ(broker.deleteGroupOffsets("worker", {{"events", 0}}, {}).error,
+              Error::NON_EMPTY_GROUP);
+}
+
 TEST(KafkaBrokerTest, TopicAutoCreateKnob) {
     // Default: auto-create on, the historical behaviour of this broker and
     // Apache Kafka's classic auto.create.topics.enable default.

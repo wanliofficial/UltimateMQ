@@ -24,6 +24,23 @@ constexpr size_t MAX_TOPICS = 10000;
 constexpr size_t MAX_PARTITIONS = 10000;
 constexpr int64_t MAX_STATE_BYTES = 2LL * 1024 * 1024 * 1024;
 
+// Consumer protocol metadata (KIP-35), the payload a consumer puts in its
+// JoinGroup protocol list: version, subscribed topics, user data. Only the
+// topic list matters here; a malformed payload yields no subscriptions rather
+// than failing the join, which is how Kafka treats it.
+std::vector<std::string> parseSubscriptionTopics(const std::vector<uint8_t>& metadata) {
+    std::vector<std::string> topics;
+    try {
+        Reader reader(metadata);
+        (void)reader.readInt16();
+        const int32_t count = reader.readArrayLength();
+        for (int32_t i = 0; i < count; ++i) topics.push_back(reader.readString());
+    } catch (const std::exception&) {
+        topics.clear();
+    }
+    return topics;
+}
+
 int64_t nowMillis() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(
                std::chrono::system_clock::now().time_since_epoch())
@@ -1228,6 +1245,9 @@ JoinGroupResult Broker::joinGroupWith(const std::string& group,
     member.clientID = clientID;
     member.clientHost = clientHost;
     member.metadata = metadata;
+    // OffsetDelete needs to know which topics the group is still consuming;
+    // the subscription lives in the consumer protocol metadata.
+    if (protocolType == "consumer") member.subscriptions = parseSubscriptionTopics(metadata);
     member.sessionTimeout = sessionTimeout;
     member.lastHeartbeat = std::chrono::steady_clock::now();
     state.members[memberID] = std::move(member);
@@ -1493,6 +1513,87 @@ std::map<std::string, int16_t> Broker::deleteGroups(const std::vector<std::strin
         }
         dirty = true;
         result[name] = Error::NONE;
+    }
+    return result;
+}
+
+Broker::OffsetDeleteResult Broker::deleteGroupOffsets(
+        const std::string& group,
+        const std::vector<std::pair<std::string, int32_t>>& partitions,
+        const std::string& username) {
+    OffsetDeleteResult result;
+    if (group.empty()) {
+        result.error = Error::INVALID_GROUP_ID;
+        return result;
+    }
+    std::lock_guard<std::mutex> lock(mutex);
+    expireGroupsLocked();
+    if (auth && auth->isKafkaForbidden(username, group, MQTT::Auth::KafkaOperation::GROUP_DELETE)) {
+        result.error = Error::GROUP_AUTHORIZATION_FAILED;
+        return result;
+    }
+    // Topic-level refusals are answered before the coordinator runs, and they
+    // stay in the response even when a group-level error follows (Kafka merges
+    // the two halves the same way).
+    std::vector<std::pair<std::string, int32_t>> eligible;
+    for (const auto& partition : partitions) {
+        auto topic = topicMap.find(partition.first);
+        if (topic == topicMap.end() ||
+            topic->second.partitions.find(partition.second) == topic->second.partitions.end()) {
+            result.partitions[partition] = Error::UNKNOWN_TOPIC_OR_PARTITION;
+            continue;
+        }
+        if (auth && auth->isKafkaForbidden(username, partition.first,
+                                           MQTT::Auth::KafkaOperation::GROUP_READ)) {
+            result.partitions[partition] = Error::TOPIC_AUTHORIZATION_FAILED;
+            continue;
+        }
+        eligible.push_back(partition);
+    }
+
+    auto found = groups.find(group);
+    if (found == groups.end()) {
+        result.error = Error::GROUP_ID_NOT_FOUND;
+        return result;
+    }
+    Group& state = found->second;
+    std::vector<std::pair<std::string, int32_t>> deletable;
+    if (state.members.empty()) {
+        deletable = std::move(eligible);
+    } else if (state.protocolType == "consumer") {
+        // A live consumer group may not lose the offsets of a topic it is
+        // still subscribed to, but offsets of topics it dropped from its
+        // subscription are fair game.
+        for (const auto& partition : eligible) {
+            bool subscribed = false;
+            for (const auto& member : state.members) {
+                if (std::find(member.second.subscriptions.begin(),
+                              member.second.subscriptions.end(),
+                              partition.first) != member.second.subscriptions.end()) {
+                    subscribed = true;
+                    break;
+                }
+            }
+            if (subscribed) result.partitions[partition] = Error::GROUP_SUBSCRIBED_TO_TOPIC;
+            else deletable.push_back(partition);
+        }
+    } else {
+        result.error = Error::NON_EMPTY_GROUP;
+        return result;
+    }
+
+    for (const auto& partition : deletable) {
+        state.offsets.erase(partition);
+        result.partitions[partition] = Error::NONE;
+    }
+    if (!deletable.empty()) {
+        dirty = true;
+        if (!flushLocked()) {
+            // The offsets are already gone from memory; report the failure so
+            // the client retries instead of assuming the deletion stuck.
+            result.error = Error::UNKNOWN_SERVER_ERROR;
+            result.partitions.clear();
+        }
     }
     return result;
 }
