@@ -86,7 +86,7 @@ const std::vector<APIRange>& apiRanges() {
         {PRODUCE, 0, 3},          {FETCH, 0, 11},
         {METADATA, 0, 12},        {LIST_OFFSETS, 0, 4},
         {OFFSET_FOR_LEADER_EPOCH, 0, 3},
-        {OFFSET_COMMIT, 0, 2},    {OFFSET_FETCH, 0, 1},
+        {OFFSET_COMMIT, 0, 6},    {OFFSET_FETCH, 0, 5},
         {FIND_COORDINATOR, 0, 1}, {JOIN_GROUP, 0, 1},
         {HEARTBEAT, 0, 0},        {LEAVE_GROUP, 0, 0},
         {SYNC_GROUP, 0, 0},       {DESCRIBE_GROUPS, 0, 0},
@@ -688,7 +688,9 @@ void handleOffsetCommit(Writer& writer, Broker& broker, Reader& reader,
         generation = reader.readInt32();
         memberID = reader.readString();
     }
-    if (version >= 2) (void)reader.readInt64();
+    // v2-v4 carry a per-request retention time; v5 removed it (retention is a
+    // broker configuration now).
+    if (version >= 2 && version <= 4) (void)reader.readInt64();
     struct TopicCommits {
         std::string topic;
         std::vector<std::pair<int32_t, int16_t>> partitions;
@@ -702,11 +704,14 @@ void handleOffsetCommit(Writer& writer, Broker& broker, Reader& reader,
         for (int32_t j = 0; j < partitionCount; ++j) {
             const int32_t partition = reader.readInt32();
             const int64_t offset = reader.readInt64();
+            // v6 (KIP-320) carries the leader epoch the offset was consumed at;
+            // it is stored so OffsetFetch v5+ can return it.
+            const int32_t leaderEpoch = version >= 6 ? reader.readInt32() : -1;
             if (version == 1) (void)reader.readInt64();
             (void)reader.readNullableString();
             try {
                 broker.commitOffset(group, generation, memberID, topic.topic,
-                                    partition, offset, username);
+                                    partition, offset, username, leaderEpoch);
                 topic.partitions.push_back({partition, Error::NONE});
             } catch (const BrokerError& error) {
                 topic.partitions.push_back({partition, error.code});
@@ -714,6 +719,7 @@ void handleOffsetCommit(Writer& writer, Broker& broker, Reader& reader,
         }
         results.push_back(std::move(topic));
     }
+    if (version >= 3) writer.writeInt32(0);
     writer.writeArrayLength(results.size());
     for (const TopicCommits& topic : results) {
         writer.writeString(topic.topic);
@@ -753,7 +759,10 @@ void handleOffsetFetch(Writer& writer, Broker& broker, Reader& reader,
     const auto offsets = broker.fetchOffsets(group, requested, username);
     std::map<std::string, std::vector<std::pair<int32_t, OffsetResult>>> topics;
     for (const auto& entry : offsets) topics[entry.first.first].push_back({entry.first.second, entry.second});
-    if (version >= 1 && topics.empty()) writer.writeInt32(-1);
+    // v3 (KIP-437) adds throttle time; v2 adds a top-level error for group- and
+    // coordinator-level failures, emitted after the topics array.
+    if (version >= 3) writer.writeInt32(0);
+    if (version >= 1 && topics.empty() && version < 2) writer.writeInt32(-1);
     else writer.writeArrayLength(topics.size());
     for (const auto& topic : topics) {
         writer.writeString(topic.first);
@@ -761,10 +770,15 @@ void handleOffsetFetch(Writer& writer, Broker& broker, Reader& reader,
         for (const auto& partition : topic.second) {
             writer.writeInt32(partition.first);
             writer.writeInt64(partition.second.offset);
+            // v5 (KIP-320) returns the epoch the committed offset belongs to.
+            if (version >= 5) writer.writeInt32(partition.second.leaderEpoch);
             writer.writeNullableString(nullptr);
             writer.writeInt16(partition.second.error);
         }
     }
+    // An empty group id is the only request-level failure this broker reports
+    // at the top level; per-partition errors carry everything else.
+    if (version >= 2) writer.writeInt16(group.empty() ? Error::INVALID_GROUP_ID : Error::NONE);
 }
 
 void handleFindCoordinator(Writer& writer, Broker& broker, Reader& reader, int16_t version) {

@@ -97,7 +97,16 @@ struct OffsetResult {
     int64_t offset = -1;
     int64_t timestamp = -1;
     int16_t error = 0;
-    //! Leader epoch the offset belongs to (ListOffsets v4+). -1 when unset.
+    //! Leader epoch the offset belongs to (ListOffsets v4+, OffsetFetch v5+).
+    //! -1 when unset.
+    int32_t leaderEpoch = -1;
+};
+
+//! A committed consumer offset plus the leader epoch it was committed at
+//! (KIP-320). The epoch rides alongside the offset so OffsetFetch v5+ can hand
+//! it back to a consumer doing offset validation.
+struct CommittedOffset {
+    int64_t offset = -1;
     int32_t leaderEpoch = -1;
 };
 
@@ -339,7 +348,8 @@ public:
 
     void commitOffset(const std::string& group, int32_t generation,
                       const std::string& memberID, const std::string& topic,
-                      int32_t partition, int64_t offset, const std::string& username);
+                      int32_t partition, int64_t offset, const std::string& username,
+                      int32_t leaderEpoch = -1);
     std::map<std::pair<std::string, int32_t>, OffsetResult>
     fetchOffsets(const std::string& group,
                  const std::vector<std::pair<std::string, int32_t>>& partitions,
@@ -484,7 +494,7 @@ private:
         //! single member that happened to arrive first.
         std::chrono::steady_clock::time_point rebalanceStartedAt{};
         std::map<std::string, GroupMember> members;
-        std::map<std::pair<std::string, int32_t>, int64_t> offsets;
+        std::map<std::pair<std::string, int32_t>, CommittedOffset> offsets;
         std::optional<std::vector<std::pair<std::string, std::vector<uint8_t>>>> assignments;
     };
 
