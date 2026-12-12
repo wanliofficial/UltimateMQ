@@ -56,6 +56,7 @@ constexpr int16_t ALTER_PARTITIONS = 56;
 constexpr int16_t ELECT_LEADERS = 43;
 constexpr int16_t DELETE_GROUPS = 42;
 constexpr int16_t OFFSET_DELETE = 47;
+constexpr int16_t DESCRIBE_PRODUCERS = 61;
 constexpr int16_t DESCRIBE_TRANSACTIONS = 65;
 constexpr int16_t LIST_TRANSACTIONS = 66;
 
@@ -91,6 +92,7 @@ const std::vector<APIRange>& apiRanges() {
         {INIT_PRODUCER_ID, 0, 0},  {ADD_PARTITIONS_TO_TXN, 0, 0},
         {ADD_OFFSETS_TO_TXN, 0, 0}, {END_TXN, 0, 2},
         {WRITE_TXN_MARKERS, 0, 0}, {TXN_OFFSET_COMMIT, 0, 1},
+        {DESCRIBE_PRODUCERS, 0, 0},
         {ALTER_PARTITIONS, 0, 0}, {ELECT_LEADERS, 0, 1},
         {DELETE_GROUPS, 0, 1}, {OFFSET_DELETE, 0, 0},
         {DESCRIBE_TRANSACTIONS, 0, 0}, {LIST_TRANSACTIONS, 0, 0},
@@ -104,6 +106,7 @@ const std::vector<APIRange>& apiRanges() {
 bool isFlexible(int16_t apiKey, int16_t apiVersion) {
     switch (apiKey) {
     case ALTER_PARTITIONS:
+    case DESCRIBE_PRODUCERS:
     case DESCRIBE_TRANSACTIONS:
     case LIST_TRANSACTIONS:
         return true;
@@ -1278,6 +1281,63 @@ void handleDescribeLogDirs(Writer& writer, Broker& broker, Reader& reader, int16
     }
 }
 
+//! DescribeProducers (API 61, flexible from v0). Reports the producers that
+//! recently wrote to the requested partitions, newest first, so tooling can
+//! spot a producer whose transaction never completed.
+void handleDescribeProducers(Writer& writer, Broker& broker, Reader& reader,
+                             const std::string& username) {
+    struct TopicRequest {
+        std::string topic;
+        std::vector<int32_t> partitions;
+    };
+    std::vector<TopicRequest> requests;
+    const int32_t topicCount = reader.readCompactArrayLength();
+    for (int32_t index = 0; index < topicCount; ++index) {
+        TopicRequest request;
+        request.topic = reader.readCompactString();
+        const int32_t partitionCount = reader.readCompactArrayLength();
+        for (int32_t partitionIndex = 0; partitionIndex < partitionCount; ++partitionIndex) {
+            request.partitions.push_back(reader.readInt32());
+        }
+        skipTags(reader, "describe producers topic");
+        requests.push_back(std::move(request));
+    }
+    skipTags(reader, "describe producers request");
+    writer.writeInt32(0); // throttle_time_ms
+    writer.writeCompactArrayLength(requests.size());
+    for (const TopicRequest& request : requests) {
+        // The response echoes the request shape, one partition entry per
+        // requested partition, in order.
+        const std::vector<PartitionProducers> partitions =
+            broker.describeProducers(request.topic, request.partitions, username);
+        writer.writeCompactString(request.topic);
+        writer.writeCompactArrayLength(partitions.size());
+        for (const PartitionProducers& partition : partitions) {
+            writer.writeInt32(partition.partition);
+            writer.writeInt16(partition.error);
+            if (partition.errorMessage.empty()) {
+                writer.writeCompactNullableString(nullptr);
+            } else {
+                writer.writeCompactNullableString(&partition.errorMessage);
+            }
+            writer.writeCompactArrayLength(partition.activeProducers.size());
+            for (const PartitionProducerState& producer : partition.activeProducers) {
+                writer.writeInt64(producer.producerID);
+                // The schema widens producer_epoch to int32 for this API.
+                writer.writeInt32(producer.producerEpoch);
+                writer.writeInt32(producer.lastSequence);
+                writer.writeInt64(producer.lastTimestamp);
+                writer.writeInt32(producer.coordinatorEpoch);
+                writer.writeInt64(producer.currentTxnStartOffset);
+                writer.writeUnsignedVarint(0); // producer tagged fields
+            }
+            writer.writeUnsignedVarint(0); // partition tagged fields
+        }
+        writer.writeUnsignedVarint(0); // topic tagged fields
+    }
+    writer.writeUnsignedVarint(0); // response tagged fields
+}
+
 //! DescribeTransactions (API 65, flexible from v0). One result per requested
 //! transactional id; an unknown id answers TRANSACTIONAL_ID_NOT_FOUND rather
 //! than failing the whole request, exactly like Kafka's coordinator.
@@ -1645,6 +1705,9 @@ std::vector<uint8_t> handleRequest(Broker& broker, MQTT::Auth* auth, Session& se
         break;
     case DESCRIBE_LOG_DIRS:
         handleDescribeLogDirs(writer, broker, reader, header.apiVersion, session.user);
+        break;
+    case DESCRIBE_PRODUCERS:
+        handleDescribeProducers(writer, broker, reader, session.user);
         break;
     case DESCRIBE_TRANSACTIONS:
         handleDescribeTransactions(writer, broker, reader, session.user);

@@ -118,6 +118,34 @@ struct TransactionDescription {
     std::map<std::string, std::vector<int32_t>> topics;
 };
 
+//! Last record one idempotent/transactional producer wrote to a partition, as
+//! reported by DescribeProducers (API 61). Mirrors Kafka's ProducerStateEntry.
+struct PartitionProducerState {
+    int64_t producerID = -1;
+    int32_t producerEpoch = -1;
+    int32_t lastSequence = -1;
+    int64_t lastTimestamp = -1;
+    //! Epoch of the transaction coordinator that owns this producer. Always -1
+    //! here: every producer is coordinated by this broker, and -1 is Kafka's
+    //! "not transactional" sentinel.
+    int32_t coordinatorEpoch = -1;
+    //! First offset of the transaction containing the producer's last record,
+    //! or -1 when that record is not part of an open transaction.
+    int64_t currentTxnStartOffset = -1;
+    //! Offset of the producer's last record. Bookkeeping only (oldest entry
+    //! eviction), never sent on the wire.
+    int64_t lastOffset = -1;
+};
+
+//! One partition's entry in a DescribeProducers response.
+struct PartitionProducers {
+    std::string topic;
+    int32_t partition = 0;
+    int16_t error = 0;
+    std::string errorMessage;
+    std::vector<PartitionProducerState> activeProducers;
+};
+
 //! One partition's entry in a DescribeLogDirs response (API 35).
 struct LogDirPartitionInfo {
     std::string topic;
@@ -212,6 +240,13 @@ public:
     //! answer TRANSACTIONAL_ID_NOT_FOUND the way Kafka's coordinator does.
     TransactionDescription describeTransaction(const std::string& transactionalID,
                                                 const std::string& username) const;
+    //! DescribeProducers (API 61): the producers that recently wrote to
+    //! \p partitions, newest first. The producer state is rebuilt from the log
+    //! the first time a partition is asked about after a restart, the same way
+    //! Kafka's ProducerStateManager recovers from its segments.
+    std::vector<PartitionProducers> describeProducers(
+        const std::string& topic, const std::vector<int32_t>& partitions,
+        const std::string& username);
     //! Directory that holds every partition log (DescribeLogDirs `log_dir`).
     std::string logDirectory() const;
     //! Per-partition disk usage for DescribeLogDirs. An empty \p requested with
@@ -345,6 +380,10 @@ private:
         //! epoch is the start offset of the next one; the newest epoch ends at
         //! the log end offset. Persisted; seeded with the initial epoch.
         std::map<int32_t, int64_t> epochStarts{{0, 0}};
+        //! Last record each producer wrote here (DescribeProducers). Not
+        //! persisted: rebuilt from the log on first use, like Kafka.
+        std::map<int64_t, PartitionProducerState> producerStates;
+        bool producerStatesLoaded = false;
     };
     struct Topic {
         std::string name;
@@ -438,6 +477,11 @@ private:
     ProduceResult appendLocked(Topic& topic, Partition& partition,
                                std::vector<ProducedRecord>& records,
                                const std::string& transactionalID = {});
+    //! Fold one appended record into the partition's producer state.
+    void noteProducerRecordLocked(Partition& partition, const Record& record);
+    //! Rebuild the producer state by scanning the log, once per partition per
+    //! broker lifetime.
+    void loadProducerStatesLocked(Partition& partition);
     ProducerState& requireProducerLocked(const std::string& transactionalID,
                                          int64_t producerID, int16_t producerEpoch,
                                          const std::string& username);

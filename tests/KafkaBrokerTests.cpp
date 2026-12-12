@@ -890,4 +890,122 @@ TEST(KafkaBrokerTest, TransactionIntrospectionSurvivesRestart) {
     std::filesystem::remove_all(path + ".d");
 }
 
+TEST(KafkaBrokerTest, DescribeProducersReportsIdempotentAndTransactionalState) {
+    Broker broker;
+    broker.createTopic("dp", 2, 1, {}, {});
+
+    // Idempotent producers must be registered first, exactly as a client does
+    // with InitProducerID; only then does the broker track their sequence.
+    const InitProducerResult idem = broker.initProducerID("", 0, "idem-client", {});
+    ASSERT_EQ(idem.error, Error::NONE);
+
+    std::vector<ProducedRecord> records;
+    for (int32_t sequence = 0; sequence < 3; ++sequence) {
+        ProducedRecord record;
+        record.value = std::vector<uint8_t>{'v'};
+        record.producerID = idem.producerID;
+        record.producerEpoch = idem.producerEpoch;
+        record.sequence = sequence;
+        records.push_back(record);
+    }
+    ASSERT_EQ(broker.produce("dp", 0, records, 1, {}).error, Error::NONE);
+
+    const auto idempotent = broker.describeProducers("dp", {0, 1}, {});
+    ASSERT_EQ(idempotent.size(), 2U);
+    EXPECT_EQ(idempotent[0].error, Error::NONE);
+    ASSERT_EQ(idempotent[0].activeProducers.size(), 1U);
+    EXPECT_EQ(idempotent[0].activeProducers[0].producerID, idem.producerID);
+    EXPECT_EQ(idempotent[0].activeProducers[0].producerEpoch, idem.producerEpoch);
+    EXPECT_EQ(idempotent[0].activeProducers[0].lastSequence, 2);
+    EXPECT_EQ(idempotent[0].activeProducers[0].currentTxnStartOffset, -1);
+    EXPECT_GT(idempotent[0].activeProducers[0].lastTimestamp, 0);
+    EXPECT_EQ(idempotent[0].activeProducers[0].lastOffset, 2);
+    // Partition 1 never saw a producer.
+    EXPECT_EQ(idempotent[1].error, Error::NONE);
+    EXPECT_TRUE(idempotent[1].activeProducers.empty());
+
+    const auto unknownPartition = broker.describeProducers("dp", {9}, {});
+    ASSERT_EQ(unknownPartition.size(), 1U);
+    EXPECT_EQ(unknownPartition[0].error, Error::UNKNOWN_TOPIC_OR_PARTITION);
+    EXPECT_FALSE(unknownPartition[0].errorMessage.empty());
+    EXPECT_EQ(broker.describeProducers("nope", {0}, {})[0].error,
+              Error::UNKNOWN_TOPIC_OR_PARTITION);
+
+    // A transactional producer on the same partition: the open transaction's
+    // first offset is where its records start.
+    const InitProducerResult init = broker.initProducerID("dp-tx", 60000, "client", {});
+    ASSERT_EQ(init.error, Error::NONE);
+    ASSERT_EQ(broker.addPartitionsToTxn("dp-tx", init.producerID, init.producerEpoch,
+                                        {{"dp", {0}}}, {}).size(), 1U);
+    std::vector<ProducedRecord> txnRecords;
+    ProducedRecord first;
+    first.value = std::vector<uint8_t>{'t'};
+    first.producerID = init.producerID;
+    first.producerEpoch = init.producerEpoch;
+    first.sequence = 0;
+    txnRecords.push_back(first);
+    ASSERT_EQ(broker.produce("dp", 0, txnRecords, 1, {}, "dp-tx").error, Error::NONE);
+
+    auto described = broker.describeProducers("dp", {0}, {});
+    ASSERT_EQ(described[0].activeProducers.size(), 2U);
+    // Newest writer first.
+    EXPECT_EQ(described[0].activeProducers[0].producerID, init.producerID);
+    EXPECT_EQ(described[0].activeProducers[0].currentTxnStartOffset, 3);
+    EXPECT_EQ(described[0].activeProducers[0].lastSequence, 0);
+    EXPECT_EQ(described[0].activeProducers[1].producerID, idem.producerID);
+
+    // A second record inside the same transaction keeps the same start offset.
+    txnRecords.front().sequence = 1;
+    ASSERT_EQ(broker.produce("dp", 0, txnRecords, 1, {}, "dp-tx").error, Error::NONE);
+    described = broker.describeProducers("dp", {0}, {});
+    EXPECT_EQ(described[0].activeProducers[0].currentTxnStartOffset, 3);
+    EXPECT_EQ(described[0].activeProducers[0].lastSequence, 1);
+
+    // The commit marker closes the transaction but keeps the producer visible.
+    broker.endTxn("dp-tx", init.producerID, init.producerEpoch, true, {});
+    described = broker.describeProducers("dp", {0}, {});
+    ASSERT_EQ(described[0].activeProducers.size(), 2U);
+    EXPECT_EQ(described[0].activeProducers[0].producerID, init.producerID);
+    EXPECT_EQ(described[0].activeProducers[0].currentTxnStartOffset, -1);
+    EXPECT_EQ(described[0].activeProducers[0].lastSequence, 1);
+}
+
+TEST(KafkaBrokerTest, DescribeProducersRebuildsFromTheLogAfterRestart) {
+    const std::string path = temporaryStatePath() + ".prod";
+    std::filesystem::remove(path);
+    std::filesystem::remove(path + ".offset");
+    std::filesystem::remove_all(path + ".d");
+    {
+        Broker writer(nullptr, 1, path);
+        writer.createTopic("dp", 1, 1, {}, {});
+        const InitProducerResult idem = writer.initProducerID("", 0, "idem-client", {});
+        ASSERT_EQ(idem.error, Error::NONE);
+        std::vector<ProducedRecord> records;
+        for (int32_t sequence = 0; sequence < 4; ++sequence) {
+            ProducedRecord record;
+            record.value = std::vector<uint8_t>{'v'};
+            record.producerID = idem.producerID;
+            record.producerEpoch = idem.producerEpoch;
+            record.sequence = sequence;
+            records.push_back(record);
+        }
+        ASSERT_EQ(writer.produce("dp", 0, records, 1, {}).error, Error::NONE);
+        ASSERT_TRUE(writer.flush());
+    }
+    {
+        Broker reader(nullptr, 1, path);
+        ASSERT_TRUE(reader.load());
+        const auto described = reader.describeProducers("dp", {0}, {});
+        ASSERT_EQ(described[0].activeProducers.size(), 1U);
+        EXPECT_EQ(described[0].activeProducers[0].producerID, 1);
+        EXPECT_EQ(described[0].activeProducers[0].producerEpoch, 0);
+        EXPECT_EQ(described[0].activeProducers[0].lastSequence, 3);
+        EXPECT_EQ(described[0].activeProducers[0].lastOffset, 3);
+        EXPECT_EQ(described[0].activeProducers[0].currentTxnStartOffset, -1);
+    }
+    std::filesystem::remove(path);
+    std::filesystem::remove(path + ".offset");
+    std::filesystem::remove_all(path + ".d");
+}
+
 } // namespace Kafka
