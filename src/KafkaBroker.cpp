@@ -17,7 +17,9 @@
 namespace Kafka {
 namespace {
 
-constexpr int32_t STATE_MAGIC = 0x4B464D34;
+constexpr int32_t STATE_MAGIC = 0x4B464D34;      // v1: metadata + inline records
+constexpr int32_t STATE_MAGIC_V2 = 0x4B464D35;   // v2: metadata only, records live in the log
+constexpr int32_t OFFSET_CHECKPOINT_MAGIC = 0x4B464D36; // v1: per-partition offsets, written in place
 constexpr size_t MAX_TOPICS = 10000;
 constexpr size_t MAX_PARTITIONS = 10000;
 constexpr int64_t MAX_STATE_BYTES = 2LL * 1024 * 1024 * 1024;
@@ -53,12 +55,9 @@ int64_t configInteger(const std::map<std::string, std::string>& configs,
     }
 }
 
-size_t recordBytes(const Record& record) {
-    size_t bytes = 64;
-    if (record.key) bytes += record.key->size();
-    if (record.value) bytes += record.value->size();
-    for (const RecordHeader& header : record.headers) bytes += header.key.size() + header.value.size();
-    return bytes;
+bool topicCompacts(const std::map<std::string, std::string>& configs) {
+    auto found = configs.find("cleanup.policy");
+    return found != configs.end() && found->second.find("compact") != std::string::npos;
 }
 
 std::string randomSuffix() {
@@ -204,16 +203,17 @@ void Broker::createTopic(const std::string& name, int32_t partitions,
     }
     for (const auto& config : configs) {
         if (config.first == "cleanup.policy") {
-            if (config.second != "delete" && config.second != "compact") {
+            if (config.second != "delete" && config.second != "compact" &&
+                config.second != "compact,delete" && config.second != "delete,compact") {
                 throw BrokerError(Error::INVALID_CONFIG, "unsupported cleanup policy");
             }
-            if (config.second == "compact") {
-                throw BrokerError(Error::INVALID_CONFIG, "compaction is not implemented");
-            }
         } else if (config.first == "retention.ms" || config.first == "retention.bytes" ||
-                   config.first == "max.message.bytes") {
+                   config.first == "max.message.bytes" || config.first == "segment.bytes" ||
+                   config.first == "delete.retention.ms") {
             const int64_t value = configInteger(configs, config.first, -1);
-            if (value < -1 || (config.first == "max.message.bytes" && value < 1)) {
+            if (value < -1 || (config.first == "max.message.bytes" && value < 1) ||
+                (config.first == "segment.bytes" && value < 1024) ||
+                (config.first == "delete.retention.ms" && value < 0)) {
                 throw BrokerError(Error::INVALID_CONFIG, "invalid topic configuration");
             }
         } else if (config.first == "min.insync.replicas") {
@@ -241,7 +241,10 @@ void Broker::createTopic(const std::string& name, int32_t partitions,
     Topic topic;
     topic.name = name;
     topic.configs = configs;
-    for (int32_t partition = 0; partition < partitions; ++partition) topic.partitions[partition];
+    if (!openNewPartitions(topic, 0, partitions)) {
+        removeTopicLogs(topic);
+        throw BrokerError(Error::UNKNOWN_SERVER_ERROR, "cannot create partition log");
+    }
     topicMap.emplace(name, std::move(topic));
     dirty = true;
     if (!flushLocked()) {
@@ -258,7 +261,6 @@ void Broker::deleteTopic(const std::string& name, const std::string& username) {
     if (found == topicMap.end()) {
         throw BrokerError(Error::UNKNOWN_TOPIC_OR_PARTITION, "unknown topic");
     }
-    const Topic originalTopic = found->second;
     std::map<std::string, std::map<std::pair<std::string, int32_t>, int64_t>> originalOffsets;
     std::map<std::string, ProducerState> originalProducers;
     std::vector<std::pair<std::tuple<std::string, int32_t, int64_t>, SequenceState>> originalSequences;
@@ -294,14 +296,18 @@ void Broker::deleteTopic(const std::string& name, const std::string& username) {
             sequence = sequences.erase(sequence);
         } else ++sequence;
     }
-    topicMap.erase(found);
+    // A Partition owns an open log, so the topic node is moved out of the map
+    // instead of copied; re-inserting it restores the exact same partitions.
+    auto node = topicMap.extract(found);
     dirty = true;
-    if (flushLocked()) return;
-    topicMap.emplace(name, std::move(originalTopic));
-    for (auto& offsets : originalOffsets) groups[offsets.first].offsets = std::move(offsets.second);
-    for (auto& producer : originalProducers) producerStates[producer.first] = std::move(producer.second);
-    for (auto& sequence : originalSequences) sequences[sequence.first] = std::move(sequence.second);
-    throw BrokerError(Error::UNKNOWN_SERVER_ERROR, "cannot persist topic deletion");
+    if (!flushLocked()) {
+        topicMap.insert(std::move(node));
+        for (auto& offsets : originalOffsets) groups[offsets.first].offsets = std::move(offsets.second);
+        for (auto& producer : originalProducers) producerStates[producer.first] = std::move(producer.second);
+        for (auto& sequence : originalSequences) sequences[sequence.first] = std::move(sequence.second);
+        throw BrokerError(Error::UNKNOWN_SERVER_ERROR, "cannot persist topic deletion");
+    }
+    removeTopicLogs(node.mapped());
 }
 
 std::vector<TopicMetadata> Broker::topics(const std::vector<std::string>& requested,
@@ -325,7 +331,7 @@ std::vector<TopicMetadata> Broker::topics(const std::vector<std::string>& reques
             (!auth || !auth->isForbidden(username, name, true))) {
             Topic topic;
             topic.name = name;
-            topic.partitions[0];
+            if (!openNewPartitions(topic, 0, 1)) continue;
             found = topicMap.emplace(name, std::move(topic)).first;
             dirty = true;
             if (!flushLocked()) {
@@ -364,7 +370,11 @@ Broker::Topic& Broker::requireTopic(const std::string& name, const std::string& 
         if (write && allowTopicAutoCreate && validTopicName(name) && topicMap.size() < MAX_TOPICS) {
             Topic topic;
             topic.name = name;
-            topic.partitions[0];
+            // The auto-created partition needs an opened log: a default
+            // PartitionLog has no segment to append to.
+            if (!openNewPartitions(topic, 0, 1)) {
+                throw BrokerError(Error::UNKNOWN_SERVER_ERROR, "cannot open topic log");
+            }
             found = topicMap.emplace(name, std::move(topic)).first;
             dirty = true;
         } else {
@@ -374,26 +384,47 @@ Broker::Topic& Broker::requireTopic(const std::string& name, const std::string& 
     return found->second;
 }
 
-void Broker::enforceRetentionLocked(Topic& topic, Partition& partition) {
+void Broker::enforceRetentionLocked(Topic& topic, Partition& partition,
+                                    std::vector<Record>* removed) {
     const int64_t retentionMs = configInteger(topic.configs, "retention.ms", -1);
     const int64_t retentionBytes = configInteger(topic.configs, "retention.bytes", -1);
-    const int64_t now = nowMillis();
-    auto removeOldest = [&] {
-        if (partition.records.empty()) return;
-        partition.bytes -= recordBytes(partition.records.front());
-        partition.logStartOffset = partition.records.front().offset + 1;
-        partition.records.pop_front();
-        dirty = true;
-    };
     const int64_t stableOffset = lastStableOffsetLocked(topic, partition);
-    while (!partition.records.empty() && partition.records.front().offset < stableOffset &&
-           ((retentionMs >= 0 && now - partition.records.front().timestamp >= retentionMs) ||
-            (retentionBytes >= 0 && partition.bytes > static_cast<size_t>(retentionBytes)))) {
-        removeOldest();
+    int64_t cut = partition.log.logStartOffset();
+    if ((retentionMs >= 0 || retentionBytes >= 0) && cut < stableOffset) {
+        const int64_t now = nowMillis();
+        int64_t remaining = partition.log.bytes();
+        std::vector<Record> scanned;
+        bool stop = false;
+        while (!stop && cut < stableOffset) {
+            std::vector<Record> batch;
+            std::string error;
+            if (partition.log.read(cut, stableOffset, 64 * 1024, batch, &error) !=
+                    PartitionLog::Status::OK ||
+                batch.empty()) {
+                break;
+            }
+            for (size_t i = 0; i < batch.size(); ++i) {
+                const Record& record = batch[i];
+                const bool expired = retentionMs >= 0 && now - record.timestamp >= retentionMs;
+                const bool overflow = retentionBytes >= 0 && remaining > retentionBytes;
+                if (!expired && !overflow) { stop = true; break; }
+                remaining -= static_cast<int64_t>(recordBytes(record));
+                cut = record.offset + 1; // offsets can have gaps after compaction
+                if (removed != nullptr) scanned.push_back(record);
+            }
+        }
+        if (cut > partition.log.logStartOffset()) {
+            std::string error;
+            partition.log.deleteBefore(cut, &error);
+            // A partial segment may survive the purge; the logical start has to
+            // advance regardless so readers never see the deleted offsets.
+            partition.log.setLogStartOffset(cut);
+            if (removed != nullptr) *removed = std::move(scanned);
+            dirty = true;
+        }
     }
-    if (partition.records.empty()) partition.logStartOffset = partition.nextOffset;
     while (!partition.abortedTransactions.empty() &&
-           partition.abortedTransactions.front().firstOffset < partition.logStartOffset) {
+           partition.abortedTransactions.front().firstOffset < partition.log.logStartOffset()) {
         partition.abortedTransactions.erase(partition.abortedTransactions.begin());
         dirty = true;
     }
@@ -416,11 +447,18 @@ ProduceResult Broker::produce(const std::string& topicName, int32_t partitionID,
         int64_t duplicateBaseOffset = -1;
         const int16_t sequenceError = checkSequenceLocked(topicName, partitionID, records,
                                                            duplicateBaseOffset);
-        if (sequenceError != Error::NONE) return {sequenceError, duplicateBaseOffset, partition.logStartOffset};
-        if (duplicateBaseOffset >= 0) {
-            return {Error::NONE, duplicateBaseOffset, partition.logStartOffset};
+        if (sequenceError != Error::NONE) {
+            return {sequenceError, duplicateBaseOffset, partition.log.logStartOffset()};
         }
-        const Partition originalPartition = partition;
+        if (duplicateBaseOffset >= 0) {
+            return {Error::NONE, duplicateBaseOffset, partition.log.logStartOffset()};
+        }
+        // A checkpoint only remembers the tail position, so undoing a failed
+        // flush costs O(appended) rather than copying the whole partition.
+        const PartitionLog::Checkpoint checkpoint = partition.log.checkpoint();
+        const int64_t timestampBefore = partition.timestamp;
+        const int64_t logStartBefore = partition.log.logStartOffset();
+        std::vector<AbortedTransaction> abortedBefore = partition.abortedTransactions;
         const auto sequenceKey = std::make_tuple(topicName, partitionID, records.front().producerID);
         const auto oldSequence = sequences.find(sequenceKey);
         const std::optional<SequenceState> originalSequence = oldSequence == sequences.end()
@@ -444,16 +482,21 @@ ProduceResult Broker::produce(const std::string& topicName, int32_t partitionID,
         if (result.error != Error::NONE) return result;
         if (producer) producer->partitionOffsets.emplace(std::make_pair(topicName, partitionID), result.baseOffset);
         recordSequenceLocked(topicName, partitionID, records, result.baseOffset);
-        enforceRetentionLocked(topic, partition);
-        result.logStartOffset = partition.logStartOffset;
         if (requiredAcks != 0 && !flushLocked()) {
-            partition = std::move(originalPartition);
+            partition.log.rollback(checkpoint, checkpoint.nextOffset);
+            partition.log.setLogStartOffset(logStartBefore);
+            partition.abortedTransactions = std::move(abortedBefore);
+            partition.timestamp = timestampBefore;
             if (originalSequence) sequences[sequenceKey] = *originalSequence;
             else sequences.erase(sequenceKey);
             if (producer) *producer = std::move(*originalProducer);
             dirty = true;
             return {Error::UNKNOWN_SERVER_ERROR, -1, 0};
         }
+        // Retention only runs once the append is durable, so a failed flush can
+        // never leave the log holding trimmed-but-uncommitted records.
+        enforceRetentionLocked(topic, partition, nullptr);
+        result.logStartOffset = partition.log.logStartOffset();
         return result;
     } catch (const BrokerError& error) {
         return {error.code, -1, 0};
@@ -483,13 +526,14 @@ ProduceResult Broker::appendLocked(Topic& topic, Partition& partition,
         }
         incomingBytes += recordSize;
     }
-    if (incomingBytes > maxLogSize || partition.bytes + incomingBytes > maxLogSize) {
+    if (incomingBytes > maxLogSize ||
+        partition.log.bytes() + static_cast<int64_t>(incomingBytes) > maxLogSize) {
         return {Error::RECORD_LIST_TOO_LARGE, -1, 0};
     }
-    const int64_t baseOffset = partition.nextOffset;
+    const int64_t baseOffset = partition.log.nextOffset();
     for (ProducedRecord& input : records) {
         Record record;
-        record.offset = partition.nextOffset++;
+        record.offset = partition.log.nextOffset();
         record.timestamp = input.timestamp < 0 ? nowMillis() : input.timestamp;
         record.key = input.key;
         record.value = input.value;
@@ -499,12 +543,13 @@ ProduceResult Broker::appendLocked(Topic& topic, Partition& partition,
         record.sequence = input.sequence;
         record.transactional = !transactionalID.empty();
         record.transactionalID = transactionalID;
-        partition.bytes += recordBytes(record);
+        if (partition.log.append(record, nullptr) != PartitionLog::Status::OK) {
+            return {Error::UNKNOWN_SERVER_ERROR, -1, 0};
+        }
         partition.timestamp = std::max(partition.timestamp, record.timestamp);
-        partition.records.push_back(std::move(record));
     }
     dirty = true;
-    return {Error::NONE, baseOffset, partition.logStartOffset};
+    return {Error::NONE, baseOffset, partition.log.logStartOffset()};
 }
 
 int16_t Broker::checkSequenceLocked(const std::string& topic, int32_t partition,
@@ -722,7 +767,7 @@ void Broker::txnOffsetCommit(const std::string& transactionalID, int64_t produce
 }
 
 int64_t Broker::lastStableOffsetLocked(const Topic& topic, const Partition& partition) const {
-    int64_t stable = partition.nextOffset;
+    int64_t stable = partition.log.nextOffset();
     for (const auto& entry : producerStates) {
         const ProducerState& producer = entry.second;
         if (producer.stage != ProducerState::Stage::ONGOING) continue;
@@ -741,7 +786,7 @@ void Broker::appendTxnMarkerLocked(Topic& topic, Partition& partition,
                                    const ProducerState& producer, const std::string& transactionalID,
                                    int64_t firstOffset, bool commit) {
     Record marker;
-    marker.offset = partition.nextOffset++;
+    marker.offset = partition.log.nextOffset();
     marker.timestamp = nowMillis();
     marker.producerID = producer.producerID;
     marker.producerEpoch = producer.producerEpoch;
@@ -749,9 +794,8 @@ void Broker::appendTxnMarkerLocked(Topic& topic, Partition& partition,
     marker.control = true;
     marker.controlCommit = commit;
     marker.transactionalID = transactionalID;
-    partition.records.push_back(std::move(marker));
-    partition.bytes += recordBytes(partition.records.back());
-    partition.timestamp = std::max(partition.timestamp, partition.records.back().timestamp);
+    partition.log.append(marker, nullptr);
+    partition.timestamp = std::max(partition.timestamp, marker.timestamp);
     if (!commit) partition.abortedTransactions.push_back({producer.producerID, firstOffset});
 }
 
@@ -762,12 +806,9 @@ void Broker::finishTxnLocked(const std::string& transactionalID, ProducerState& 
         if (!selected || selected->count(entry.first)) completed.push_back(entry.first);
     }
     struct PartitionBackup {
-        Topic* topic;
         Partition* partition;
-        size_t recordCount;
-        size_t bytes;
+        PartitionLog::Checkpoint checkpoint;
         size_t abortedCount;
-        int64_t nextOffset;
         int64_t timestamp;
     };
     std::vector<PartitionBackup> backups;
@@ -779,12 +820,11 @@ void Broker::finishTxnLocked(const std::string& transactionalID, ProducerState& 
         }
         Topic& topic = found->second;
         Partition& partition = topic.partitions.at(key.second);
-        if (partition.nextOffset >= partition.logStartOffset &&
-            partition.bytes + recordBytes(Record{}) > maxLogSize) {
+        if (partition.log.bytes() + static_cast<int64_t>(recordBytes(Record{})) > maxLogSize) {
             throw BrokerError(Error::RECORD_LIST_TOO_LARGE, "transaction marker exceeds log limit");
         }
-        backups.push_back({&topic, &partition, partition.records.size(), partition.bytes,
-                           partition.abortedTransactions.size(), partition.nextOffset, partition.timestamp});
+        backups.push_back({&partition, partition.log.checkpoint(),
+                           partition.abortedTransactions.size(), partition.timestamp});
     }
     if (completed.empty() || completed.size() == producer.partitionOffsets.size()) {
         for (const auto& entry : producer.pendingOffsets) {
@@ -824,10 +864,8 @@ void Broker::finishTxnLocked(const std::string& transactionalID, ProducerState& 
     dirty = true;
     if (flushLocked()) return;
     for (const PartitionBackup& backup : backups) {
-        backup.partition->records.resize(backup.recordCount);
+        backup.partition->log.rollback(backup.checkpoint, backup.checkpoint.nextOffset);
         backup.partition->abortedTransactions.resize(backup.abortedCount);
-        backup.partition->bytes = backup.bytes;
-        backup.partition->nextOffset = backup.nextOffset;
         backup.partition->timestamp = backup.timestamp;
     }
     for (const auto& entry : oldOffsets) groups[entry.first].offsets = entry.second;
@@ -899,28 +937,27 @@ FetchResult Broker::fetch(const std::string& topicName, int32_t partitionID, int
             return {Error::UNKNOWN_TOPIC_OR_PARTITION, -1, -1, -1, {}, {}};
         }
         Partition& partition = found->second;
-        if (offset < partition.logStartOffset || offset > partition.nextOffset) {
-            return {Error::OFFSET_OUT_OF_RANGE, partition.nextOffset, partition.nextOffset,
-                    partition.logStartOffset, {}, {}};
+        const int64_t logStart = partition.log.logStartOffset();
+        const int64_t next = partition.log.nextOffset();
+        if (offset < logStart || offset > next) {
+            return {Error::OFFSET_OUT_OF_RANGE, next, next, logStart, {}, {}};
         }
         FetchResult result;
-        result.highWatermark = partition.nextOffset;
-        result.lastStableOffset = readCommitted ? lastStableOffsetLocked(topic, partition)
-                                                : partition.nextOffset;
-        result.logStartOffset = partition.logStartOffset;
+        result.highWatermark = next;
+        result.lastStableOffset = readCommitted ? lastStableOffsetLocked(topic, partition) : next;
+        result.logStartOffset = logStart;
         if (readCommitted) result.abortedTransactions = partition.abortedTransactions;
         // A fetch with maxBytes == 0 returns metadata only (Kafka semantics);
-        // the loop below always admits the first record to honour the
-        // "one record larger than maxBytes is still returned" rule, so the
-        // empty case must be handled here.
+        // the log read below always admits the first record, so the empty case
+        // is handled here.
         if (maxBytes == 0) return result;
-        size_t bytes = 0;
-        for (const Record& record : partition.records) {
-            if (record.offset < offset || record.offset >= result.lastStableOffset) continue;
-            const size_t size = recordBytes(record);
-            if (!result.records.empty() && bytes + size > static_cast<size_t>(maxBytes)) break;
-            result.records.push_back(record);
-            bytes += size;
+        std::string error;
+        // The log reads from disk at the sparse index position nearest the
+        // request, so cost is O(records returned) not O(log length). It also
+        // honours the "one record larger than maxBytes is still returned" rule.
+        if (partition.log.read(offset, result.lastStableOffset, static_cast<size_t>(maxBytes),
+                               result.records, &error) != PartitionLog::Status::OK) {
+            return {Error::UNKNOWN_SERVER_ERROR, 0, 0, 0, {}, {}};
         }
         return result;
     } catch (const BrokerError& error) {
@@ -939,28 +976,98 @@ OffsetResult Broker::listOffsets(const std::string& topicName, int32_t partition
         auto found = topic.partitions.find(partitionID);
         if (found == topic.partitions.end()) return {-1, -1, Error::UNKNOWN_TOPIC_OR_PARTITION};
         Partition& partition = found->second;
-        const int64_t endOffset = readCommitted ? lastStableOffsetLocked(topic, partition)
-                                                 : partition.nextOffset;
-        if (timestamp == -2) return {partition.logStartOffset, -1, Error::NONE};
+        const int64_t logStart = partition.log.logStartOffset();
+        const int64_t next = partition.log.nextOffset();
+        const int64_t endOffset = readCommitted ? lastStableOffsetLocked(topic, partition) : next;
+        if (timestamp == -2) return {logStart, -1, Error::NONE};
         if (timestamp == -1) return {endOffset, partition.timestamp, Error::NONE};
         if (timestamp == -3) {
             // MAX_TIMESTAMP: the offset/timestamp of the record carrying the
             // largest timestamp, not merely the log end offset.
-            const Record* best = nullptr;
-            for (const Record& record : partition.records) {
-                if (record.offset >= endOffset) break;
-                if (!best || record.timestamp > best->timestamp) best = &record;
+            int64_t maxOffset = -1;
+            int64_t maxTimestamp = -1;
+            std::string maxError;
+            if (partition.log.maxTimestampRecord(endOffset, maxOffset, maxTimestamp, &maxError)
+                == PartitionLog::Status::OK && maxOffset >= 0) {
+                return {maxOffset, maxTimestamp, Error::NONE};
             }
-            if (best) return {best->offset, best->timestamp, Error::NONE};
             return {endOffset, -1, Error::NONE};
         }
-        for (const Record& record : partition.records) {
-            if (record.offset >= endOffset) break;
-            if (record.timestamp >= timestamp) return {record.offset, record.timestamp, Error::NONE};
+        int64_t foundOffset = -1;
+        std::string error;
+        partition.log.offsetForTimestamp(timestamp, endOffset, foundOffset, &error);
+        if (foundOffset < 0 || foundOffset >= endOffset) {
+            // No record at or after the requested timestamp: Kafka returns -1/-1
+            // so offsets_for_times reports None instead of clamping to the end.
+            return {-1, -1, Error::NONE};
         }
-        return {endOffset, -1, Error::NONE};
+        std::vector<Record> batch;
+        if (partition.log.read(foundOffset, foundOffset + 1, 1 << 20, batch, &error) ==
+                PartitionLog::Status::OK &&
+            !batch.empty()) {
+            return {batch.front().offset, batch.front().timestamp, Error::NONE};
+        }
+        return {-1, -1, Error::NONE};
     } catch (const BrokerError& error) {
         return {-1, -1, error.code};
+    }
+}
+
+OffsetResult Broker::deleteRecords(const std::string& topicName, int32_t partitionID,
+                                   int64_t beforeOffset, const std::string& username) {
+    std::lock_guard<std::mutex> lock(mutex);
+    try {
+        Topic& topic = requireTopic(topicName, username, true);
+        auto found = topic.partitions.find(partitionID);
+        if (found == topic.partitions.end()) {
+            return {-1, -1, Error::UNKNOWN_TOPIC_OR_PARTITION};
+        }
+        Partition& partition = found->second;
+        const int64_t target = beforeOffset == -1 ? partition.log.nextOffset() : beforeOffset;
+        if (target < partition.log.logStartOffset() || target > partition.log.nextOffset()) {
+            return {-1, -1, Error::OFFSET_OUT_OF_RANGE};
+        }
+        if (target > partition.log.logStartOffset()) {
+            std::string error;
+            partition.log.deleteBefore(target, &error);
+            partition.log.setLogStartOffset(target);
+            while (!partition.abortedTransactions.empty() &&
+                   partition.abortedTransactions.front().firstOffset < target) {
+                partition.abortedTransactions.erase(partition.abortedTransactions.begin());
+            }
+            dirty = true;
+            flushLocked();
+        }
+        return {partition.log.logStartOffset(), -1, Error::NONE};
+    } catch (const BrokerError& error) {
+        return {-1, -1, error.code};
+    }
+}
+
+void Broker::createPartitions(const std::string& name, int32_t newCount,
+                              const std::string& username) {
+    checkClusterPermission(username);
+    checkWritePermission(name, username);
+    std::lock_guard<std::mutex> lock(mutex);
+    auto found = topicMap.find(name);
+    if (found == topicMap.end()) {
+        throw BrokerError(Error::UNKNOWN_TOPIC_OR_PARTITION, "unknown topic");
+    }
+    const int32_t currentCount = static_cast<int32_t>(found->second.partitions.size());
+    if (newCount <= currentCount || static_cast<size_t>(newCount) > MAX_PARTITIONS) {
+        throw BrokerError(Error::INVALID_PARTITIONS, "invalid partition count");
+    }
+    size_t partitionCount = 0;
+    for (const auto& entry : topicMap) partitionCount += entry.second.partitions.size();
+    if (partitionCount + static_cast<size_t>(newCount - currentCount) > MAX_PARTITIONS) {
+        throw BrokerError(Error::UNKNOWN_SERVER_ERROR, "partition limit reached");
+    }
+    if (!openNewPartitions(found->second, currentCount, newCount)) {
+        throw BrokerError(Error::UNKNOWN_SERVER_ERROR, "cannot create partition log");
+    }
+    dirty = true;
+    if (!flushLocked()) {
+        throw BrokerError(Error::UNKNOWN_SERVER_ERROR, "cannot persist partition creation");
     }
 }
 
@@ -1346,25 +1453,295 @@ std::vector<GroupDescription> Broker::describeGroups(const std::vector<std::stri
 
 bool Broker::flush() {
     std::lock_guard<std::mutex> lock(mutex);
-    return flushLocked();
+    return flushLocked(true);
 }
 
-bool Broker::flushLocked() {
+bool Broker::flushLocked(bool forceCompaction) {
     if (stateFile.empty()) {
         dirty = false;
         return true;
     }
-    try {
-        const bool directorySynced = writeSnapshot(stateFile);
-        dirty = false;
+    // Compact `cleanup.policy=compact` topics before syncing: compaction only
+    // removes records superseded by a newer one, so running it ahead of the
+    // flush can never make a crash lose live data. The hot path throttles the
+    // cleaner like Kafka's background cleaner; an explicit flush (shutdown)
+    // forces it.
+    constexpr int64_t COMPACTION_INTERVAL_MS = 500;
+    const int64_t now = nowMillis();
+    for (auto& topicEntry : topicMap) {
+        if (!topicCompacts(topicEntry.second.configs)) continue;
+        const int64_t deleteRetentionMs = configInteger(topicEntry.second.configs,
+                                                        "delete.retention.ms",
+                                                        24LL * 60 * 60 * 1000);
+        for (auto& partitionEntry : topicEntry.second.partitions) {
+            Partition& partition = partitionEntry.second;
+            if (!forceCompaction &&
+                (now - partition.lastCompactionMs) < COMPACTION_INTERVAL_MS) {
+                continue;
+            }
+            partition.lastCompactionMs = now;
+            std::string error;
+            if (partition.log.compact(deleteRetentionMs, &error) != PartitionLog::Status::OK) {
+                MQTT::logError("cannot compact Kafka log %s-%d: %s", topicEntry.first.c_str(),
+                               partitionEntry.first, error.c_str());
+            }
+        }
+    }
+    // The partition logs are the durable record store, so they are synced first;
+    // the metadata snapshot that follows is the authority on how much of each
+    // log is committed. A crash between the two leaves uncommitted log tails,
+    // which `PartitionLog::open` discards on the next start.
+    for (auto& topicEntry : topicMap) {
+        for (auto& partitionEntry : topicEntry.second.partitions) {
+            std::string error;
+            if (partitionEntry.second.log.sync(&error) != PartitionLog::Status::OK) {
+                MQTT::logError("cannot sync Kafka log %s-%d: %s", topicEntry.first.c_str(),
+                               partitionEntry.first, error.c_str());
+                return false;
+            }
+        }
+    }
+    // `flushLocked` splits persistence exactly as Kafka does: the logs are the
+    // authority, and the offset checkpoint (logStart/next/timestamp) is rewritten
+    // cheaply and in place on every flush, while the heavier snapshot — which
+    // also carries group offsets, transaction state and topic configuration — is
+    // only rewritten when something other than the offsets changed. `dirty` alone
+    // cannot express that, so a fingerprint of the state half gates the rewrite.
+    const uint32_t fingerprint = stateFingerprint();
+    const bool rewriteSnapshot = !statePersisted || fingerprint != lastStateFingerprint;
+    if (!writeOffsetCheckpoint(stateFile + ".offset")) return false;
+    if (rewriteSnapshot) {
+        bool directorySynced = false;
+        try {
+            directorySynced = writeSnapshot(stateFile);
+        } catch (const std::exception& error) {
+            MQTT::logError("cannot persist Kafka state: %s", error.what());
+            return false;
+        }
+        statePersisted = true;
+        lastStateFingerprint = fingerprint;
         if (!directorySynced) {
             MQTT::logError("Kafka state replaced but parent-directory fsync failed");
         }
-        return true;
-    } catch (const std::exception& error) {
-        MQTT::logError("cannot persist Kafka state: %s", error.what());
+    }
+    dirty = false;
+    return true;
+}
+
+std::string Broker::recordLogPath() const {
+    return stateFile + ".log";
+}
+
+std::string Broker::logRoot() const {
+    if (stateFile.empty()) {
+        // Persistence disabled: the logs still need a backing directory, so use
+        // a per-process scratch root. Nothing is expected to survive a restart.
+        return "/tmp/flowmq-kafka-" + std::to_string(::getpid());
+    }
+    return stateFile + ".d";
+}
+
+int64_t Broker::logSegmentBytes() const {
+    return 1024LL * 1024 * 1024;
+}
+
+int64_t Broker::topicSegmentBytes(const Topic& topic) const {
+    const int64_t configured = configInteger(topic.configs, "segment.bytes", -1);
+    return configured >= 1024 ? configured : logSegmentBytes();
+}
+
+bool Broker::openNewPartitions(Topic& topic, int32_t first, int32_t end) {
+    for (int32_t id = first; id < end; ++id) {
+        Partition& partition = topic.partitions[id];
+        std::string error;
+        if (partition.log.open(logRoot(), topic.name, id, 0, 0, topicSegmentBytes(topic),
+                               &error) != PartitionLog::Status::OK) {
+            MQTT::logError("cannot open Kafka log %s-%d: %s", topic.name.c_str(), id,
+                           error.c_str());
+            return false;
+        }
+    }
+    return true;
+}
+
+void Broker::removeTopicLogs(Topic& topic) {
+    for (auto& entry : topic.partitions) entry.second.log.removeAll(nullptr);
+}
+
+namespace {
+
+std::string parentDirectory(const std::string& path) {
+    const size_t slash = path.find_last_of('/');
+    return slash == std::string::npos ? "." : path.substr(0, slash);
+}
+
+} // namespace
+
+// Fingerprint of the *state* half of the snapshot: everything except the
+// per-partition (logStartOffset, nextOffset, timestamp) triple. A pure produce
+// workload only moves those three numbers, so the expensive snapshot rewrite
+// (temp file + rename + directory fsync) can be skipped whenever this value is
+// unchanged and the cheap offset checkpoint written instead. Conservative by
+// construction: any field added here forces a rewrite rather than a stale
+// snapshot.
+uint32_t Broker::stateFingerprint() const {
+    Writer body;
+    body.writeArrayLength(topicMap.size());
+    for (const auto& topicEntry : topicMap) {
+        const Topic& topic = topicEntry.second;
+        body.writeString(topic.name);
+        body.writeArrayLength(topic.configs.size());
+        for (const auto& config : topic.configs) {
+            body.writeString(config.first);
+            body.writeString(config.second);
+        }
+        body.writeArrayLength(topic.partitions.size());
+        for (const auto& partitionEntry : topic.partitions) {
+            body.writeInt32(partitionEntry.first);
+            body.writeArrayLength(partitionEntry.second.abortedTransactions.size());
+            for (const AbortedTransaction& aborted : partitionEntry.second.abortedTransactions) {
+                body.writeInt64(aborted.producerID);
+                body.writeInt64(aborted.firstOffset);
+            }
+        }
+    }
+    size_t offsetCount = 0;
+    for (const auto& group : groups) offsetCount += group.second.offsets.size();
+    body.writeArrayLength(offsetCount);
+    for (const auto& group : groups) {
+        for (const auto& offset : group.second.offsets) {
+            body.writeString(group.first);
+            body.writeString(offset.first.first);
+            body.writeInt32(offset.first.second);
+            body.writeInt64(offset.second);
+        }
+    }
+    body.writeArrayLength(producerStates.size());
+    for (const auto& entry : producerStates) {
+        const ProducerState& producer = entry.second;
+        body.writeString(entry.first);
+        body.writeInt64(producer.producerID);
+        body.writeInt16(producer.producerEpoch);
+        body.writeBoolean(producer.stage == ProducerState::Stage::ONGOING);
+        body.writeInt32(producer.transactionTimeoutMs);
+        body.writeInt64(producer.transactionStartedAt);
+        body.writeArrayLength(producer.partitionOffsets.size());
+        for (const auto& offset : producer.partitionOffsets) {
+            body.writeString(offset.first.first);
+            body.writeInt32(offset.first.second);
+            body.writeInt64(offset.second);
+        }
+        body.writeArrayLength(producer.addedPartitions.size());
+        for (const auto& partition : producer.addedPartitions) {
+            body.writeString(partition.first);
+            body.writeInt32(partition.second);
+        }
+        body.writeArrayLength(producer.pendingGroups.size());
+        for (const std::string& group : producer.pendingGroups) body.writeString(group);
+        body.writeArrayLength(producer.pendingOffsets.size());
+        for (const auto& offset : producer.pendingOffsets) {
+            body.writeString(std::get<0>(offset.first));
+            body.writeString(std::get<1>(offset.first));
+            body.writeInt32(std::get<2>(offset.first));
+            body.writeInt64(offset.second);
+        }
+    }
+    body.writeArrayLength(producerEpochs.size());
+    for (const auto& producer : producerEpochs) {
+        body.writeInt64(producer.first);
+        body.writeInt16(producer.second);
+    }
+    body.writeArrayLength(sequences.size());
+    for (const auto& entry : sequences) {
+        const SequenceState& sequence = entry.second;
+        body.writeString(std::get<0>(entry.first));
+        body.writeInt32(std::get<1>(entry.first));
+        body.writeInt64(std::get<2>(entry.first));
+        body.writeInt16(sequence.producerEpoch);
+        body.writeInt32(sequence.nextSequence);
+        body.writeArrayLength(sequence.offsets.size());
+        for (const auto& offset : sequence.offsets) {
+            body.writeInt32(offset.first);
+            body.writeInt64(offset.second);
+        }
+    }
+    body.writeInt64(nextProducerID);
+    return crc32c(body.finish());
+}
+
+// Offset checkpoint: the per-partition (logStartOffset, nextOffset, timestamp)
+// triple, rewritten in place. Kafka keeps exactly this in
+// `recovery-point-offset-checkpoint`/`log-start-offset-checkpoint` rather than
+// rewriting the whole log metadata atomically, because a torn write is
+// recoverable: the partition logs are the authority and the checkpoint is
+// re-derived from them on the next start.
+bool Broker::writeOffsetCheckpoint(const std::string& path) const {
+    // Model an injected sync failure the way a real one would surface: nothing
+    // is published, so a rollback in the caller leaves the previous checkpoint
+    // intact rather than an advanced one whose fsync never completed.
+    if (failNextFileSync) {
+        failNextFileSync = false;
+        MQTT::logError("cannot sync Kafka offset checkpoint (injected fsync failure)");
         return false;
     }
+    Writer body;
+    body.writeArrayLength(topicMap.size());
+    for (const auto& topicEntry : topicMap) {
+        const Topic& topic = topicEntry.second;
+        body.writeString(topic.name);
+        body.writeArrayLength(topic.partitions.size());
+        for (const auto& partitionEntry : topic.partitions) {
+            const Partition& partition = partitionEntry.second;
+            body.writeInt32(partitionEntry.first);
+            body.writeInt64(partition.log.logStartOffset());
+            body.writeInt64(partition.log.nextOffset());
+            body.writeInt64(partition.timestamp);
+        }
+    }
+    const std::vector<uint8_t> payload = body.finish();
+    Writer output;
+    output.writeInt32(OFFSET_CHECKPOINT_MAGIC);
+    output.writeInt32(1);
+    output.writeInt64(offsetCheckpointGeneration + 1);
+    output.writeInt32(static_cast<int32_t>(payload.size()));
+    output.writeInt32(static_cast<int32_t>(crc32c(payload)));
+    output.writeRaw(payload);
+    const std::vector<uint8_t> bytes = output.finish();
+
+    const int descriptor = ::open(path.c_str(), O_WRONLY | O_CREAT, 0600);
+    if (descriptor < 0) {
+        MQTT::logError("cannot open Kafka offset checkpoint %s: %s", path.c_str(),
+                       std::strerror(errno));
+        return false;
+    }
+    size_t written = 0;
+    while (written < bytes.size()) {
+        const ssize_t count = ::pwrite(descriptor, bytes.data() + written,
+                                       bytes.size() - written, static_cast<off_t>(written));
+        if (count < 0 && errno == EINTR) continue;
+        if (count <= 0) {
+            MQTT::logError("short Kafka offset checkpoint write: %s", std::strerror(errno));
+            ::close(descriptor);
+            return false;
+        }
+        written += static_cast<size_t>(count);
+    }
+    // Drop any tail left over from a longer previous checkpoint so a stale
+    // fragment cannot be mistaken for part of this one.
+    const bool truncated = ::ftruncate(descriptor, static_cast<off_t>(bytes.size())) == 0;
+    if (::fsync(descriptor) != 0) {
+        ::close(descriptor);
+        MQTT::logError("cannot sync Kafka offset checkpoint: %s", std::strerror(errno));
+        return false;
+    }
+    if (!truncated) {
+        ::close(descriptor);
+        MQTT::logError("cannot resize Kafka offset checkpoint");
+        return false;
+    }
+    ::close(descriptor);
+    ++offsetCheckpointGeneration;
+    return true;
 }
 
 bool Broker::writeSnapshot(const std::string& path) const {
@@ -1383,11 +1760,9 @@ bool Broker::writeSnapshot(const std::string& path) const {
         for (const auto& partitionEntry : topic.partitions) {
             const Partition& partition = partitionEntry.second;
             body.writeInt32(partitionEntry.first);
-            body.writeInt64(partition.logStartOffset);
-            body.writeInt64(partition.nextOffset);
+            body.writeInt64(partition.log.logStartOffset());
+            body.writeInt64(partition.log.nextOffset());
             body.writeInt64(partition.timestamp);
-            body.writeArrayLength(partition.records.size());
-            for (const Record& record : partition.records) writeRecord(body, record);
             body.writeArrayLength(partition.abortedTransactions.size());
             for (const AbortedTransaction& aborted : partition.abortedTransactions) {
                 body.writeInt64(aborted.producerID);
@@ -1458,8 +1833,8 @@ bool Broker::writeSnapshot(const std::string& path) const {
     body.writeInt64(nextProducerID);
     const std::vector<uint8_t> payload = body.finish();
     Writer output;
-    output.writeInt32(STATE_MAGIC);
-    output.writeInt32(crc32c(payload));
+    output.writeInt32(STATE_MAGIC_V2);
+    output.writeInt32(static_cast<int32_t>(crc32c(payload)));
     output.writeRaw(payload);
     const std::vector<uint8_t> bytes = output.finish();
     const std::string temporary = path + ".tmp";
@@ -1500,8 +1875,7 @@ bool Broker::writeSnapshot(const std::string& path) const {
         MQTT::logError("injected Kafka parent-directory fsync failure");
         return false;
     }
-    const size_t slash = path.find_last_of('/');
-    const std::string directory = slash == std::string::npos ? "." : path.substr(0, slash);
+    const std::string directory = parentDirectory(path);
     const int directoryDescriptor = ::open(directory.c_str(), O_RDONLY);
     if (directoryDescriptor < 0) {
         MQTT::logError("cannot open Kafka state directory %s: %s", directory.c_str(), std::strerror(errno));
@@ -1520,16 +1894,46 @@ bool Broker::writeSnapshot(const std::string& path) const {
 bool Broker::load() {
     if (stateFile.empty()) return true;
     std::ifstream input(stateFile, std::ios::binary | std::ios::ate);
-    if (!input) return errno == ENOENT;
+    if (!input) {
+        if (::access(stateFile.c_str(), F_OK) == 0) return false;
+        // No snapshot yet: any record log belongs to a state that was never
+        // committed (crash before the first snapshot), so discard it.
+        const std::string log = recordLogPath();
+        if (::unlink(log.c_str()) != 0 && errno != ENOENT) {
+            MQTT::logError("cannot remove orphaned Kafka record log %s: %s", log.c_str(),
+                           std::strerror(errno));
+            return false;
+        }
+        return true;
+    }
     const std::streamoff length = input.tellg();
     if (length < 8 || length > MAX_STATE_BYTES) return false;
     input.seekg(0);
     std::vector<uint8_t> bytes(static_cast<size_t>(length));
     input.read(reinterpret_cast<char*>(bytes.data()), length);
     if (!input) return false;
+
+    // The snapshot holds metadata only. Records live in the per-partition logs,
+    // except for v1 snapshots which carried them inline and are imported once.
+    struct LoadedPartition {
+        int64_t logStart = 0;
+        int64_t next = 0;
+        int64_t timestamp = 0;
+        std::vector<Record> inlineRecords;
+    };
+    std::map<std::pair<std::string, int32_t>, LoadedPartition> loadedPartitions;
+    std::map<std::string, Topic> loadedTopics;
+    std::map<std::string, Group> loadedGroups;
+    std::map<std::string, ProducerState> loadedProducers;
+    std::map<int64_t, int16_t> loadedEpochs;
+    std::map<std::tuple<std::string, int32_t, int64_t>, SequenceState> loadedSequences;
+    int64_t loadedNextProducerID = 1;
+    bool legacy = false;
     try {
         Reader reader(std::move(bytes));
-        if (reader.readInt32() != STATE_MAGIC) return false;
+        const int32_t magic = reader.readInt32();
+        legacy = magic == STATE_MAGIC;
+        if (!legacy && magic != STATE_MAGIC_V2) return false;
         const uint32_t checksum = static_cast<uint32_t>(reader.readInt32());
         std::vector<uint8_t> payload = reader.readRaw(reader.remaining());
         if (crc32c(payload) != checksum) return false;
@@ -1537,7 +1941,6 @@ bool Broker::load() {
         (void)body.readInt32();
         const int32_t topicCount = body.readArrayLength();
         if (static_cast<size_t>(topicCount) > MAX_TOPICS) return false;
-        std::map<std::string, Topic> loadedTopics;
         size_t partitionCount = 0;
         for (int32_t topicIndex = 0; topicIndex < topicCount; ++topicIndex) {
             Topic topic;
@@ -1556,39 +1959,42 @@ bool Broker::load() {
             for (int32_t partitionIndex = 0; partitionIndex < partitions; ++partitionIndex) {
                 const int32_t partitionID = body.readInt32();
                 Partition partition;
-                partition.logStartOffset = body.readInt64();
-                partition.nextOffset = body.readInt64();
+                LoadedPartition loaded;
+                loaded.logStart = body.readInt64();
+                loaded.next = body.readInt64();
                 partition.timestamp = body.readInt64();
-                if (partitionID < 0 || partition.logStartOffset < 0 ||
-                    partition.nextOffset < partition.logStartOffset ||
+                loaded.timestamp = partition.timestamp;
+                if (partitionID < 0 || loaded.logStart < 0 || loaded.next < loaded.logStart ||
                     topic.partitions.count(partitionID)) {
                     return false;
                 }
-                const int32_t recordCount = body.readArrayLength();
-                int64_t expectedOffset = partition.logStartOffset;
-                for (int32_t recordIndex = 0; recordIndex < recordCount; ++recordIndex) {
-                    Record record = readRecord(body);
-                    if (record.offset != expectedOffset++ || (record.control && !record.transactional) ||
-                        (record.transactional && record.transactionalID.empty())) return false;
-                    partition.bytes += recordBytes(record);
-                    partition.records.push_back(std::move(record));
+                int64_t expectedOffset = loaded.logStart;
+                if (legacy) {
+                    const int32_t recordCount = body.readArrayLength();
+                    loaded.inlineRecords.reserve(static_cast<size_t>(recordCount));
+                    for (int32_t recordIndex = 0; recordIndex < recordCount; ++recordIndex) {
+                        Record record = readRecord(body);
+                        if (record.offset != expectedOffset++ || (record.control && !record.transactional) ||
+                            (record.transactional && record.transactionalID.empty())) return false;
+                        loaded.inlineRecords.push_back(std::move(record));
+                    }
+                    if (loaded.next != expectedOffset) return false;
                 }
-                if (partition.nextOffset != expectedOffset) return false;
                 const int32_t abortedCount = body.readArrayLength();
                 for (int32_t i = 0; i < abortedCount; ++i) {
                     AbortedTransaction aborted;
                     aborted.producerID = body.readInt64();
                     aborted.firstOffset = body.readInt64();
-                    if (aborted.producerID < 0 || aborted.firstOffset < partition.logStartOffset ||
-                        aborted.firstOffset >= partition.nextOffset) return false;
+                    if (aborted.producerID < 0 || aborted.firstOffset < loaded.logStart ||
+                        aborted.firstOffset >= loaded.next) return false;
                     partition.abortedTransactions.push_back(aborted);
                 }
+                loadedPartitions[{topic.name, partitionID}] = std::move(loaded);
                 topic.partitions.emplace(partitionID, std::move(partition));
             }
             loadedTopics.emplace(topic.name, std::move(topic));
         }
         const int32_t offsetCount = body.readArrayLength();
-        std::map<std::string, Group> loadedGroups;
         for (int32_t i = 0; i < offsetCount; ++i) {
             const std::string group = body.readString();
             const std::string topic = body.readString();
@@ -1600,7 +2006,6 @@ bool Broker::load() {
                 return false;
             }
         }
-        std::map<std::string, ProducerState> loadedProducers;
         const int32_t producerCount = body.readArrayLength();
         for (int32_t i = 0; i < producerCount; ++i) {
             const std::string key = body.readString();
@@ -1613,16 +2018,16 @@ bool Broker::load() {
             if (key.empty() || producer.producerID < 1 || producer.producerEpoch < 0 ||
                 producer.transactionTimeoutMs < 0 || !loadedProducers.emplace(key, producer).second) return false;
             ProducerState& loaded = loadedProducers.at(key);
-            const int32_t offsetCount = body.readArrayLength();
-            for (int32_t j = 0; j < offsetCount; ++j) {
+            const int32_t partitionOffsetCount = body.readArrayLength();
+            for (int32_t j = 0; j < partitionOffsetCount; ++j) {
                 const std::string topic = body.readString();
                 const int32_t partition = body.readInt32();
                 const int64_t offset = body.readInt64();
                 if (loadedTopics.count(topic) == 0 || loadedTopics.at(topic).partitions.count(partition) == 0 ||
                     offset < 0 || !loaded.partitionOffsets.emplace(std::make_pair(topic, partition), offset).second) return false;
             }
-            const int32_t partitionCount = body.readArrayLength();
-            for (int32_t j = 0; j < partitionCount; ++j) {
+            const int32_t addedCount = body.readArrayLength();
+            for (int32_t j = 0; j < addedCount; ++j) {
                 const std::string topic = body.readString();
                 const int32_t partition = body.readInt32();
                 if (loadedTopics.count(topic) == 0 || loadedTopics.at(topic).partitions.count(partition) == 0 ||
@@ -1643,14 +2048,12 @@ bool Broker::load() {
                     !loaded.pendingOffsets.emplace(std::make_tuple(group, topic, partition), offset).second) return false;
             }
         }
-        std::map<int64_t, int16_t> loadedEpochs;
         const int32_t epochCount = body.readArrayLength();
         for (int32_t i = 0; i < epochCount; ++i) {
             const int64_t producerID = body.readInt64();
             const int16_t epoch = body.readInt16();
             if (producerID < 1 || epoch < 0 || !loadedEpochs.emplace(producerID, epoch).second) return false;
         }
-        std::map<std::tuple<std::string, int32_t, int64_t>, SequenceState> loadedSequences;
         const int32_t sequenceCount = body.readArrayLength();
         for (int32_t i = 0; i < sequenceCount; ++i) {
             const std::string topic = body.readString();
@@ -1663,29 +2066,258 @@ bool Broker::load() {
                 loadedEpochs.count(producerID) == 0 || sequence.producerEpoch < 0 || sequence.nextSequence < 0 ||
                 !loadedSequences.emplace(std::make_tuple(topic, partition, producerID), sequence).second) return false;
             SequenceState& loaded = loadedSequences.at(std::make_tuple(topic, partition, producerID));
-            const int32_t offsetCount = body.readArrayLength();
-            for (int32_t j = 0; j < offsetCount; ++j) {
+            const int32_t sequenceOffsetCount = body.readArrayLength();
+            for (int32_t j = 0; j < sequenceOffsetCount; ++j) {
                 const int32_t number = body.readInt32();
                 const int64_t offset = body.readInt64();
                 if (number < 0 || offset < 0 || !loaded.offsets.emplace(number, offset).second) return false;
             }
         }
-        int64_t loadedNextProducerID = body.readInt64();
+        loadedNextProducerID = body.readInt64();
         if (loadedNextProducerID < 1) return false;
-        for (const auto& producer : loadedEpochs) loadedNextProducerID = std::max(loadedNextProducerID, producer.first + 1);
         if (body.remaining() != 0) return false;
-        std::lock_guard<std::mutex> lock(mutex);
-        topicMap = std::move(loadedTopics);
-        groups = std::move(loadedGroups);
-        producerStates = std::move(loadedProducers);
-        producerEpochs = std::move(loadedEpochs);
-        sequences = std::move(loadedSequences);
-        nextProducerID = loadedNextProducerID;
-        dirty = false;
-        return true;
     } catch (const std::exception&) {
         return false;
     }
+
+    // The offset checkpoint carries the per-partition (logStartOffset,
+    // nextOffset, timestamp) triple and is written on every flush, while the
+    // snapshot is only rewritten when something else about the broker changed.
+    // It is authoritative for the log tail: the segment files are synced first,
+    // so a checkpoint can never claim more than the log already holds.
+    bool checkpointUsable = false;
+    if (!legacy) {
+        const std::string checkpointPath = stateFile + ".offset";
+        std::ifstream checkpointInput(checkpointPath, std::ios::binary);
+        if (checkpointInput) {
+            std::vector<uint8_t> headerBuffer(24);
+            checkpointInput.read(reinterpret_cast<char*>(headerBuffer.data()), headerBuffer.size());
+            if (checkpointInput.gcount() == static_cast<std::streamsize>(headerBuffer.size())) {
+                Reader header(headerBuffer);
+                const int32_t magic = header.readInt32();
+                const int32_t version = header.readInt32();
+                header.readInt64(); // generation: monotonic, not needed to decode
+                const int32_t payloadLength = header.readInt32();
+                const int32_t storedChecksum = header.readInt32();
+                if (magic == OFFSET_CHECKPOINT_MAGIC && version == 1 && payloadLength > 0 &&
+                    static_cast<int64_t>(payloadLength) <= MAX_STATE_BYTES) {
+                    std::vector<uint8_t> payload(static_cast<size_t>(payloadLength));
+                    checkpointInput.read(reinterpret_cast<char*>(payload.data()), payloadLength);
+                    if (checkpointInput.gcount() == static_cast<std::streamsize>(payloadLength) &&
+                        crc32c(payload) == static_cast<uint32_t>(storedChecksum)) {
+                        try {
+                            Reader body(std::move(payload));
+                            const int32_t topicCount = body.readArrayLength();
+                            if (topicCount <= MAX_TOPICS) {
+                                for (int32_t topicIndex = 0; topicIndex < topicCount; ++topicIndex) {
+                                    const std::string topic = body.readString();
+                                    const int32_t partitions = body.readArrayLength();
+                                    if (partitions < 1 || partitions > MAX_PARTITIONS) break;
+                                    for (int32_t partitionIndex = 0; partitionIndex < partitions;
+                                         ++partitionIndex) {
+                                        const int32_t partitionID = body.readInt32();
+                                        const int64_t logStart = body.readInt64();
+                                        const int64_t next = body.readInt64();
+                                        const int64_t timestamp = body.readInt64();
+                                        auto found = loadedPartitions.find({topic, partitionID});
+                                        if (found == loadedPartitions.end()) continue;
+                                        if (logStart < 0 || next < logStart) break;
+                                        found->second.logStart = logStart;
+                                        found->second.next = next;
+                                        found->second.timestamp = timestamp;
+                                        checkpointUsable = true;
+                                    }
+                                }
+                            }
+                        } catch (const std::exception&) {
+                            // A torn checkpoint is recoverable: fall back to the
+                            // offsets embedded in the snapshot.
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Open each partition log, importing inline v1 records into an empty log.
+    for (auto& topicEntry : loadedTopics) {
+        for (auto& partitionEntry : topicEntry.second.partitions) {
+            LoadedPartition& loaded = loadedPartitions[{topicEntry.first, partitionEntry.first}];
+            PartitionLog& log = partitionEntry.second.log;
+            partitionEntry.second.timestamp = loaded.timestamp;
+            std::string error;
+            // Without a usable offset checkpoint the segment files are the only
+            // authority left (Kafka rebuilds its recovery point the same way), so
+            // ask the log to recover its own offsets instead of trusting the
+            // snapshot's stale copy. A pending legacy record log is the exception:
+            // it still has to be replayed against the snapshot's offsets.
+            const bool deriveOffsets = !legacy && !checkpointUsable &&
+                                       ::access(recordLogPath().c_str(), F_OK) != 0;
+            auto status = log.open(logRoot(), topicEntry.first, partitionEntry.first,
+                                   loaded.logStart, loaded.next, topicSegmentBytes(topicEntry.second),
+                                   &error, deriveOffsets);
+            if (status == PartitionLog::Status::MISSING) {
+                // No data on disk: rebuild an empty log and import whatever
+                // source is available (inline v1 records or a legacy .log).
+                status = log.open(logRoot(), topicEntry.first, partitionEntry.first,
+                                  loaded.logStart, loaded.logStart,
+                                  topicSegmentBytes(topicEntry.second), &error);
+            }
+            if (status != PartitionLog::Status::OK) {
+                MQTT::logError("cannot open Kafka log %s-%d: %s", topicEntry.first.c_str(),
+                               partitionEntry.first, error.c_str());
+                return false;
+            }
+            for (const Record& record : loaded.inlineRecords) {
+                // A partially migrated snapshot can be replayed: anything the log
+                // already holds is skipped instead of being appended twice.
+                if (record.offset < log.nextOffset()) continue;
+                if (log.append(record, &error) != PartitionLog::Status::OK) {
+                    MQTT::logError("cannot import Kafka record %s-%d: %s", topicEntry.first.c_str(),
+                                   partitionEntry.first, error.c_str());
+                    return false;
+                }
+            }
+            loaded.inlineRecords.clear();
+        }
+    }
+
+    // Replay a legacy single-file record log into any partition that is still
+    // short, then remove it. This upgrades state written by earlier versions.
+    bool needsRewrite = false;
+    bool migratedLegacy = false;
+    const std::string legacyPath = recordLogPath();
+    if (::access(legacyPath.c_str(), F_OK) == 0) {
+        std::ifstream logInput(legacyPath, std::ios::binary);
+        int64_t goodBytes = 0;
+        bool truncated = false;
+        uint8_t header[8];
+        while (logInput) {
+            logInput.read(reinterpret_cast<char*>(header), sizeof(header));
+            const std::streamsize headerBytes = logInput.gcount();
+            if (headerBytes == 0) break;
+            if (headerBytes != static_cast<std::streamsize>(sizeof(header))) {
+                truncated = true;
+                break;
+            }
+            const int32_t entryLength = static_cast<int32_t>(
+                (static_cast<uint32_t>(header[0]) << 24) | (static_cast<uint32_t>(header[1]) << 16) |
+                (static_cast<uint32_t>(header[2]) << 8) | header[3]);
+            const uint32_t checksum = (static_cast<uint32_t>(header[4]) << 24) |
+                                      (static_cast<uint32_t>(header[5]) << 16) |
+                                      (static_cast<uint32_t>(header[6]) << 8) | header[7];
+            if (entryLength <= 0 || static_cast<int64_t>(entryLength) > MAX_STATE_BYTES) {
+                truncated = true;
+                break;
+            }
+            std::vector<uint8_t> entryPayload(static_cast<size_t>(entryLength));
+            logInput.read(reinterpret_cast<char*>(entryPayload.data()), entryLength);
+            if (logInput.gcount() != static_cast<std::streamsize>(entryLength) ||
+                crc32c(entryPayload) != checksum) {
+                truncated = true;
+                break;
+            }
+            std::string entryTopic;
+            int32_t entryPartition = 0;
+            Record record;
+            try {
+                Reader entry(entryPayload);
+                entryTopic = entry.readString();
+                entryPartition = entry.readInt32();
+                record = readRecord(entry);
+                if (entry.remaining() != 0) throw ProtocolError("trailing record log data");
+                if (record.control && !record.transactional) throw ProtocolError("invalid control record");
+                if (record.transactional && record.transactionalID.empty()) {
+                    throw ProtocolError("invalid transactional record");
+                }
+            } catch (const std::exception&) {
+                truncated = true;
+                break;
+            }
+            goodBytes += static_cast<int64_t>(sizeof(header)) + entryLength;
+            auto topicEntry = loadedTopics.find(entryTopic);
+            if (topicEntry == loadedTopics.end()) continue;
+            auto partitionEntry = topicEntry->second.partitions.find(entryPartition);
+            if (partitionEntry == topicEntry->second.partitions.end()) continue;
+            LoadedPartition& loaded = loadedPartitions[{entryTopic, entryPartition}];
+            PartitionLog& log = partitionEntry->second.log;
+            if (record.offset < loaded.logStart || record.offset >= loaded.next) continue;
+            if (record.offset < log.nextOffset()) continue;
+            if (record.offset != log.nextOffset()) {
+                truncated = true;
+                break;
+            }
+            if (log.append(record, nullptr) != PartitionLog::Status::OK) {
+                MQTT::logError("cannot replay Kafka record %s-%d", entryTopic.c_str(), entryPartition);
+                return false;
+            }
+            migratedLegacy = true;
+        }
+        if (truncated) {
+            if (::truncate(legacyPath.c_str(), goodBytes) != 0) {
+                MQTT::logError("cannot truncate the Kafka record log tail: %s", std::strerror(errno));
+            }
+            needsRewrite = true;
+        }
+    }
+
+    // Every log must now cover exactly its committed range. When the offset
+    // checkpoint was unusable the log recovered its own end offset, so adopt it
+    // rather than rejecting the state; the unacknowledged tail becomes committed,
+    // which is what an unclean Kafka restart does too.
+    for (auto& topicEntry : loadedTopics) {
+        for (auto& partitionEntry : topicEntry.second.partitions) {
+            LoadedPartition& loaded = loadedPartitions[{topicEntry.first, partitionEntry.first}];
+            PartitionLog& log = partitionEntry.second.log;
+            if (!legacy && !checkpointUsable &&
+                ::access(recordLogPath().c_str(), F_OK) != 0) {
+                if (loaded.next != log.nextOffset() || loaded.logStart != log.logStartOffset()) {
+                    loaded.logStart = log.logStartOffset();
+                    loaded.next = log.nextOffset();
+                    needsRewrite = true;
+                }
+                continue;
+            }
+            if (log.logStartOffset() != loaded.logStart || log.nextOffset() != loaded.next) {
+                MQTT::logError("Kafka log %s-%d covers [%lld,%lld) but state expects [%lld,%lld)",
+                               topicEntry.first.c_str(), partitionEntry.first,
+                               static_cast<long long>(log.logStartOffset()),
+                               static_cast<long long>(log.nextOffset()),
+                               static_cast<long long>(loaded.logStart),
+                               static_cast<long long>(loaded.next));
+                return false;
+            }
+        }
+    }
+    if (migratedLegacy || legacy) {
+        if (::unlink(legacyPath.c_str()) != 0 && errno != ENOENT) {
+            MQTT::logError("cannot remove migrated Kafka record log %s: %s", legacyPath.c_str(),
+                           std::strerror(errno));
+            return false;
+        }
+        needsRewrite = true;
+    }
+    for (const auto& producer : loadedEpochs) {
+        loadedNextProducerID = std::max(loadedNextProducerID, producer.first + 1);
+    }
+    std::lock_guard<std::mutex> lock(mutex);
+    topicMap = std::move(loadedTopics);
+    groups = std::move(loadedGroups);
+    producerStates = std::move(loadedProducers);
+    producerEpochs = std::move(loadedEpochs);
+    sequences = std::move(loadedSequences);
+    nextProducerID = loadedNextProducerID;
+    dirty = needsRewrite;
+    // Remember what is already durable so the next flush only rewrites the
+    // snapshot when the state half actually changed.
+    statePersisted = ::access(stateFile.c_str(), F_OK) == 0;
+    lastStateFingerprint = statePersisted ? stateFingerprint() : 0;
+    // A pending rewrite (legacy snapshot upgrade, recovered offsets, dropped
+    // legacy record log) means the bytes on disk are not a faithful copy of the
+    // in-memory state, so the next flush must install a new snapshot even though
+    // the state fingerprint alone would say nothing changed.
+    if (needsRewrite) statePersisted = false;
+    return true;
 }
 
 } // namespace Kafka
