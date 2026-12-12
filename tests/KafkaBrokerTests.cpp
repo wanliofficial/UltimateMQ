@@ -240,6 +240,52 @@ TEST(KafkaBrokerTest, TopicDeletionPurgesPersistedReferences) {
     std::remove(path.c_str());
 }
 
+TEST(KafkaBrokerTest, StaticMembershipFencesReplacedIncarnations) {
+    Broker broker;
+    broker.createTopic("events", 2, 1, {}, {});
+    const std::vector<uint8_t> metadata = {1, 2, 3};
+    // KIP-394: a dynamic member that presents no id is handed MEMBER_ID_REQUIRED.
+    const JoinGroupResult pending = broker.joinGroupWith(
+        "grp", "", "client", "127.0.0.1", 10000, 3000, "consumer", "range", 10000, metadata,
+        {}, std::chrono::milliseconds(0), "", /*requireKnownMemberId=*/true);
+    EXPECT_EQ(pending.error, Error::MEMBER_ID_REQUIRED);
+    EXPECT_EQ(pending.generation, -1);
+    EXPECT_FALSE(pending.memberID.empty());
+
+    // A static member joins by instance id alone.
+    auto first = broker.joinGroupWith("grp", "", "client", "127.0.0.1", 10000, 3000,
+                                      "consumer", "range", 10000, metadata, {},
+                                      std::chrono::milliseconds(0), "inst-1");
+    EXPECT_EQ(first.error, Error::NONE);
+    EXPECT_FALSE(first.memberID.empty());
+
+    // A second incarnation with the same instance id replaces the first and
+    // gets a fresh member id.
+    auto second = broker.joinGroupWith("grp", "", "client", "127.0.0.1", 10000, 3000,
+                                       "consumer", "range", 10000, metadata, {},
+                                       std::chrono::milliseconds(0), "inst-1");
+    EXPECT_EQ(second.error, Error::NONE);
+    EXPECT_NE(second.memberID, first.memberID);
+
+    // The replaced incarnation is fenced on its next heartbeat; the live one is
+    // not.
+    const BrokerError fenced = [&] {
+        try {
+            broker.heartbeatGroup("grp", first.memberID, first.generation, {}, "inst-1");
+        } catch (const BrokerError& error) {
+            return error;
+        }
+        return BrokerError(Error::NONE, "");
+    }();
+    EXPECT_EQ(fenced.code, Error::FENCED_INSTANCE_ID);
+    EXPECT_NO_THROW(broker.heartbeatGroup("grp", second.memberID, second.generation, {}, "inst-1"));
+
+    // Committing offsets as the fenced incarnation is rejected too.
+    EXPECT_THROW(broker.commitOffset("grp", first.generation, first.memberID, "events", 0, 1, {},
+                                     -1, "inst-1"),
+                 BrokerError);
+}
+
 TEST(KafkaBrokerTest, CoordinatesBasicConsumerGroup) {
     Broker broker;
     const std::vector<uint8_t> metadata = {1, 2, 3};
