@@ -67,6 +67,8 @@ constexpr int16_t UNKNOWN_COMPRESSION_TYPE = 76;
 constexpr int16_t INVALID_RECORD = 87;
 constexpr int16_t INVALID_TIMESTAMP_RECORD = 89;
 constexpr int16_t TRANSACTIONAL_ID_AUTHORIZATION_FAILED = 53;
+//! KIP-516: a Metadata v12 lookup by topic id found no topic with that id.
+constexpr int16_t UNKNOWN_TOPIC_ID = 100;
 } // namespace Error
 
 } // namespace Kafka

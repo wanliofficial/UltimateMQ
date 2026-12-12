@@ -212,13 +212,15 @@ Broker::Broker(MQTT::Auth* auth, int32_t brokerID, std::string stateFile,
       allowTopicAutoCreate(allowTopicAutoCreate) {}
 
 void Broker::checkWritePermission(const std::string& topic, const std::string& username) const {
-    if (auth && auth->isKafkaTopicForbidden(username, topic, true)) {
+    if (auth && auth->isKafkaTopicForbidden(username, topic,
+                                            MQTT::Auth::KafkaTopicOperation::WRITE)) {
         throw BrokerError(Error::TOPIC_AUTHORIZATION_FAILED, "topic write denied");
     }
 }
 
 void Broker::checkReadPermission(const std::string& topic, const std::string& username) const {
-    if (auth && auth->isKafkaTopicForbidden(username, topic, false)) {
+    if (auth && auth->isKafkaTopicForbidden(username, topic,
+                                            MQTT::Auth::KafkaTopicOperation::READ)) {
         throw BrokerError(Error::TOPIC_AUTHORIZATION_FAILED, "topic read denied");
     }
 }
@@ -355,10 +357,16 @@ std::vector<TopicMetadata> Broker::topics(const std::vector<std::string>& reques
                                           const std::string& username, bool allTopics) {
     std::lock_guard<std::mutex> lock(mutex);
     std::vector<TopicMetadata> result;
+    auto describable = [&](const std::string& name) {
+        return !auth || !auth->isKafkaTopicForbidden(
+                            username, name, MQTT::Auth::KafkaTopicOperation::DESCRIBE);
+    };
     if (requested.empty()) {
         if (!allTopics) return result;
         for (const auto& entry : topicMap) {
-            if (!auth || !auth->isKafkaTopicForbidden(username, entry.first, false)) {
+            // With no topic named explicitly, Kafka omits the topics the caller
+            // may not describe rather than admitting they exist.
+            if (describable(entry.first)) {
                 result.push_back({entry.first, entry.second.configs, Error::NONE});
             }
         }
@@ -366,9 +374,12 @@ std::vector<TopicMetadata> Broker::topics(const std::vector<std::string>& reques
     }
     for (const std::string& name : requested) {
         auto found = topicMap.find(name);
+        // Auto-creation is a CREATE on the topic, not a write (KafkaApis falls
+        // back to TOPIC CREATE when the caller has no cluster-wide CREATE).
         if (found == topicMap.end() && allowAutoCreate && allowTopicAutoCreate &&
             validTopicName(name) && topicMap.size() < MAX_TOPICS &&
-            (!auth || !auth->isKafkaTopicForbidden(username, name, true))) {
+            (!auth || !auth->isKafkaTopicForbidden(
+                          username, name, MQTT::Auth::KafkaTopicOperation::CREATE))) {
             Topic topic;
             topic.name = name;
             if (!openNewPartitions(topic, 0, 1)) continue;
@@ -379,13 +390,51 @@ std::vector<TopicMetadata> Broker::topics(const std::vector<std::string>& reques
                 found = topicMap.end();
             }
         }
-        if (found == topicMap.end() || (auth && auth->isKafkaTopicForbidden(username, name, false))) {
+        if (found == topicMap.end()) {
             result.push_back({name, {}, Error::UNKNOWN_TOPIC_OR_PARTITION});
+        } else if (!describable(name)) {
+            // A named topic the caller may not describe is reported as
+            // unauthorized, not as missing: Kafka only hides existence in the
+            // "all topics" listing above.
+            result.push_back({name, {}, Error::TOPIC_AUTHORIZATION_FAILED});
         } else {
             result.push_back({name, found->second.configs, Error::NONE});
         }
     }
     return result;
+}
+
+std::vector<uint8_t> topicIDFor(const std::string& name) {
+    uint64_t hi = 1469598103934665603ULL; // FNV-1a offset basis
+    uint64_t lo = 1099511628211ULL;       // a different seed for the low half
+    for (unsigned char ch : name) {
+        hi = (hi ^ ch) * 1099511628211ULL;
+        lo = (lo ^ static_cast<unsigned char>(ch + 0x9e)) * 1099511628211ULL;
+    }
+    std::vector<uint8_t> id(16);
+    for (int i = 0; i < 8; ++i) {
+        id[i] = static_cast<uint8_t>(hi >> (8 * (7 - i)));
+        id[8 + i] = static_cast<uint8_t>(lo >> (8 * (7 - i)));
+    }
+    id[6] = static_cast<uint8_t>((id[6] & 0x0f) | 0x40); // version 4
+    id[8] = static_cast<uint8_t>((id[8] & 0x3f) | 0x80); // RFC 4122 variant
+    return id;
+}
+
+std::optional<std::string> Broker::topicNameForID(const std::vector<uint8_t>& id) const {
+    std::lock_guard<std::mutex> lock(mutex);
+    for (const auto& entry : topicMap) {
+        if (topicIDFor(entry.first) == id) return entry.first;
+    }
+    return std::nullopt;
+}
+
+int32_t Broker::aclAuthorizedOperations(const std::string& username, int8_t resourceType,
+                                        const std::string& resourceName) const {
+    // Without an auth store there is no authorizer, and Kafka's AuthHelper then
+    // reports every operation the resource type supports.
+    return auth ? auth->kafkaAuthorizedOperations(username, resourceType, resourceName)
+                : MQTT::Auth::allAclOperations(resourceType);
 }
 
 const std::string& Broker::clusterID() const {
@@ -781,7 +830,8 @@ Broker::addPartitionsToTxn(const std::string& transactionalID, int64_t producerI
         auto found = topicMap.find(topic.first);
         for (int32_t partition : topic.second) {
             int16_t error = Error::NONE;
-            if (auth && auth->isKafkaTopicForbidden(username, topic.first, true)) {
+            if (auth && auth->isKafkaTopicForbidden(username, topic.first,
+                                                    MQTT::Auth::KafkaTopicOperation::WRITE)) {
                 error = Error::TOPIC_AUTHORIZATION_FAILED;
             } else if (found == topicMap.end() || found->second.partitions.count(partition) == 0) {
                 error = Error::UNKNOWN_TOPIC_OR_PARTITION;
@@ -2109,7 +2159,8 @@ std::vector<LogDirPartitionInfo> Broker::logDirInfo(
     std::vector<LogDirPartitionInfo> result;
     auto addPartition = [&](const std::string& topicName, int32_t partitionID,
                             const Partition& partition) {
-        if (auth && auth->isKafkaTopicForbidden(username, topicName, false)) return;
+        if (auth && auth->isKafkaTopicForbidden(username, topicName,
+                                                MQTT::Auth::KafkaTopicOperation::DESCRIBE)) return;
         LogDirPartitionInfo info;
         info.topic = topicName;
         info.partition = partitionID;

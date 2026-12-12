@@ -91,11 +91,23 @@ public:
     bool isKafkaForbidden(const std::string& username, const std::string& resource,
                           KafkaOperation operation) const;
 
+    //! The topic operations the broker gates on. Metadata is gated on DESCRIBE,
+    //! fetch on READ, produce on WRITE and auto-creation on CREATE, exactly as
+    //! KafkaApis maps them onto AclOperation.
+    enum class KafkaTopicOperation { READ, WRITE, DESCRIBE, CREATE };
+
     //! True when a Kafka *topic* operation is forbidden. This is the Kafka
     //! counterpart of isForbidden(): the legacy MQTT-style topic rules and the
     //! Kafka ACL bindings both apply, and a DENY binding vetoes a legacy grant.
     bool isKafkaTopicForbidden(const std::string& username, const std::string& topic,
-                               bool write) const;
+                               KafkaTopicOperation operation) const;
+
+    //! The KIP-430 authorized-operations bitfield for one resource: every
+    //! operation in AclEntry.supportedOperations(resourceType) that the caller
+    //! may perform, encoded as `1 << AclOperation.code`. Kafka's AuthHelper
+    //! returns the same field for Metadata/DescribeCluster.
+    int32_t kafkaAuthorizedOperations(const std::string& username, int8_t resourceType,
+                                      const std::string& resourceName) const;
 
     // ---- Kafka ACL bindings (APIs 29/30/31) --------------------------------
     //
@@ -152,6 +164,11 @@ public:
     //! Validate a create request the way Kafka's AclBinding constructor does.
     //! Returns an empty string when valid, otherwise the INVALID_REQUEST text.
     static std::string validateAclBinding(const AclBinding& binding);
+
+    //! AclEntry.supportedOperations(resourceType), as a bitfield. Used when no
+    //! auth store is attached at all (Kafka returns every supported operation
+    //! when no authorizer is configured).
+    static int32_t allAclOperations(int8_t resourceType);
 
     std::vector<AclBinding> describeAcls(const AclFilter& filter) const;
     //! Append bindings that are not already present (create is idempotent, so a
@@ -214,6 +231,17 @@ private:
     enum class AclDecision { Allowed, Forbidden, NoOpinion };
     AclDecision evaluateAclBindings(const std::string& username, int8_t resourceType,
                                     const std::string& resourceName, int8_t operation) const;
+    //! One operation on one resource, bindings first and then the legacy ACL
+    //! file, mirroring evaluateAclBindings() followed by the per-resource
+    //! allow.everyone.if.no.acl.found fallback. \p legacyName is the name the
+    //! file rules use (the CLUSTER resource is "cluster" there, but
+    //! "kafka-cluster" in a binding).
+    bool kafkaResourceAllowed(const std::string& username, int8_t resourceType,
+                              const std::string& resourceName, int8_t operation,
+                              const std::string& legacyName) const;
+    //! True when a legacy ACL-file rule grants \p operation on \p resource.
+    bool legacyKafkaGrant(const std::string& username, const std::string& resource,
+                          KafkaOperation operation) const;
     static bool filterMatchesBinding(const AclFilter& filter, const AclBinding& binding);
     static bool bindingNameMatches(int8_t patternType, const std::string& pattern,
                                    const std::string& name);

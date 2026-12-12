@@ -84,7 +84,7 @@ void skipTags(Reader& reader, const char* location) {
 const std::vector<APIRange>& apiRanges() {
     static const std::vector<APIRange> ranges = {
         {PRODUCE, 0, 3},          {FETCH, 0, 4},
-        {METADATA, 0, 7},         {LIST_OFFSETS, 0, 4},
+        {METADATA, 0, 12},        {LIST_OFFSETS, 0, 4},
         {OFFSET_FOR_LEADER_EPOCH, 0, 3},
         {OFFSET_COMMIT, 0, 2},    {OFFSET_FETCH, 0, 1},
         {FIND_COORDINATOR, 0, 1}, {JOIN_GROUP, 0, 1},
@@ -126,6 +126,9 @@ bool isFlexible(int16_t apiKey, int16_t apiVersion) {
     case DESCRIBE_TRANSACTIONS:
     case LIST_TRANSACTIONS:
         return true;
+    case METADATA:
+        // KIP-482: Metadata became flexible in v9, before it gained topic ids.
+        return apiVersion >= 9;
     case DESCRIBE_ACLS:
     case CREATE_ACLS:
     case DELETE_ACLS:
@@ -173,57 +176,198 @@ void writeApiVersions(Writer& writer, int16_t version, int16_t error = Error::NO
 
 void writeMetadata(Writer& writer, Broker& broker, Reader& reader,
                    int16_t version, const std::string& username) {
-    const int32_t requestedCount = reader.readNullableArrayLength();
-    std::vector<std::string> requested;
-    for (int32_t i = 0; i < requestedCount; ++i) requested.push_back(reader.readString());
+    const bool flexible = version >= 9;
     // Kafka Metadata v0-v3 requests contain only Topics; v1 adds fields to the response.
     // For v0 the Topics array is rigid (no null marker): an *empty* array means
     // "metadata for all topics", the way librdkafka-era clients ask. v1 keeps
     // the nullable form, where only the null (-1) length means all topics.
+    // KIP-482 turns the array (still nullable) into a compact array at v9.
+    const int32_t requestedCount = flexible ? reader.readCompactNullableArrayLength()
+                                            : reader.readNullableArrayLength();
+    struct RequestedTopic {
+        std::string name;                 // empty when the request named an id only
+        std::vector<uint8_t> id;          // v10+; all zero when absent
+        bool hasID = false;
+        bool hasName = false;
+    };
+    std::vector<RequestedTopic> requested;
+    if (requestedCount > 0) requested.reserve(static_cast<size_t>(requestedCount));
+    for (int32_t i = 0; i < requestedCount; ++i) {
+        RequestedTopic topic;
+        // v10 adds the topic id ahead of the name; v10 and v11 require the name
+        // to be set while v12 allows a lookup by id alone.
+        if (version >= 10) {
+            topic.id = reader.readRaw(16);
+            topic.hasID = true;
+        }
+        if (version >= 10) {
+            // The nullable form has no "was it null" signal in Reader; an empty
+            // topic name is invalid anyway, so it stands in for null.
+            topic.name = reader.readCompactNullableString();
+        } else {
+            topic.name = flexible ? reader.readCompactString() : reader.readString();
+        }
+        // KIP-482 gives every struct its own tagged-field section, including
+        // each element of an array: v9+ carries one varint per topic.
+        if (flexible) skipTags(reader, "metadata request topic");
+        topic.hasName = !topic.name.empty();
+        requested.push_back(std::move(topic));
+    }
     // Kafka Metadata v4 adds allow_auto_topic_creation after the topics array.
     if (version >= 4) (void)reader.readBoolean();
+    // KIP-430: the caller may ask for the cluster (v8-10, deprecated in v11 in
+    // favour of DescribeCluster) and per-topic authorized operations (v8+).
+    const bool includeClusterOperations = version >= 8 && version <= 10 && reader.readBoolean();
+    const bool includeTopicOperations = version >= 8 && reader.readBoolean();
+    if (flexible) skipTags(reader, "metadata request");
+
+    // A topic id takes precedence: Kafka resolves the whole request by id when
+    // any id is present, and ignores the names in that request.
+    const auto zeroID = std::vector<uint8_t>(16, 0);
+    bool useTopicIDs = false;
+    for (const RequestedTopic& topic : requested) {
+        if (topic.hasID && topic.id != zeroID) useTopicIDs = true;
+    }
+    std::vector<std::string> requestedNames;
+    std::vector<std::vector<uint8_t>> unknownIDs;
+    if (useTopicIDs) {
+        for (const RequestedTopic& topic : requested) {
+            if (!topic.hasID || topic.id == zeroID) continue;
+            const std::optional<std::string> name = broker.topicNameForID(topic.id);
+            if (!name) {
+                unknownIDs.push_back(topic.id);
+                continue;
+            }
+            if (std::find(requestedNames.begin(), requestedNames.end(), *name) ==
+                requestedNames.end()) {
+                requestedNames.push_back(*name);
+            }
+        }
+    } else {
+        for (const RequestedTopic& topic : requested) {
+            if (!topic.hasName) continue;
+            if (std::find(requestedNames.begin(), requestedNames.end(), topic.name) ==
+                requestedNames.end()) {
+                requestedNames.push_back(topic.name);
+            }
+        }
+    }
+
     // Response layout: throttle_time_ms (v3+), brokers, cluster_id (v2+),
-    // controller_id (v1+), topics. Each broker carries a nullable rack (v1+).
+    // controller_id (v1+), topics, cluster_authorized_operations (v8-10).
+    // Every array and string switches to the compact encoding at v9.
     if (version >= 3) writer.writeInt32(0);
-    writer.writeArrayLength(1);
+    if (flexible) writer.writeCompactArrayLength(1); else writer.writeArrayLength(1);
     writer.writeInt32(broker.brokerID());
-    writer.writeString(broker.advertisedHost());
+    if (flexible) writer.writeCompactString(broker.advertisedHost());
+    else writer.writeString(broker.advertisedHost());
     writer.writeInt32(broker.advertisedPort());
     if (version >= 1) {
-        writer.writeNullableString(nullptr);
+        // v1 adds the nullable rack. This broker has none.
+        if (flexible) writer.writeCompactNullableString(nullptr);
+        else writer.writeNullableString(nullptr);
     }
+    if (flexible) writer.writeUnsignedVarint(0);   // broker tagged fields
     if (version >= 2) {
         const std::string& clusterID = broker.clusterID();
-        writer.writeNullableString(&clusterID);
+        if (flexible) writer.writeCompactNullableString(&clusterID);
+        else writer.writeNullableString(&clusterID);
     }
     if (version >= 1) writer.writeInt32(broker.brokerID());
 
     const bool allTopics = requestedCount < 0 || (version == 0 && requestedCount == 0);
-    const std::vector<TopicMetadata> topics = broker.topics(requested, true, username, allTopics);
-    writer.writeArrayLength(topics.size());
+    const std::vector<TopicMetadata> topics = broker.topics(requestedNames, true, username, allTopics);
+
+    // The metadata Kafka could not resolve by id comes first, mirroring
+    // KafkaApis' unknownTopicIdsTopicMetadata.
+    if (flexible) writer.writeCompactArrayLength(unknownIDs.size() + topics.size());
+    else writer.writeArrayLength(unknownIDs.size() + topics.size());
+    for (const std::vector<uint8_t>& id : unknownIDs) {
+        writer.writeInt16(Error::UNKNOWN_TOPIC_ID);
+        if (version >= 12) {
+            writer.writeCompactNullableString(nullptr);  // no name can be disclosed
+        } else if (flexible) {
+            // v10/v11 make the name non-nullable, so Kafka sends an empty string
+            // for a topic it could only identify by an unknown id.
+            writer.writeCompactString("");
+        } else {
+            writer.writeString("");
+        }
+        writer.writeRaw(id);
+        writer.writeBoolean(false);                     // is_internal
+        writer.writeUnsignedVarint(1);                  // partitions: empty compact array
+        writer.writeInt32(std::numeric_limits<int32_t>::min());  // authorized operations
+        writer.writeUnsignedVarint(0);                  // topic tagged fields
+    }
     for (const TopicMetadata& topic : topics) {
         writer.writeInt16(topic.error);
-        writer.writeString(topic.name);
+        // v12 makes the name nullable, but it is only null for a topic looked
+        // up by an unknown id (handled above).
+        if (version >= 12) {
+            writer.writeCompactNullableString(topic.name.empty() ? nullptr : &topic.name);
+        } else if (flexible) {
+            writer.writeCompactString(topic.name);
+        } else {
+            writer.writeString(topic.name);
+        }
+        if (version >= 10) {
+            // KIP-516: a known topic reports its id, an unknown or unauthorized
+            // one reports the zero id (Kafka never leaks an id it would not
+            // otherwise disclose).
+            const std::vector<uint8_t> id =
+                topic.error == Error::NONE ? topicIDFor(topic.name) : zeroID;
+            writer.writeRaw(id);
+        }
         if (version >= 1) writer.writeBoolean(false);
         const std::vector<PartitionMetadata> partitions = broker.partitions(topic.name);
-        writer.writeArrayLength(partitions.size());
-        for (const PartitionMetadata& partition : partitions) {
-            writer.writeInt16(partition.error);
-            writer.writeInt32(partition.partition);
-            writer.writeInt32(partition.leader);
-            // v7 (KIP-320) puts the leader epoch before the replica lists.
-            if (version >= 7) writer.writeInt32(partition.leaderEpoch);
-            writer.writeArrayLength(partition.replicas.size());
-            for (int32_t replica : partition.replicas) writer.writeInt32(replica);
-            writer.writeArrayLength(partition.isr.size());
-            for (int32_t replica : partition.isr) writer.writeInt32(replica);
-            // v5 adds the offline replicas; this broker is the sole replica.
-            if (version >= 5) {
-                writer.writeArrayLength(partition.offlineReplicas.size());
-                for (int32_t replica : partition.offlineReplicas) writer.writeInt32(replica);
+        const bool success = topic.error == Error::NONE;
+        if (flexible) writer.writeCompactArrayLength(success ? partitions.size() : 0);
+        else writer.writeArrayLength(success ? partitions.size() : 0);
+        if (success) {
+            for (const PartitionMetadata& partition : partitions) {
+                writer.writeInt16(partition.error);
+                writer.writeInt32(partition.partition);
+                writer.writeInt32(partition.leader);
+                // v7 (KIP-320) puts the leader epoch before the replica lists.
+                if (version >= 7) writer.writeInt32(partition.leaderEpoch);
+                auto writeInt32Array = [&](const std::vector<int32_t>& values) {
+                    if (flexible) writer.writeCompactArrayLength(values.size());
+                    else writer.writeArrayLength(values.size());
+                    for (int32_t value : values) writer.writeInt32(value);
+                };
+                writeInt32Array(partition.replicas);
+                writeInt32Array(partition.isr);
+                // v5 adds the offline replicas; this broker is the sole replica.
+                if (version >= 5) writeInt32Array(partition.offlineReplicas);
+                if (flexible) writer.writeUnsignedVarint(0);  // partition tagged fields
             }
         }
+        if (version >= 8) {
+            // The authorized-operations bitfield is only meaningful for a topic
+            // the caller may see; Kafka leaves an unauthorized topic at the
+            // schema default (INT32_MIN, "operations unavailable").
+            const int32_t operations =
+                includeTopicOperations && topic.error != Error::TOPIC_AUTHORIZATION_FAILED
+                    ? broker.aclAuthorizedOperations(username, MQTT::Auth::RESOURCE_TOPIC,
+                                                     topic.name)
+                    : std::numeric_limits<int32_t>::min();
+            writer.writeInt32(operations);
+        }
+        if (flexible) writer.writeUnsignedVarint(0);      // topic tagged fields
     }
+    if (version >= 8 && version <= 10) {
+        // KIP-700 moved the cluster bitfield to DescribeCluster in v11.
+        int32_t operations = std::numeric_limits<int32_t>::min();
+        if (includeClusterOperations) {
+            operations = broker.aclClusterForbidden(username,
+                                                    MQTT::Auth::KafkaOperation::CLUSTER_DESCRIBE)
+                             ? 0
+                             : broker.aclAuthorizedOperations(username, MQTT::Auth::RESOURCE_CLUSTER,
+                                                              "kafka-cluster");
+        }
+        writer.writeInt32(operations);
+    }
+    if (flexible) writer.writeUnsignedVarint(0);          // response tagged fields
 }
 
 void handleProduce(Writer& writer, Broker& broker, Reader& reader,
@@ -973,28 +1117,6 @@ void handleAlterConfigs(Writer& writer, Broker& broker, Reader& reader,
     }
 }
 
-//! Stable 128-bit topic identifier derived from the topic name. Apache keeps a
-//! random UUID per topic in the metadata log; this broker has no cluster-wide
-//! topic-id store, so a deterministic hash keeps the id stable across restarts
-//! and unique per name, which is all a client observes. The version/variant
-//! bits make it read as an RFC 4122 random UUID.
-std::vector<uint8_t> topicIdFor(const std::string& name) {
-    uint64_t hi = 1469598103934665603ULL; // FNV-1a offset basis
-    uint64_t lo = 1099511628211ULL;       // a different seed for the low half
-    for (unsigned char ch : name) {
-        hi = (hi ^ ch) * 1099511628211ULL;
-        lo = (lo ^ static_cast<unsigned char>(ch + 0x9e)) * 1099511628211ULL;
-    }
-    std::vector<uint8_t> id(16);
-    for (int i = 0; i < 8; ++i) {
-        id[i] = static_cast<uint8_t>(hi >> (8 * (7 - i)));
-        id[8 + i] = static_cast<uint8_t>(lo >> (8 * (7 - i)));
-    }
-    id[6] = static_cast<uint8_t>((id[6] & 0x0f) | 0x40); // version 4
-    id[8] = static_cast<uint8_t>((id[8] & 0x3f) | 0x80); // RFC 4122 variant
-    return id;
-}
-
 //! DescribeTopicPartitions (API 75, KIP-966, flexible from v0). A paginated,
 //! partition-level counterpart to Metadata. Topics are visited in name order;
 //! `response_partition_limit` caps how many partitions one page carries, and a
@@ -1107,7 +1229,7 @@ void handleDescribeTopicPartitions(Writer& writer, Broker& broker, Reader& reade
         writer.writeInt16(topic.error);
         writer.writeCompactNullableString(&topic.name);
         const std::vector<uint8_t> id =
-            topic.error == Error::NONE ? topicIdFor(topic.name) : std::vector<uint8_t>(16, 0);
+            topic.error == Error::NONE ? topicIDFor(topic.name) : std::vector<uint8_t>(16, 0);
         writer.writeRaw(id);
         writer.writeBoolean(false);                 // is_internal
         writer.writeCompactArrayLength(topic.partitions.size());
@@ -1802,10 +1924,11 @@ void handleDescribeLogDirs(Writer& writer, Broker& broker, Reader& reader, int16
 //! DescribeCluster (API 60, flexible from v0). Answers with this broker as the
 //! only node and as the controller, which is what AdminClient's
 //! cluster discovery and controller routing need.
-void handleDescribeCluster(Writer& writer, Broker& broker, Reader& reader, int16_t version) {
+void handleDescribeCluster(Writer& writer, Broker& broker, Reader& reader, int16_t version,
+                           const std::string& username) {
     // v0 carries a single flag: include_cluster_authorized_operations; v1 adds
     // the endpoint type the caller asked about.
-    (void)reader.readBoolean();
+    const bool includeOperations = reader.readBoolean();
     if (version >= 1) (void)reader.readInt8();
     skipTags(reader, "describe cluster request");
     writer.writeInt32(0);                          // throttle_time_ms
@@ -1821,9 +1944,19 @@ void handleDescribeCluster(Writer& writer, Broker& broker, Reader& reader, int16
     writer.writeInt32(broker.advertisedPort());
     writer.writeCompactNullableString(nullptr);    // rack: none
     writer.writeUnsignedVarint(0);                 // broker tagged fields
-    // No authorizer is configured, so no operation is granted: INT32_MIN is
-    // Kafka's "authorized operations not available" marker.
-    writer.writeInt32(std::numeric_limits<int32_t>::min());
+    // KIP-430: the cluster bitfield. A caller that asks for it but may not
+    // DESCRIBE the cluster sees 0, and one that does not ask sees the schema
+    // default (INT32_MIN = "operations unavailable"), exactly like KafkaApis'
+    // computeDescribeClusterResponse.
+    int32_t operations = std::numeric_limits<int32_t>::min();
+    if (includeOperations) {
+        operations = broker.aclClusterForbidden(username,
+                                                MQTT::Auth::KafkaOperation::CLUSTER_DESCRIBE)
+                         ? 0
+                         : broker.aclAuthorizedOperations(username, MQTT::Auth::RESOURCE_CLUSTER,
+                                                          "kafka-cluster");
+    }
+    writer.writeInt32(operations);
     writer.writeUnsignedVarint(0);                 // response tagged fields
 }
 
@@ -2276,7 +2409,7 @@ std::vector<uint8_t> handleRequest(Broker& broker, MQTT::Auth* auth, Session& se
         handleDescribeLogDirs(writer, broker, reader, header.apiVersion, session.user);
         break;
     case DESCRIBE_CLUSTER:
-        handleDescribeCluster(writer, broker, reader, header.apiVersion);
+        handleDescribeCluster(writer, broker, reader, header.apiVersion, session.user);
         break;
     case LIST_PARTITION_REASSIGNMENTS:
         handleListPartitionReassignments(writer, broker, reader);
