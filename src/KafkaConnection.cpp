@@ -83,7 +83,7 @@ void skipTags(Reader& reader, const char* location) {
 
 const std::vector<APIRange>& apiRanges() {
     static const std::vector<APIRange> ranges = {
-        {PRODUCE, 0, 3},          {FETCH, 0, 4},
+        {PRODUCE, 0, 3},          {FETCH, 0, 11},
         {METADATA, 0, 12},        {LIST_OFFSETS, 0, 4},
         {OFFSET_FOR_LEADER_EPOCH, 0, 3},
         {OFFSET_COMMIT, 0, 2},    {OFFSET_FETCH, 0, 1},
@@ -425,13 +425,21 @@ void handleProduce(Writer& writer, Broker& broker, Reader& reader,
 
 void handleFetch(Writer& writer, Broker& broker, Reader& reader,
                  int16_t version, const std::string& username) {
-    (void)reader.readInt32();
+    (void)reader.readInt32();                       // replica_id: this is a consumer
     const int32_t maxWait = reader.readInt32();
     const int32_t minBytes = reader.readInt32();
     const int32_t maxBytes = version >= 3 ? reader.readInt32() : std::numeric_limits<int32_t>::max();
     const bool readCommitted = version >= 4 && reader.readInt8() == 1;
+    // KIP-227: v7 adds the fetch-session id and epoch. This broker keeps no
+    // per-connection session state, so every response reports session_id 0
+    // ("no session") and the client keeps issuing full fetches.
+    if (version >= 7) {
+        (void)reader.readInt32();                   // session_id
+        (void)reader.readInt32();                   // session_epoch
+    }
     struct FetchPartition {
         int32_t partition;
+        int32_t currentLeaderEpoch;
         int64_t offset;
         int32_t maxBytes;
         FetchResult result;
@@ -450,15 +458,18 @@ void handleFetch(Writer& writer, Broker& broker, Reader& reader,
         const size_t remaining = maxBytes < 0 || receivedBytes >= static_cast<size_t>(maxBytes)
             ? 0 : static_cast<size_t>(maxBytes) - receivedBytes;
         // Reserve space for the partition entry itself (partition id, error
-        // code, three int64 offsets and the records length prefix) and for
-        // the aborted-transaction list (each entry is two int64s), so neither
-        // can push the partition over the remaining quota.
-        const size_t fixedOverhead = 28 + partition.result.abortedTransactions.size() * 16 + 4;
+        // code, the int64 offsets, the aborted-transaction list length and the
+        // records length prefix) so neither can push the partition over the
+        // remaining quota.
+        const size_t fixedOverhead = 14 + (version >= 4 ? 12 : 0) + (version >= 5 ? 8 : 0) +
+                                     (version >= 11 ? 4 : 0) +
+                                     partition.result.abortedTransactions.size() * 16 + 4;
         const size_t partitionQuota = remaining > fixedOverhead ? remaining - fixedOverhead : 0;
         const int32_t allowance = partition.maxBytes < 0 ? partition.maxBytes : static_cast<int32_t>(
             std::min<size_t>(static_cast<size_t>(partition.maxBytes), partitionQuota));
         partition.result = broker.fetch(topic.topic, partition.partition, partition.offset,
-                                        allowance, username, readCommitted);
+                                        allowance, username, readCommitted,
+                                        partition.currentLeaderEpoch);
         if (partition.result.error == Error::NONE && !partition.result.records.empty() &&
             responseBytes(partition.result) > partitionQuota) {
             // The whole partition does not fit the remaining response quota.
@@ -488,13 +499,32 @@ void handleFetch(Writer& writer, Broker& broker, Reader& reader,
         for (int32_t partitionIndex = 0; partitionIndex < partitionCount; ++partitionIndex) {
             FetchPartition partition;
             partition.partition = reader.readInt32();
+            // KIP-320 (v9+): the caller's leader epoch, checked before any
+            // record is read.
+            partition.currentLeaderEpoch = version >= 9 ? reader.readInt32() : -1;
             partition.offset = reader.readInt64();
+            // v5 adds the follower's log start offset; this broker is the
+            // leader, so the value is informational and ignored.
+            if (version >= 5) (void)reader.readInt64();
             partition.maxBytes = reader.readInt32();
             refreshPartition(topic, partition);
             topic.partitions.push_back(std::move(partition));
         }
         topics.push_back(std::move(topic));
     }
+    // KIP-227: the partitions an incremental fetch asks to drop. Parsed and
+    // ignored because this broker never establishes a session.
+    if (version >= 7) {
+        const int32_t forgottenCount = reader.readArrayLength();
+        for (int32_t i = 0; i < forgottenCount; ++i) {
+            (void)reader.readString();
+            const int32_t partitionCount = reader.readArrayLength();
+            for (int32_t j = 0; j < partitionCount; ++j) (void)reader.readInt32();
+        }
+    }
+    // KIP-392 (v11+): the consumer's rack, used only for rack-aware replica
+    // selection, which a single-broker cluster does not do.
+    if (version >= 11) (void)reader.readString();
     const auto deadline = std::chrono::steady_clock::now() +
                           std::chrono::milliseconds(std::clamp(maxWait, 0, 30000));
     // A partition error completes the delayed fetch immediately: consumers
@@ -520,6 +550,12 @@ void handleFetch(Writer& writer, Broker& broker, Reader& reader,
         }
     }
     if (version >= 1) writer.writeInt32(0);
+    // KIP-227 (v7+): top-level error and session id. No session is created, so
+    // session_id stays 0 and the client treats each response as a full fetch.
+    if (version >= 7) {
+        writer.writeInt16(Error::NONE);
+        writer.writeInt32(0);
+    }
     writer.writeArrayLength(topics.size());
     for (const FetchTopic& topic : topics) {
         writer.writeString(topic.topic);
@@ -528,8 +564,10 @@ void handleFetch(Writer& writer, Broker& broker, Reader& reader,
             writer.writeInt32(partition.partition);
             writer.writeInt16(partition.result.error);
             writer.writeInt64(partition.result.highWatermark);
+            if (version >= 4) writer.writeInt64(partition.result.lastStableOffset);
+            // v5 adds the log start offset, before the aborted-transaction list.
+            if (version >= 5) writer.writeInt64(partition.result.logStartOffset);
             if (version >= 4) {
-                writer.writeInt64(partition.result.lastStableOffset);
                 if (readCommitted) {
                     writer.writeArrayLength(partition.result.abortedTransactions.size());
                     for (const AbortedTransaction& aborted : partition.result.abortedTransactions) {
@@ -540,6 +578,8 @@ void handleFetch(Writer& writer, Broker& broker, Reader& reader,
                     writer.writeInt32(-1);
                 }
             }
+            // KIP-392 (v11+): -1 means "no preferred read replica".
+            if (version >= 11) writer.writeInt32(-1);
             const std::vector<uint8_t> records = partition.result.error == Error::NONE
                                                     ? encodeMessageSet(partition.result.records, version)
                                                     : std::vector<uint8_t>{};
