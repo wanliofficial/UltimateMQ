@@ -95,6 +95,14 @@ struct EpochEndOffset {
     int64_t endOffset = -1;
 };
 
+//! One partition's entry in a DescribeLogDirs response (API 35).
+struct LogDirPartitionInfo {
+    std::string topic;
+    int32_t partition = 0;
+    int64_t size = 0;
+    int64_t offsetLag = 0;
+};
+
 struct GroupMember {
     std::string memberID;
     std::string clientID;
@@ -168,6 +176,15 @@ public:
     EpochEndOffset lastOffsetForLeaderEpoch(const std::string& topic, int32_t partition,
                                             int32_t currentLeaderEpoch, int32_t leaderEpoch,
                                             const std::string& username);
+    //! Directory that holds every partition log (DescribeLogDirs `log_dir`).
+    std::string logDirectory() const;
+    //! Per-partition disk usage for DescribeLogDirs. An empty \p requested with
+    //! \p allTopics lists everything; a topic mapped to an empty partition list
+    //! means all of that topic's partitions. Topics the caller may not describe
+    //! are omitted, matching how Metadata filters them.
+    std::vector<LogDirPartitionInfo> logDirInfo(
+        const std::map<std::string, std::vector<int32_t>>& requested, bool allTopics,
+        const std::string& username) const;
 
     InitProducerResult initProducerID(const std::string& transactionalID,
                                       int32_t transactionTimeoutMs,

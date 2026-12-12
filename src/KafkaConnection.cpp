@@ -49,6 +49,7 @@ constexpr int16_t END_TXN = 26;
 constexpr int16_t WRITE_TXN_MARKERS = 27;
 constexpr int16_t TXN_OFFSET_COMMIT = 28;
 constexpr int16_t DESCRIBE_CONFIGS = 32;
+constexpr int16_t DESCRIBE_LOG_DIRS = 35;
 constexpr int16_t SASL_AUTHENTICATE = 36;
 constexpr int16_t CREATE_PARTITIONS = 37;
 constexpr int16_t ALTER_PARTITIONS = 56;
@@ -82,6 +83,7 @@ const std::vector<APIRange>& apiRanges() {
         {API_VERSIONS, 0, 2},     {CREATE_TOPICS, 0, 0},
         {DELETE_TOPICS, 0, 0},    {DELETE_RECORDS, 0, 0},
         {DESCRIBE_CONFIGS, 0, 1}, {CREATE_PARTITIONS, 0, 0},
+        {DESCRIBE_LOG_DIRS, 1, 1},
         {SASL_HANDSHAKE, 0, 1},
         {SASL_AUTHENTICATE, 0, 0},
         {INIT_PRODUCER_ID, 0, 0},  {ADD_PARTITIONS_TO_TXN, 0, 0},
@@ -1220,6 +1222,43 @@ void handleWriteTxnMarkers(Writer& writer, Broker& broker, Reader& reader,
     }
 }
 
+void handleDescribeLogDirs(Writer& writer, Broker& broker, Reader& reader, int16_t version,
+                           const std::string& username) {
+    (void)version; // only v1 is advertised, whose layout is written below
+    // A null topic array means "every topic"; an explicit topic with an empty
+    // partition list means every partition of that topic.
+    const int32_t topicCount = reader.readNullableArrayLength();
+    const bool allTopics = topicCount < 0;
+    std::map<std::string, std::vector<int32_t>> requested;
+    for (int32_t index = 0; index < topicCount; ++index) {
+        const std::string topic = reader.readString();
+        const int32_t partitionCount = reader.readArrayLength();
+        std::vector<int32_t>& partitions = requested[topic];
+        for (int32_t partitionIndex = 0; partitionIndex < partitionCount; ++partitionIndex) {
+            partitions.push_back(reader.readInt32());
+        }
+    }
+    const std::vector<LogDirPartitionInfo> info =
+        broker.logDirInfo(requested, allTopics, username);
+    std::map<std::string, std::vector<const LogDirPartitionInfo*>> byTopic;
+    for (const LogDirPartitionInfo& entry : info) byTopic[entry.topic].push_back(&entry);
+    writer.writeInt32(0);       // throttle_time_ms
+    writer.writeArrayLength(1); // every partition shares one log root
+    writer.writeInt16(Error::NONE);
+    writer.writeString(broker.logDirectory());
+    writer.writeArrayLength(byTopic.size());
+    for (const auto& topic : byTopic) {
+        writer.writeString(topic.first);
+        writer.writeArrayLength(topic.second.size());
+        for (const LogDirPartitionInfo* entry : topic.second) {
+            writer.writeInt32(entry->partition);
+            writer.writeInt64(entry->size);
+            writer.writeInt64(entry->offsetLag);
+            writer.writeBoolean(false); // is_future_key
+        }
+    }
+}
+
 void handleSASLHandshake(Writer& writer, Reader& reader) {
     const std::string mechanism = reader.readString();
     writer.writeInt16(mechanism == "PLAIN" ? Error::NONE : Error::UNSUPPORTED_SASL_MECHANISM);
@@ -1515,6 +1554,9 @@ std::vector<uint8_t> handleRequest(Broker& broker, MQTT::Auth* auth, Session& se
         break;
     case DESCRIBE_CONFIGS:
         handleDescribeConfigs(writer, broker, reader, header.apiVersion, session.user);
+        break;
+    case DESCRIBE_LOG_DIRS:
+        handleDescribeLogDirs(writer, broker, reader, header.apiVersion, session.user);
         break;
     case CREATE_PARTITIONS:
         handleCreatePartitions(writer, broker, reader, session.user);

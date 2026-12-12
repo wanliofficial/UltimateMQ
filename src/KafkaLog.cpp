@@ -442,6 +442,17 @@ size_t PartitionLog::segmentSize(const Segment& segment) const {
     return size < 0 ? 0 : static_cast<size_t>(size);
 }
 
+int64_t PartitionLog::diskBytes() const {
+    int64_t total = 0;
+    for (const auto& segment : segments_) {
+        for (int descriptor : {segment->dataFd, segment->indexFd, segment->timeIndexFd}) {
+            const int64_t size = fileSize(descriptor);
+            if (size > 0) total += size;
+        }
+    }
+    return total;
+}
+
 Kafka::PartitionLog::Status PartitionLog::loadSegment(Segment& segment, bool last,
                                                       std::string* error, bool deriveOffsets) {
     segment.dataFd = ::open(segment.dataPath.c_str(), O_RDWR | O_CREAT, 0644);
