@@ -498,6 +498,7 @@ ProduceResult Broker::produce(const std::string& topicName, int32_t partitionID,
         const int64_t timestampBefore = partition.timestamp;
         const int64_t logStartBefore = partition.log.logStartOffset();
         std::vector<AbortedTransaction> abortedBefore = partition.abortedTransactions;
+        const std::map<int64_t, PartitionProducerState> producersBefore = partition.producerStates;
         const auto sequenceKey = std::make_tuple(topicName, partitionID, records.front().producerID);
         const auto oldSequence = sequences.find(sequenceKey);
         const std::optional<SequenceState> originalSequence = oldSequence == sequences.end()
@@ -525,6 +526,7 @@ ProduceResult Broker::produce(const std::string& topicName, int32_t partitionID,
             partition.log.rollback(checkpoint, checkpoint.nextOffset);
             partition.log.setLogStartOffset(logStartBefore);
             partition.abortedTransactions = std::move(abortedBefore);
+            partition.producerStates = producersBefore;
             partition.timestamp = timestampBefore;
             if (originalSequence) sequences[sequenceKey] = *originalSequence;
             else sequences.erase(sequenceKey);
@@ -570,6 +572,9 @@ ProduceResult Broker::appendLocked(Topic& topic, Partition& partition,
         return {Error::RECORD_LIST_TOO_LARGE, -1, 0};
     }
     const int64_t baseOffset = partition.log.nextOffset();
+    // Idempotent/transactional batches need the pre-existing producer state
+    // before the first append folds into it; plain batches have none.
+    if (records.front().producerID >= 0) loadProducerStatesLocked(partition);
     for (ProducedRecord& input : records) {
         Record record;
         record.offset = partition.log.nextOffset();
@@ -586,6 +591,7 @@ ProduceResult Broker::appendLocked(Topic& topic, Partition& partition,
             return {Error::UNKNOWN_SERVER_ERROR, -1, 0};
         }
         partition.timestamp = std::max(partition.timestamp, record.timestamp);
+        noteProducerRecordLocked(partition, record);
     }
     dirty = true;
     return {Error::NONE, baseOffset, partition.log.logStartOffset()};
@@ -836,6 +842,7 @@ void Broker::appendTxnMarkerLocked(Topic& topic, Partition& partition,
     marker.transactionalID = transactionalID;
     partition.log.append(marker, nullptr);
     partition.timestamp = std::max(partition.timestamp, marker.timestamp);
+    noteProducerRecordLocked(partition, marker);
     if (!commit) partition.abortedTransactions.push_back({producer.producerID, firstOffset});
 }
 
@@ -850,6 +857,7 @@ void Broker::finishTxnLocked(const std::string& transactionalID, ProducerState& 
         PartitionLog::Checkpoint checkpoint;
         size_t abortedCount;
         int64_t timestamp;
+        std::map<int64_t, PartitionProducerState> producerStates;
     };
     std::vector<PartitionBackup> backups;
     std::map<std::string, std::map<std::pair<std::string, int32_t>, int64_t>> oldOffsets;
@@ -864,7 +872,8 @@ void Broker::finishTxnLocked(const std::string& transactionalID, ProducerState& 
             throw BrokerError(Error::RECORD_LIST_TOO_LARGE, "transaction marker exceeds log limit");
         }
         backups.push_back({&partition, partition.log.checkpoint(),
-                           partition.abortedTransactions.size(), partition.timestamp});
+                           partition.abortedTransactions.size(), partition.timestamp,
+                           partition.producerStates});
     }
     if (completed.empty() || completed.size() == producer.partitionOffsets.size()) {
         for (const auto& entry : producer.pendingOffsets) {
@@ -907,6 +916,7 @@ void Broker::finishTxnLocked(const std::string& transactionalID, ProducerState& 
         backup.partition->log.rollback(backup.checkpoint, backup.checkpoint.nextOffset);
         backup.partition->abortedTransactions.resize(backup.abortedCount);
         backup.partition->timestamp = backup.timestamp;
+        backup.partition->producerStates = backup.producerStates;
     }
     for (const auto& entry : oldOffsets) groups[entry.first].offsets = entry.second;
     producer = std::move(original);
@@ -1870,6 +1880,102 @@ TransactionDescription Broker::describeTransaction(const std::string& transactio
         }
     }
     return description;
+}
+
+//! Kafka keeps the last five producer states per partition; older ones are
+//! evicted so a long-lived log cannot grow the map without bound.
+constexpr size_t MAX_PRODUCER_STATES_PER_PARTITION = 5;
+
+void Broker::noteProducerRecordLocked(Partition& partition, const Record& record) {
+    if (record.producerID < 0) return;
+    auto& states = partition.producerStates;
+    auto found = states.find(record.producerID);
+    if (found == states.end()) {
+        if (states.size() >= MAX_PRODUCER_STATES_PER_PARTITION) {
+            auto oldest = states.begin();
+            for (auto candidate = states.begin(); candidate != states.end(); ++candidate) {
+                if (candidate->second.lastOffset < oldest->second.lastOffset) oldest = candidate;
+            }
+            states.erase(oldest);
+        }
+        found = states.emplace(record.producerID, PartitionProducerState{}).first;
+        found->second.producerID = record.producerID;
+    }
+    PartitionProducerState& state = found->second;
+    state.producerEpoch = record.producerEpoch;
+    state.lastTimestamp = record.timestamp;
+    state.lastOffset = record.offset;
+    if (record.control) {
+        // A commit/abort marker closes the transaction it belongs to; the
+        // sequence stays as the last data record left it.
+        state.currentTxnStartOffset = -1;
+        return;
+    }
+    state.lastSequence = record.sequence;
+    if (!record.transactional) {
+        state.currentTxnStartOffset = -1;
+    } else if (state.currentTxnStartOffset < 0) {
+        // First record of this transaction on this partition.
+        state.currentTxnStartOffset = record.offset;
+    }
+}
+
+void Broker::loadProducerStatesLocked(Partition& partition) {
+    if (partition.producerStatesLoaded) return;
+    // One attempt is enough: a corrupt log is reported by reads, and retrying
+    // here would just rescan on every call.
+    partition.producerStatesLoaded = true;
+    const int64_t end = partition.log.nextOffset();
+    int64_t offset = partition.log.logStartOffset();
+    std::vector<Record> batch;
+    std::string error;
+    while (offset < end) {
+        batch.clear();
+        const PartitionLog::Status status = partition.log.read(offset, end, 4u << 20, batch, &error);
+        if (status != PartitionLog::Status::OK || batch.empty()) break;
+        for (const Record& record : batch) noteProducerRecordLocked(partition, record);
+        if (batch.back().offset < offset) break; // never loop on a stuck cursor
+        offset = batch.back().offset + 1;
+    }
+}
+
+std::vector<PartitionProducers> Broker::describeProducers(
+    const std::string& topicName, const std::vector<int32_t>& partitions,
+    const std::string& username) {
+    std::lock_guard<std::mutex> lock(mutex);
+    expireTransactionsLocked();
+    std::vector<PartitionProducers> result;
+    result.reserve(partitions.size());
+    for (int32_t partitionID : partitions) {
+        PartitionProducers entry;
+        entry.topic = topicName;
+        entry.partition = partitionID;
+        try {
+            Topic& topic = requireTopic(topicName, username, false);
+            auto found = topic.partitions.find(partitionID);
+            if (found == topic.partitions.end()) {
+                entry.error = Error::UNKNOWN_TOPIC_OR_PARTITION;
+                entry.errorMessage = "unknown partition " + std::to_string(partitionID);
+                result.push_back(std::move(entry));
+                continue;
+            }
+            loadProducerStatesLocked(found->second);
+            for (const auto& producer : found->second.producerStates) {
+                entry.activeProducers.push_back(producer.second);
+            }
+            // Newest first: tooling that looks for hanging transactions cares
+            // about the most recent writer.
+            std::sort(entry.activeProducers.begin(), entry.activeProducers.end(),
+                      [](const PartitionProducerState& left, const PartitionProducerState& right) {
+                          return left.lastOffset > right.lastOffset;
+                      });
+        } catch (const BrokerError& error) {
+            entry.error = error.code;
+            entry.errorMessage = error.what();
+        }
+        result.push_back(std::move(entry));
+    }
+    return result;
 }
 
 std::string Broker::logDirectory() const {
