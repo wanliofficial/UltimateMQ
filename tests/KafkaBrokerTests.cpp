@@ -779,4 +779,115 @@ TEST(KafkaBrokerTest, DescribeLogDirsReportsPartitionSizes) {
     EXPECT_TRUE(broker.logDirInfo({{"missing", {}}}, false, {}).empty());
 }
 
+TEST(KafkaBrokerTest, TransactionIntrospectionReportsOngoingAndEmpty) {
+    Broker broker;
+    broker.createTopic("txn", 2, 1, {}, {});
+
+    // An idempotent producer (no transactional id) must stay invisible.
+    const InitProducerResult idempotent = broker.initProducerID("", 0, "plain-client", {});
+    ASSERT_EQ(idempotent.error, Error::NONE);
+
+    const InitProducerResult init = broker.initProducerID("orders-tx", 60000, "client", {});
+    ASSERT_EQ(init.error, Error::NONE);
+
+    // Freshly initialised, nothing open yet.
+    const TransactionDescription idle = broker.describeTransaction("orders-tx", {});
+    EXPECT_EQ(idle.error, Error::NONE);
+    EXPECT_EQ(idle.state, "Empty");
+    EXPECT_EQ(idle.producerID, init.producerID);
+    EXPECT_EQ(idle.producerEpoch, init.producerEpoch);
+    EXPECT_EQ(idle.transactionTimeoutMs, 60000);
+    EXPECT_EQ(idle.transactionStartTimeMs, -1);
+    EXPECT_TRUE(idle.topics.empty());
+
+    std::vector<std::string> unknown;
+    auto summaries = broker.listTransactions({}, {}, unknown, {});
+    ASSERT_EQ(summaries.size(), 1U);
+    EXPECT_EQ(summaries[0].transactionalID, "orders-tx");
+    EXPECT_EQ(summaries[0].state, "Empty");
+    EXPECT_TRUE(unknown.empty());
+
+    // Enrol two partitions and write a record: the transaction is open and
+    // both enrolled and written partitions are reported.
+    const auto added = broker.addPartitionsToTxn("orders-tx", init.producerID, init.producerEpoch,
+                                                 {{"txn", {0, 1}}}, {});
+    ASSERT_EQ(added.size(), 2U);
+    ASSERT_EQ(added.at({"txn", 0}), Error::NONE);
+    std::vector<ProducedRecord> records;
+    records.push_back({std::nullopt, std::vector<uint8_t>{'v'}, 1000, {}});
+    records.back().producerID = init.producerID;
+    records.back().producerEpoch = init.producerEpoch;
+    records.back().sequence = 0;
+    ASSERT_EQ(broker.produce("txn", 0, records, 1, {}, "orders-tx").error, Error::NONE);
+
+    const TransactionDescription ongoing = broker.describeTransaction("orders-tx", {});
+    EXPECT_EQ(ongoing.error, Error::NONE);
+    EXPECT_EQ(ongoing.state, "Ongoing");
+    EXPECT_GT(ongoing.transactionStartTimeMs, 0);
+    ASSERT_EQ(ongoing.topics.size(), 1U);
+    EXPECT_EQ(ongoing.topics.at("txn"), (std::vector<int32_t>{0, 1}));
+
+    summaries = broker.listTransactions({"Ongoing"}, {}, unknown, {});
+    ASSERT_EQ(summaries.size(), 1U);
+    EXPECT_EQ(summaries[0].state, "Ongoing");
+    EXPECT_TRUE(broker.listTransactions({"Empty"}, {}, unknown, {}).empty());
+    EXPECT_TRUE(broker.listTransactions({}, {init.producerID + 1}, unknown, {}).empty());
+    EXPECT_EQ(broker.listTransactions({}, {init.producerID}, unknown, {}).size(), 1U);
+
+    summaries = broker.listTransactions({"Bogus", "PrepareCommit"}, {}, unknown, {});
+    ASSERT_EQ(unknown.size(), 1U);
+    EXPECT_EQ(unknown[0], "Bogus");
+    // PrepareCommit is a valid filter, so it simply matches nothing.
+    EXPECT_TRUE(summaries.empty());
+}
+
+TEST(KafkaBrokerTest, DescribeTransactionRejectsUnknownIDs) {
+    Broker broker;
+    broker.createTopic("txn", 1, 1, {}, {});
+    const InitProducerResult idempotent = broker.initProducerID("", 0, "plain-client", {});
+    ASSERT_EQ(idempotent.error, Error::NONE);
+
+    const TransactionDescription missing = broker.describeTransaction("never-seen", {});
+    EXPECT_EQ(missing.error, Error::TRANSACTIONAL_ID_NOT_FOUND);
+    EXPECT_EQ(missing.transactionalID, "never-seen");
+
+    std::vector<std::string> unknown;
+    EXPECT_TRUE(broker.listTransactions({}, {}, unknown, {}).empty());
+    std::vector<std::string> stateFilters;
+    EXPECT_TRUE(broker.listTransactions({}, {idempotent.producerID}, unknown, {}).empty());
+}
+
+TEST(KafkaBrokerTest, TransactionIntrospectionSurvivesRestart) {
+    const std::string path = temporaryStatePath() + ".txn";
+    std::filesystem::remove(path);
+    std::filesystem::remove(path + ".offset");
+    std::filesystem::remove_all(path + ".d");
+    int64_t producerID = -1;
+    {
+        Broker writer(nullptr, 1, path);
+        writer.createTopic("txn", 1, 1, {}, {});
+        const InitProducerResult init = writer.initProducerID("tx", 60000, "client", {});
+        ASSERT_EQ(init.error, Error::NONE);
+        producerID = init.producerID;
+        ASSERT_EQ(writer.addPartitionsToTxn("tx", init.producerID, init.producerEpoch,
+                                            {{"txn", {0}}}, {}).size(), 1U);
+        ASSERT_TRUE(writer.flush());
+    }
+    {
+        Broker reader(nullptr, 1, path);
+        ASSERT_TRUE(reader.load());
+        const TransactionDescription description = reader.describeTransaction("tx", {});
+        EXPECT_EQ(description.error, Error::NONE);
+        EXPECT_EQ(description.state, "Ongoing");
+        EXPECT_EQ(description.producerID, producerID);
+        ASSERT_EQ(description.topics.size(), 1U);
+        EXPECT_EQ(description.topics.at("txn"), (std::vector<int32_t>{0}));
+        std::vector<std::string> unknown;
+        ASSERT_EQ(reader.listTransactions({}, {}, unknown, {}).size(), 1U);
+    }
+    std::filesystem::remove(path);
+    std::filesystem::remove(path + ".offset");
+    std::filesystem::remove_all(path + ".d");
+}
+
 } // namespace Kafka

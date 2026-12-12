@@ -84,7 +84,7 @@ public:
 
     enum class KafkaOperation {
         GROUP_READ, GROUP_WRITE, GROUP_DESCRIBE, GROUP_DELETE,
-        TRANSACTIONAL_ID_WRITE, CLUSTER_ADMIN
+        TRANSACTIONAL_ID_WRITE, TRANSACTIONAL_ID_DESCRIBE, CLUSTER_ADMIN
     };
     bool isKafkaForbidden(const std::string& username, const std::string& resource,
                           KafkaOperation operation) const;

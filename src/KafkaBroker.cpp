@@ -20,6 +20,7 @@ namespace {
 constexpr int32_t STATE_MAGIC = 0x4B464D34;      // v1: metadata + inline records
 constexpr int32_t STATE_MAGIC_V2 = 0x4B464D35;   // v2: metadata only, records live in the log
 constexpr int32_t STATE_MAGIC_V3 = 0x4B464D37;   // v3: per-partition leader epoch cache
+constexpr int32_t STATE_MAGIC_V4 = 0x4B464D38;   // v4: producer transactional flag
 constexpr int32_t OFFSET_CHECKPOINT_MAGIC = 0x4B464D36; // v1: per-partition offsets, written in place
 constexpr size_t MAX_TOPICS = 10000;
 constexpr size_t MAX_PARTITIONS = 10000;
@@ -48,8 +49,19 @@ int64_t nowMillis() {
         .count();
 }
 
-bool validTopicName(const std::string& name) {
-    if (name.empty() || name.size() > 249 || name == "." || name == "..") return false;
+//! Wire names of Kafka's TransactionState, i.e. what ListTransactions accepts
+//! as a state filter. This broker only ever produces `Empty` and `Ongoing`, but
+//! the other coordinator states are still valid filters (they just match
+//! nothing here).
+bool isKnownTransactionState(const std::string& state) {
+    static const std::set<std::string> known = {
+        "Empty", "Ongoing", "PrepareCommit", "PrepareAbort",
+        "CompleteCommit", "CompleteAbort", "Dead", "PrepareEpochFence",
+    };
+    return known.count(state) != 0;
+}
+
+bool validTopicName(const std::string& name) {    if (name.empty() || name.size() > 249 || name == "." || name == "..") return false;
     for (unsigned char ch : name) {
         if (!((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
               (ch >= '0' && ch <= '9') || ch == '.' || ch == '_' || ch == '-')) {
@@ -691,6 +703,7 @@ InitProducerResult Broker::initProducerID(const std::string& transactionalID,
     const std::string key = transactionalID.empty() ? "client:" + clientID : transactionalID;
     ProducerState& state = producerStates[key];
     if (state.stage == ProducerState::Stage::ONGOING) finishTxnLocked(key, state, false);
+    state.transactional = !transactionalID.empty();
     state.producerID = nextProducerID++;
     state.producerEpoch = 0;
     producerEpochs[state.producerID] = 0;
@@ -1781,11 +1794,87 @@ EpochEndOffset Broker::lastOffsetForLeaderEpoch(const std::string& topicName, in
     }
 }
 
-std::string Broker::logDirectory() const {
-    return logRoot();
+std::vector<TransactionSummary> Broker::listTransactions(
+    const std::vector<std::string>& stateFilters,
+    const std::vector<int64_t>& producerIDFilters,
+    std::vector<std::string>& unknownStateFilters,
+    const std::string& username) const {
+    std::lock_guard<std::mutex> lock(mutex);
+    std::vector<TransactionSummary> result;
+    for (const std::string& filter : stateFilters) {
+        if (!isKnownTransactionState(filter)) unknownStateFilters.push_back(filter);
+    }
+    auto matches = [&](const TransactionSummary& summary) {
+        if (!stateFilters.empty() &&
+            std::find(stateFilters.begin(), stateFilters.end(), summary.state) == stateFilters.end()) {
+            return false;
+        }
+        if (!producerIDFilters.empty() &&
+            std::find(producerIDFilters.begin(), producerIDFilters.end(), summary.producerID) ==
+                producerIDFilters.end()) {
+            return false;
+        }
+        return true;
+    };
+    // producerStates is keyed by transactional id, so the output is sorted by
+    // id without an extra pass.
+    for (const auto& entry : producerStates) {
+        const ProducerState& producer = entry.second;
+        if (!producer.transactional) continue;
+        if (auth && auth->isKafkaForbidden(username, entry.first,
+                                           MQTT::Auth::KafkaOperation::TRANSACTIONAL_ID_DESCRIBE)) {
+            continue;
+        }
+        TransactionSummary summary;
+        summary.transactionalID = entry.first;
+        summary.producerID = producer.producerID;
+        summary.state = producer.stage == ProducerState::Stage::ONGOING ? "Ongoing" : "Empty";
+        if (matches(summary)) result.push_back(std::move(summary));
+    }
+    return result;
 }
 
-std::vector<LogDirPartitionInfo> Broker::logDirInfo(
+TransactionDescription Broker::describeTransaction(const std::string& transactionalID,
+                                                   const std::string& username) const {
+    std::lock_guard<std::mutex> lock(mutex);
+    TransactionDescription description;
+    description.transactionalID = transactionalID;
+    if (auth && auth->isKafkaForbidden(username, transactionalID,
+                                       MQTT::Auth::KafkaOperation::TRANSACTIONAL_ID_DESCRIBE)) {
+        description.error = Error::TRANSACTIONAL_ID_AUTHORIZATION_FAILED;
+        return description;
+    }
+    auto found = producerStates.find(transactionalID);
+    if (found == producerStates.end() || !found->second.transactional) {
+        description.error = Error::TRANSACTIONAL_ID_NOT_FOUND;
+        return description;
+    }
+    const ProducerState& producer = found->second;
+    const bool ongoing = producer.stage == ProducerState::Stage::ONGOING;
+    description.state = ongoing ? "Ongoing" : "Empty";
+    description.producerID = producer.producerID;
+    description.producerEpoch = producer.producerEpoch;
+    description.transactionTimeoutMs = producer.transactionTimeoutMs;
+    description.transactionStartTimeMs = ongoing ? producer.transactionStartedAt : -1;
+    if (ongoing) {
+        // A partition belongs to the transaction once AddPartitionsToTxn enrolled
+        // it or once it actually received a record, whichever happened first.
+        std::map<std::string, std::set<int32_t>> partitions;
+        for (const auto& added : producer.addedPartitions) partitions[added.first].insert(added.second);
+        for (const auto& written : producer.partitionOffsets) {
+            partitions[written.first.first].insert(written.first.second);
+        }
+        for (const auto& topic : partitions) {
+            description.topics[topic.first] =
+                std::vector<int32_t>(topic.second.begin(), topic.second.end());
+        }
+    }
+    return description;
+}
+
+std::string Broker::logDirectory() const {
+    return logRoot();
+}std::vector<LogDirPartitionInfo> Broker::logDirInfo(
     const std::map<std::string, std::vector<int32_t>>& requested, bool allTopics,
     const std::string& username) const {
     std::lock_guard<std::mutex> lock(mutex);
@@ -1887,6 +1976,7 @@ uint32_t Broker::stateFingerprint() const {
     for (const auto& entry : producerStates) {
         const ProducerState& producer = entry.second;
         body.writeString(entry.first);
+        body.writeBoolean(producer.transactional);
         body.writeInt64(producer.producerID);
         body.writeInt16(producer.producerEpoch);
         body.writeBoolean(producer.stage == ProducerState::Stage::ONGOING);
@@ -2058,6 +2148,7 @@ bool Broker::writeSnapshot(const std::string& path) const {
     for (const auto& entry : producerStates) {
         const ProducerState& producer = entry.second;
         body.writeString(entry.first);
+        body.writeBoolean(producer.transactional);
         body.writeInt64(producer.producerID);
         body.writeInt16(producer.producerEpoch);
         body.writeBoolean(producer.stage == ProducerState::Stage::ONGOING);
@@ -2106,7 +2197,7 @@ bool Broker::writeSnapshot(const std::string& path) const {
     body.writeInt64(nextProducerID);
     const std::vector<uint8_t> payload = body.finish();
     Writer output;
-    output.writeInt32(STATE_MAGIC_V3);
+    output.writeInt32(STATE_MAGIC_V4);
     output.writeInt32(static_cast<int32_t>(crc32c(payload)));
     output.writeRaw(payload);
     const std::vector<uint8_t> bytes = output.finish();
@@ -2206,7 +2297,8 @@ bool Broker::load() {
         Reader reader(std::move(bytes));
         const int32_t magic = reader.readInt32();
         legacy = magic == STATE_MAGIC;
-        const bool epochSnapshot = magic == STATE_MAGIC_V3;
+        const bool epochSnapshot = magic == STATE_MAGIC_V3 || magic == STATE_MAGIC_V4;
+        const bool transactionalFlag = magic == STATE_MAGIC_V4;
         if (!legacy && magic != STATE_MAGIC_V2 && !epochSnapshot) return false;
         const uint32_t checksum = static_cast<uint32_t>(reader.readInt32());
         std::vector<uint8_t> payload = reader.readRaw(reader.remaining());
@@ -2299,6 +2391,9 @@ bool Broker::load() {
         for (int32_t i = 0; i < producerCount; ++i) {
             const std::string key = body.readString();
             ProducerState producer;
+            // v4 records the flag; older snapshots only had the key convention.
+            producer.transactional = transactionalFlag ? body.readBoolean()
+                                                       : key.rfind("client:", 0) != 0;
             producer.producerID = body.readInt64();
             producer.producerEpoch = body.readInt16();
             producer.stage = body.readBoolean() ? ProducerState::Stage::ONGOING : ProducerState::Stage::EMPTY;
