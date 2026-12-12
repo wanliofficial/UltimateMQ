@@ -309,7 +309,8 @@ void handleFetch(Writer& writer, Broker& broker, Reader& reader,
         return false;
     };
     while (receivedBytes < static_cast<size_t>(std::max(minBytes, 0)) &&
-           !partitionError() && std::chrono::steady_clock::now() < deadline) {
+           !partitionError() && std::chrono::steady_clock::now() < deadline &&
+           !broker.shuttingDown()) {
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
         receivedBytes = 0;
         for (FetchTopic& topic : topics) {
@@ -1264,8 +1265,9 @@ Connection::Connection(int socket, Broker* broker, std::shared_ptr<MQTT::TLSCont
                        bool authenticationRequired)
     : descriptor(socket), broker(broker), TLS(std::move(TLS)),
       transport(std::make_unique<MQTT::SecureTransport>(socket, TLS, writeTimeoutMs)),
-      maxRequestBytes(maxRequestBytes), auth(auth),
-      authenticationRequired(authenticationRequired) {}
+      maxRequestBytes(maxRequestBytes), auth(auth) {
+    session.authenticationRequired = authenticationRequired;
+}
 
 Connection::~Connection() {
     close();
@@ -1318,37 +1320,7 @@ void Connection::run() {
         std::vector<uint8_t> body(static_cast<size_t>(length));
         if (!readExact(body.data(), body.size())) return;
         Reader reader(std::move(body));
-        RequestHeader header;
-        header.apiKey = reader.readInt16();
-        header.apiVersion = reader.readInt16();
-        header.correlationID = reader.readInt32();
-        const bool flexible = header.apiKey == ALTER_PARTITIONS ||
-                              (header.apiKey == API_VERSIONS && header.apiVersion >= 3);
-        // Apache RequestHeader v2: ClientId remains NULLABLE_STRING (KIP-482).
-        header.clientID = reader.readNullableString();
-        if (flexible) skipTags(reader, "request header");
-        if (header.clientID.size() > 256) throw ProtocolError("Kafka client id is too long");
-        if (!supported(header) && header.apiKey != API_VERSIONS) {
-            // Answer UNSUPPORTED_VERSION (35) instead of dropping the
-            // connection: probing clients (AdminClient tooling) would
-            // otherwise disconnect + reconnect in a loop. The unread request
-            // body is skipped - requests are framed by their size prefix, so
-            // the next request in the stream starts at the right offset.
-            reader.readRaw(reader.remaining());
-            Writer writer;
-            writer.writeInt32(header.correlationID);
-            if (header.apiKey == ALTER_PARTITIONS) writer.writeUnsignedVarint(0);
-            writeUnsupported(writer, header);
-            const std::vector<uint8_t> response = writer.finish();
-            Writer prefix;
-            prefix.writeInt32(static_cast<int32_t>(response.size()));
-            const std::vector<uint8_t> prefixBytes = prefix.finish();
-            if (!writeAll(prefixBytes.data(), prefixBytes.size()) ||
-                !writeAll(response.data(), response.size())) {
-                return;
-            }
-            continue;
-        }
+        const RequestHeader header = parseRequestHeader(reader);
         std::vector<uint8_t> response;
         try {
             response = dispatch(header, reader);
@@ -1357,8 +1329,8 @@ void Connection::run() {
             throw ProtocolError("Kafka API " + std::to_string(header.apiKey) +
                                 " version " + std::to_string(header.apiVersion) + ": " + error.what());
         }
-        if (suppressResponse) {
-            suppressResponse = false;
+        if (session.suppressResponse) {
+            session.suppressResponse = false;
             continue;
         }
         if (response.size() > std::numeric_limits<int32_t>::max()) {
@@ -1371,21 +1343,54 @@ void Connection::run() {
         // One write per response: splitting the 4-byte length prefix from the
         // body invites a Nagle/delayed-ACK stall on the peer.
         if (!writeAll(frame.data(), frame.size())) return;
-        if (authenticationFailed) return;
+        if (session.authenticationFailed) return;
     }
 }
 
 std::vector<uint8_t> Connection::dispatch(const RequestHeader& header, Reader& reader) {
-    suppressResponse = false;
-    authenticationFailed = false;
-    if (authenticationRequired && !authenticated && header.apiKey != API_VERSIONS &&
-        header.apiKey != SASL_HANDSHAKE && header.apiKey != SASL_AUTHENTICATE) {
+    return handleRequest(*broker, auth, session, descriptor, header, reader);
+}
+
+RequestHeader parseRequestHeader(Reader& reader) {
+    RequestHeader header;
+    header.apiKey = reader.readInt16();
+    header.apiVersion = reader.readInt16();
+    header.correlationID = reader.readInt32();
+    // Apache RequestHeader v2: ClientId remains NULLABLE_STRING (KIP-482).
+    header.clientID = reader.readNullableString();
+    if (hasFlexibleRequestHeader(header)) skipTags(reader, "request header");
+    if (header.clientID.size() > 256) throw ProtocolError("Kafka client id is too long");
+    return header;
+}
+
+bool hasFlexibleRequestHeader(const RequestHeader& header) {
+    return header.apiKey == ALTER_PARTITIONS ||
+           (header.apiKey == API_VERSIONS && header.apiVersion >= 3);
+}
+
+std::vector<uint8_t> handleRequest(Broker& broker, MQTT::Auth* auth, Session& session,
+                                   int descriptor, const RequestHeader& header, Reader& reader) {
+    session.suppressResponse = false;
+    session.authenticationFailed = false;
+    if (session.authenticationRequired && !session.authenticated &&
+        header.apiKey != API_VERSIONS && header.apiKey != SASL_HANDSHAKE &&
+        header.apiKey != SASL_AUTHENTICATE) {
         throw ProtocolError("Kafka authentication required");
     }
     Writer writer;
     writer.writeInt32(header.correlationID);
     // KIP-511: ApiVersions always uses response header v0, even for v3+.
     if (header.apiKey == ALTER_PARTITIONS) writer.writeUnsignedVarint(0);
+    if (!supported(header) && header.apiKey != API_VERSIONS) {
+        // Answer UNSUPPORTED_VERSION (35) instead of dropping the connection:
+        // probing clients (AdminClient tooling) would otherwise disconnect and
+        // reconnect in a loop. The unread request body is skipped - requests
+        // are framed by their size prefix, so the next request in the stream
+        // still starts at the right offset.
+        reader.skipRemaining();
+        writeUnsupported(writer, header);
+        return writer.finish();
+    }
     switch (header.apiKey) {
     case API_VERSIONS:
         if (supported(header)) {
@@ -1397,95 +1402,97 @@ std::vector<uint8_t> Connection::dispatch(const RequestHeader& header, Reader& r
         }
         break;
     case METADATA:
-        writeMetadata(writer, *broker, reader, header.apiVersion, user);
+        writeMetadata(writer, broker, reader, header.apiVersion, session.user);
         break;
     case PRODUCE:
-        handleProduce(writer, *broker, reader, header.apiVersion, user, suppressResponse);
+        handleProduce(writer, broker, reader, header.apiVersion, session.user,
+                      session.suppressResponse);
         break;
     case FETCH:
-        handleFetch(writer, *broker, reader, header.apiVersion, user);
+        handleFetch(writer, broker, reader, header.apiVersion, session.user);
         break;
     case LIST_OFFSETS:
-        handleListOffsets(writer, *broker, reader, header.apiVersion, user);
+        handleListOffsets(writer, broker, reader, header.apiVersion, session.user);
         break;
     case OFFSET_COMMIT:
-        handleOffsetCommit(writer, *broker, reader, header.apiVersion, user);
+        handleOffsetCommit(writer, broker, reader, header.apiVersion, session.user);
         break;
     case OFFSET_FETCH:
-        handleOffsetFetch(writer, *broker, reader, header.apiVersion, user);
+        handleOffsetFetch(writer, broker, reader, header.apiVersion, session.user);
         break;
     case FIND_COORDINATOR:
-        handleFindCoordinator(writer, *broker, reader, header.apiVersion);
+        handleFindCoordinator(writer, broker, reader, header.apiVersion);
         break;
     case JOIN_GROUP:
-        handleJoinGroup(writer, *broker, reader, header.apiVersion, descriptor, header.clientID, user);
+        handleJoinGroup(writer, broker, reader, header.apiVersion, descriptor, header.clientID, session.user);
         break;
     case HEARTBEAT:
-        handleHeartbeat(writer, *broker, reader, header.apiVersion, user);
+        handleHeartbeat(writer, broker, reader, header.apiVersion, session.user);
         break;
     case LEAVE_GROUP:
-        handleLeaveGroup(writer, *broker, reader, header.apiVersion, user);
+        handleLeaveGroup(writer, broker, reader, header.apiVersion, session.user);
         break;
     case SYNC_GROUP:
-        handleSyncGroup(writer, *broker, reader, header.apiVersion, user);
+        handleSyncGroup(writer, broker, reader, header.apiVersion, session.user);
         break;
     case DESCRIBE_GROUPS:
-        handleDescribeGroups(writer, *broker, reader, header.apiVersion, user);
+        handleDescribeGroups(writer, broker, reader, header.apiVersion, session.user);
         break;
     case LIST_GROUPS:
-        handleListGroups(writer, *broker, user);
+        handleListGroups(writer, broker, session.user);
         break;
     case DELETE_GROUPS:
-        handleDeleteGroups(writer, *broker, reader, user);
+        handleDeleteGroups(writer, broker, reader, session.user);
         break;
     case OFFSET_DELETE:
-        handleOffsetDelete(writer, *broker, reader, user);
+        handleOffsetDelete(writer, broker, reader, session.user);
         break;
     case CREATE_TOPICS:
-        handleCreateTopics(writer, *broker, reader, user);
+        handleCreateTopics(writer, broker, reader, session.user);
         break;
     case DELETE_TOPICS:
-        handleDeleteTopics(writer, *broker, reader, user);
+        handleDeleteTopics(writer, broker, reader, session.user);
         break;
     case DELETE_RECORDS:
-        handleDeleteRecords(writer, *broker, reader, user);
+        handleDeleteRecords(writer, broker, reader, session.user);
         break;
     case DESCRIBE_CONFIGS:
-        handleDescribeConfigs(writer, *broker, reader, header.apiVersion, user);
+        handleDescribeConfigs(writer, broker, reader, header.apiVersion, session.user);
         break;
     case CREATE_PARTITIONS:
-        handleCreatePartitions(writer, *broker, reader, user);
+        handleCreatePartitions(writer, broker, reader, session.user);
         break;
     case SASL_HANDSHAKE:
         handleSASLHandshake(writer, reader);
         break;
     case SASL_AUTHENTICATE:
         if (!auth) throw ProtocolError("SASL is not configured");
-        handleSASLAuthenticate(writer, reader, *auth, authenticated, user, authenticationFailed);
+        handleSASLAuthenticate(writer, reader, *auth, session.authenticated, session.user,
+                               session.authenticationFailed);
         break;
     case INIT_PRODUCER_ID:
-        handleInitProducerID(writer, *broker, reader, header.clientID, user);
+        handleInitProducerID(writer, broker, reader, header.clientID, session.user);
         break;
     case ADD_PARTITIONS_TO_TXN:
-        handleAddPartitionsToTxn(writer, *broker, reader, user);
+        handleAddPartitionsToTxn(writer, broker, reader, session.user);
         break;
     case ADD_OFFSETS_TO_TXN:
-        handleAddOffsetsToTxn(writer, *broker, reader, user);
+        handleAddOffsetsToTxn(writer, broker, reader, session.user);
         break;
     case TXN_OFFSET_COMMIT:
-        handleTxnOffsetCommit(writer, *broker, reader, header.apiVersion, user);
+        handleTxnOffsetCommit(writer, broker, reader, header.apiVersion, session.user);
         break;
     case END_TXN:
-        handleEndTxn(writer, *broker, reader, user);
+        handleEndTxn(writer, broker, reader, session.user);
         break;
     case WRITE_TXN_MARKERS:
-        handleWriteTxnMarkers(writer, *broker, reader, user);
+        handleWriteTxnMarkers(writer, broker, reader, session.user);
         break;
     case ELECT_LEADERS:
-        handleElectLeaders(writer, *broker, reader, header.apiVersion, user);
+        handleElectLeaders(writer, broker, reader, header.apiVersion, session.user);
         break;
     case ALTER_PARTITIONS:
-        handleAlterPartitions(writer, *broker, reader, user);
+        handleAlterPartitions(writer, broker, reader, session.user);
         break;
     default:
         writeUnsupported(writer, header);

@@ -16,10 +16,12 @@ Server::Server(int port, int32_t brokerID, std::string advertisedHost,
                uint16_t advertisedPort, std::string stateFile, size_t maxMessageBytes,
                size_t maxLogBytes, size_t maxRequestBytes, size_t maxConnections,
                int writeTimeoutMs, std::shared_ptr<MQTT::TLSContext> TLS,
-               std::unique_ptr<MQTT::Auth> auth, int connectPort, bool allowTopicAutoCreate)
+               std::unique_ptr<MQTT::Auth> auth, int connectPort, bool allowTopicAutoCreate,
+               size_t workerThreads)
     : port(port), connectPort(connectPort), listener(std::make_unique<MQTT::Listener>(port)), TLS(std::move(TLS)),
       auth(std::move(auth)), maxRequestBytes(maxRequestBytes),
-      maxConnections(maxConnections == 0 ? 1024 : maxConnections), writeTimeoutMs(writeTimeoutMs) {
+      maxConnections(maxConnections == 0 ? 1024 : maxConnections), writeTimeoutMs(writeTimeoutMs),
+      workerThreads(workerThreads) {
     broker = std::make_unique<Broker>(this->auth.get(), brokerID, std::move(stateFile),
                                       maxMessageBytes, maxLogBytes, advertisedHost,
                                       advertisedPort, allowTopicAutoCreate);
@@ -40,13 +42,38 @@ void Server::installSignalHandlers() {
 }
 
 void Server::run() {
-    listener->start();
     running = true;
-    MQTT::logInfo("Kafka broker %d listening on port %d", broker->brokerID(), port);
     if (connectPort > 0) {
         connect = std::make_unique<Connect>();
         connect->start(connectPort);
     }
+    // A TLS listener keeps the blocking transport: OpenSSL on a non-blocking
+    // descriptor needs WANT_READ/WANT_WRITE handled on every call, which the
+    // reactor does not do. Everything else - the default deployment - is
+    // multiplexed by one epoll thread with handlers on a worker pool.
+    if (TLS && TLS->enabled()) {
+        runBlocking();
+    } else {
+        runReactor();
+    }
+    stop();
+}
+
+void Server::runReactor() {
+    reactor = std::make_unique<Reactor>(*broker, auth.get(), maxRequestBytes, maxConnections,
+                                        workerThreads);
+    reactor->start(port);
+    MQTT::logInfo("Kafka broker %d listening on port %d (epoll reactor, %zu request workers)",
+                  broker->brokerID(), port, reactor->workers());
+    while (running && !stopRequested) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+}
+
+void Server::runBlocking() {
+    listener->start();
+    MQTT::logInfo("Kafka broker %d listening on port %d (TLS, thread per connection)",
+                  broker->brokerID(), port);
     while (running && !stopRequested) {
         reapClients();
         struct pollfd descriptor {listener->fd(), POLLIN, 0};
@@ -58,7 +85,6 @@ void Server::run() {
         }
         if (ready > 0 && (descriptor.revents & POLLIN) != 0) acceptClient();
     }
-    stop();
 }
 
 void Server::acceptClient() {
@@ -136,9 +162,14 @@ void Server::joinClients() {
 
 void Server::stop() {
     if (!running.exchange(false)) return;
-    listener->stop();
+    if (reactor) {
+        reactor->stop();
+        reactor.reset();
+    } else {
+        listener->stop();
+        joinClients();
+    }
     if (connect) connect->stop();
-    joinClients();
     if (!broker->flush()) MQTT::logError("failed to flush Kafka state");
     MQTT::logInfo("Kafka broker stopped");
 }
