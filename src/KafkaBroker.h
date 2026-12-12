@@ -95,6 +95,29 @@ struct EpochEndOffset {
     int64_t endOffset = -1;
 };
 
+//! One row of a ListTransactions response (API 66) and the identity half of
+//! DescribeTransactions (API 65).
+struct TransactionSummary {
+    std::string transactionalID;
+    int64_t producerID = -1;
+    //! Wire value of Kafka's TransactionState: "Empty" or "Ongoing" here.
+    std::string state = "Empty";
+};
+
+//! Full answer to DescribeTransactions for one transactional id.
+struct TransactionDescription {
+    int16_t error = 0;
+    std::string transactionalID;
+    std::string state = "Empty";
+    int32_t transactionTimeoutMs = 0;
+    //! -1 unless the transaction is currently open.
+    int64_t transactionStartTimeMs = -1;
+    int64_t producerID = -1;
+    int16_t producerEpoch = -1;
+    //! Partitions enrolled in the open transaction, grouped by topic.
+    std::map<std::string, std::vector<int32_t>> topics;
+};
+
 //! One partition's entry in a DescribeLogDirs response (API 35).
 struct LogDirPartitionInfo {
     std::string topic;
@@ -176,6 +199,19 @@ public:
     EpochEndOffset lastOffsetForLeaderEpoch(const std::string& topic, int32_t partition,
                                             int32_t currentLeaderEpoch, int32_t leaderEpoch,
                                             const std::string& username);
+    //! Transaction summaries for ListTransactions (API 66). \\p stateFilters
+    //! holds wire state names; unknown names are reported back through
+    //! \\p unknownStateFilters and filter nothing. An empty filter list means
+    //! "every state".
+    std::vector<TransactionSummary> listTransactions(
+        const std::vector<std::string>& stateFilters,
+        const std::vector<int64_t>& producerIDFilters,
+        std::vector<std::string>& unknownStateFilters,
+        const std::string& username) const;
+    //! DescribeTransactions (API 65) for one transactional id. Unknown ids
+    //! answer TRANSACTIONAL_ID_NOT_FOUND the way Kafka's coordinator does.
+    TransactionDescription describeTransaction(const std::string& transactionalID,
+                                                const std::string& username) const;
     //! Directory that holds every partition log (DescribeLogDirs `log_dir`).
     std::string logDirectory() const;
     //! Per-partition disk usage for DescribeLogDirs. An empty \p requested with
@@ -317,6 +353,10 @@ private:
     };
     struct ProducerState {
         enum class Stage { EMPTY, ONGOING };
+        //! True when the producer was created with a transactional id. Plain
+        //! idempotent producers live under a "client:<id>" key and must stay
+        //! invisible to the transaction APIs.
+        bool transactional = false;
         int64_t producerID = -1;
         int16_t producerEpoch = -1;
         Stage stage = Stage::EMPTY;

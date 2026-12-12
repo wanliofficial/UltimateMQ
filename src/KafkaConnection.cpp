@@ -56,6 +56,8 @@ constexpr int16_t ALTER_PARTITIONS = 56;
 constexpr int16_t ELECT_LEADERS = 43;
 constexpr int16_t DELETE_GROUPS = 42;
 constexpr int16_t OFFSET_DELETE = 47;
+constexpr int16_t DESCRIBE_TRANSACTIONS = 65;
+constexpr int16_t LIST_TRANSACTIONS = 66;
 
 void skipTags(Reader& reader, const char* location) {
     const size_t tagOffset = reader.remaining();
@@ -91,8 +93,25 @@ const std::vector<APIRange>& apiRanges() {
         {WRITE_TXN_MARKERS, 0, 0}, {TXN_OFFSET_COMMIT, 0, 1},
         {ALTER_PARTITIONS, 0, 0}, {ELECT_LEADERS, 0, 1},
         {DELETE_GROUPS, 0, 1}, {OFFSET_DELETE, 0, 0},
+        {DESCRIBE_TRANSACTIONS, 0, 0}, {LIST_TRANSACTIONS, 0, 0},
     };
     return ranges;
+}
+
+//! APIs whose request/response bodies use the KIP-482 flexible encoding
+//! (compact strings/arrays + tagged fields) at this version. Each API becomes
+//! flexible at a different version, and 65/66 are flexible from v0.
+bool isFlexible(int16_t apiKey, int16_t apiVersion) {
+    switch (apiKey) {
+    case ALTER_PARTITIONS:
+    case DESCRIBE_TRANSACTIONS:
+    case LIST_TRANSACTIONS:
+        return true;
+    case API_VERSIONS:
+        return apiVersion >= 3;
+    default:
+        return false;
+    }
 }
 
 bool supported(const RequestHeader& header) {
@@ -1259,6 +1278,70 @@ void handleDescribeLogDirs(Writer& writer, Broker& broker, Reader& reader, int16
     }
 }
 
+//! DescribeTransactions (API 65, flexible from v0). One result per requested
+//! transactional id; an unknown id answers TRANSACTIONAL_ID_NOT_FOUND rather
+//! than failing the whole request, exactly like Kafka's coordinator.
+void handleDescribeTransactions(Writer& writer, Broker& broker, Reader& reader,
+                                const std::string& username) {
+    std::vector<TransactionDescription> descriptions;
+    const int32_t count = reader.readCompactArrayLength();
+    for (int32_t i = 0; i < count; ++i) {
+        const std::string transactionalID = reader.readCompactString();
+        descriptions.push_back(broker.describeTransaction(transactionalID, username));
+    }
+    skipTags(reader, "describe transactions request");
+    writer.writeInt32(0); // throttle_time_ms
+    writer.writeCompactArrayLength(descriptions.size());
+    for (const TransactionDescription& description : descriptions) {
+        writer.writeInt16(description.error);
+        writer.writeCompactString(description.transactionalID);
+        writer.writeCompactString(description.state);
+        writer.writeInt32(description.transactionTimeoutMs);
+        writer.writeInt64(description.transactionStartTimeMs);
+        writer.writeInt64(description.producerID);
+        writer.writeInt16(description.producerEpoch);
+        writer.writeCompactArrayLength(description.topics.size());
+        for (const auto& topic : description.topics) {
+            writer.writeCompactString(topic.first);
+            writer.writeCompactArrayLength(topic.second.size());
+            for (int32_t partition : topic.second) writer.writeInt32(partition);
+            writer.writeUnsignedVarint(0); // topic tagged fields
+        }
+        writer.writeUnsignedVarint(0); // state tagged fields
+    }
+    writer.writeUnsignedVarint(0); // response tagged fields
+}
+
+//! ListTransactions (API 66, flexible from v0). Reports the coordinator's
+//! known transactional ids with their state; unsupported state filters come
+//! back in unknown_state_filters and make the call INVALID_REQUEST, which is
+//! what Apache Kafka does too.
+void handleListTransactions(Writer& writer, Broker& broker, Reader& reader,
+                            const std::string& username) {
+    std::vector<std::string> stateFilters;
+    const int32_t stateCount = reader.readCompactArrayLength();
+    for (int32_t i = 0; i < stateCount; ++i) stateFilters.push_back(reader.readCompactString());
+    std::vector<int64_t> producerIDFilters;
+    const int32_t producerCount = reader.readCompactArrayLength();
+    for (int32_t i = 0; i < producerCount; ++i) producerIDFilters.push_back(reader.readInt64());
+    skipTags(reader, "list transactions request");
+    std::vector<std::string> unknownStateFilters;
+    const std::vector<TransactionSummary> summaries =
+        broker.listTransactions(stateFilters, producerIDFilters, unknownStateFilters, username);
+    writer.writeInt32(0); // throttle_time_ms
+    writer.writeInt16(unknownStateFilters.empty() ? Error::NONE : Error::INVALID_REQUEST);
+    writer.writeCompactArrayLength(unknownStateFilters.size());
+    for (const std::string& filter : unknownStateFilters) writer.writeCompactString(filter);
+    writer.writeCompactArrayLength(summaries.size());
+    for (const TransactionSummary& summary : summaries) {
+        writer.writeCompactString(summary.transactionalID);
+        writer.writeInt64(summary.producerID);
+        writer.writeCompactString(summary.state);
+        writer.writeUnsignedVarint(0); // state tagged fields
+    }
+    writer.writeUnsignedVarint(0); // response tagged fields
+}
+
 void handleSASLHandshake(Writer& writer, Reader& reader) {
     const std::string mechanism = reader.readString();
     writer.writeInt16(mechanism == "PLAIN" ? Error::NONE : Error::UNSUPPORTED_SASL_MECHANISM);
@@ -1457,8 +1540,13 @@ RequestHeader parseRequestHeader(Reader& reader) {
 }
 
 bool hasFlexibleRequestHeader(const RequestHeader& header) {
-    return header.apiKey == ALTER_PARTITIONS ||
-           (header.apiKey == API_VERSIONS && header.apiVersion >= 3);
+    return isFlexible(header.apiKey, header.apiVersion);
+}
+
+//! Response header v1 adds tagged fields; ApiVersions is the exception, whose
+//! response header stays v0 (KIP-511).
+bool hasFlexibleResponseHeader(const RequestHeader& header) {
+    return isFlexible(header.apiKey, header.apiVersion) && header.apiKey != API_VERSIONS;
 }
 
 std::vector<uint8_t> handleRequest(Broker& broker, MQTT::Auth* auth, Session& session,
@@ -1473,7 +1561,7 @@ std::vector<uint8_t> handleRequest(Broker& broker, MQTT::Auth* auth, Session& se
     Writer writer;
     writer.writeInt32(header.correlationID);
     // KIP-511: ApiVersions always uses response header v0, even for v3+.
-    if (header.apiKey == ALTER_PARTITIONS) writer.writeUnsignedVarint(0);
+    if (hasFlexibleResponseHeader(header)) writer.writeUnsignedVarint(0);
     if (!supported(header) && header.apiKey != API_VERSIONS) {
         // Answer UNSUPPORTED_VERSION (35) instead of dropping the connection:
         // probing clients (AdminClient tooling) would otherwise disconnect and
@@ -1557,6 +1645,12 @@ std::vector<uint8_t> handleRequest(Broker& broker, MQTT::Auth* auth, Session& se
         break;
     case DESCRIBE_LOG_DIRS:
         handleDescribeLogDirs(writer, broker, reader, header.apiVersion, session.user);
+        break;
+    case DESCRIBE_TRANSACTIONS:
+        handleDescribeTransactions(writer, broker, reader, session.user);
+        break;
+    case LIST_TRANSACTIONS:
+        handleListTransactions(writer, broker, reader, session.user);
         break;
     case CREATE_PARTITIONS:
         handleCreatePartitions(writer, broker, reader, session.user);

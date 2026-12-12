@@ -355,6 +355,7 @@ bool Auth::loadAcl(const std::string& path, std::string* error) {
         else if (action == "group-describe") operation = KafkaOperation::GROUP_DESCRIBE;
         else if (action == "group-delete") operation = KafkaOperation::GROUP_DELETE;
         else if (action == "txn-id-write") operation = KafkaOperation::TRANSACTIONAL_ID_WRITE;
+        else if (action == "txn-id-describe") operation = KafkaOperation::TRANSACTIONAL_ID_DESCRIBE;
         else if (action == "cluster-admin") {
             if (resource != "cluster") {
                 if (error) *error = "acl file line " + std::to_string(lineNo) + ": cluster resource must be cluster";
