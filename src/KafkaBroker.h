@@ -247,7 +247,7 @@ public:
                           const std::string& username, const std::string& transactionalID = {});
     FetchResult fetch(const std::string& topic, int32_t partition, int64_t offset,
                       int32_t maxBytes, const std::string& username,
-                      bool readCommitted = false);
+                      bool readCommitted = false, int32_t currentLeaderEpoch = -1);
     OffsetResult listOffsets(const std::string& topic, int32_t partition,
                              int64_t timestamp, const std::string& username,
                              bool readCommitted = false);

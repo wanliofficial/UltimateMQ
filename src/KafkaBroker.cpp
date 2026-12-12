@@ -1058,7 +1058,8 @@ std::map<std::pair<std::string, int32_t>, int16_t> Broker::writeTxnMarkers(
 }
 
 FetchResult Broker::fetch(const std::string& topicName, int32_t partitionID, int64_t offset,
-                          int32_t maxBytes, const std::string& username, bool readCommitted) {
+                          int32_t maxBytes, const std::string& username, bool readCommitted,
+                          int32_t currentLeaderEpoch) {
     if (maxBytes < 0) return {Error::INVALID_FETCH_SIZE, 0, 0, 0, {}, {}};
     std::lock_guard<std::mutex> lock(mutex);
     expireTransactionsLocked();
@@ -1069,6 +1070,15 @@ FetchResult Broker::fetch(const std::string& topicName, int32_t partitionID, int
             return {Error::UNKNOWN_TOPIC_OR_PARTITION, -1, -1, -1, {}, {}};
         }
         Partition& partition = found->second;
+        // KIP-320 fencing (Fetch v9+): the caller's current leader epoch must
+        // match ours before any record is read, so a consumer that followed a
+        // stale metadata view is told to refresh instead of silently reading
+        // from a leader that is no longer authoritative.
+        if (currentLeaderEpoch >= 0 && currentLeaderEpoch != partition.leaderEpoch) {
+            return {currentLeaderEpoch > partition.leaderEpoch ? Error::UNKNOWN_LEADER_EPOCH
+                                                               : Error::FENCED_LEADER_EPOCH,
+                    -1, -1, -1, {}, {}};
+        }
         const int64_t logStart = partition.log.logStartOffset();
         const int64_t next = partition.log.nextOffset();
         if (offset < logStart || offset > next) {

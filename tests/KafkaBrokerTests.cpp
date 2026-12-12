@@ -56,6 +56,13 @@ TEST(KafkaBrokerTest, ProducesAndFetchesOrderedRecords) {
     EXPECT_EQ(broker.listOffsets("events", 0, -1, {}).offset, 2);
     EXPECT_EQ(broker.listOffsets("events", 0, -2, {}).offset, 0);
     EXPECT_EQ(broker.fetch("events", 0, 3, 1024, {}).error, Error::OFFSET_OUT_OF_RANGE);
+
+    // KIP-320 (Fetch v9+): a caller whose current leader epoch is ahead of ours
+    // is told to refresh metadata; -1 skips the fence for legacy clients.
+    EXPECT_EQ(broker.fetch("events", 0, 0, 1024, {}, false, 1).error,
+              Error::UNKNOWN_LEADER_EPOCH);
+    EXPECT_EQ(broker.fetch("events", 0, 0, 1024, {}, false, 0).error, Error::NONE);
+    EXPECT_EQ(broker.fetch("events", 0, 0, 1024, {}, false, -1).error, Error::NONE);
 }
 
 TEST(KafkaBrokerTest, OffsetCheckpointSurvivesRestartWithoutStateRewrite) {
