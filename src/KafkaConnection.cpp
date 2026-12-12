@@ -100,9 +100,9 @@ const std::vector<APIRange>& apiRanges() {
         {DESCRIBE_LOG_DIRS, 1, 1},
         {SASL_HANDSHAKE, 0, 1},
         {SASL_AUTHENTICATE, 0, 0},
-        {INIT_PRODUCER_ID, 0, 0},  {ADD_PARTITIONS_TO_TXN, 0, 0},
-        {ADD_OFFSETS_TO_TXN, 0, 0}, {END_TXN, 0, 2},
-        {WRITE_TXN_MARKERS, 0, 0}, {TXN_OFFSET_COMMIT, 0, 1},
+        {INIT_PRODUCER_ID, 0, 4},  {ADD_PARTITIONS_TO_TXN, 0, 2},
+        {ADD_OFFSETS_TO_TXN, 0, 2}, {END_TXN, 0, 2},
+        {WRITE_TXN_MARKERS, 0, 0}, {TXN_OFFSET_COMMIT, 0, 2},
         {LIST_PARTITION_REASSIGNMENTS, 0, 0}, {DESCRIBE_CLUSTER, 0, 1},
         {DESCRIBE_TOPIC_PARTITIONS, 0, 0},
         {DESCRIBE_ACLS, 1, 3}, {CREATE_ACLS, 1, 3}, {DELETE_ACLS, 1, 3},
@@ -136,6 +136,9 @@ bool isFlexible(int16_t apiKey, int16_t apiVersion) {
         return apiVersion >= 2;
     case API_VERSIONS:
         return apiVersion >= 3;
+    case INIT_PRODUCER_ID:
+        // KIP-482: InitProducerId became flexible in v2.
+        return apiVersion >= 2;
     case LIST_GROUPS:
         // KIP-482: ListGroups became flexible in v3.
         return apiVersion >= 3;
@@ -408,7 +411,11 @@ void handleProduce(Writer& writer, Broker& broker, Reader& reader,
                                                       requiredAcks, username, transactionalID);
                 topic.partitions.push_back({partitionID, result});
             } catch (const BrokerError& error) {
-                topic.partitions.push_back({partitionID, {error.code, -1, 0}});
+                // PRODUCE never carries the KIP-360 code; a stale epoch is the
+                // classic INVALID_PRODUCER_EPOCH here.
+                const int16_t code = error.code == Error::PRODUCER_FENCED
+                                         ? Error::INVALID_PRODUCER_EPOCH : error.code;
+                topic.partitions.push_back({partitionID, {code, -1, 0}});
             }
         }
         results.push_back(std::move(topic));
@@ -1880,18 +1887,55 @@ void handleAlterPartitions(Writer& writer, Broker& broker, Reader& reader,
     writer.writeUnsignedVarint(0);
 }
 
-void handleInitProducerID(Writer& writer, Broker& broker, Reader& reader,
+void handleInitProducerID(Writer& writer, Broker& broker, Reader& reader, int16_t version,
                           const std::string& clientID, const std::string& username) {
-    const std::string transactionalID = reader.readNullableString();
+    const bool flexible = version >= 2;
+    std::string transactionalID;
+    const bool hasTransactionalID =
+        flexible ? reader.readCompactNullableString(transactionalID)
+                 : reader.readNullableString(transactionalID);
     const int32_t timeout = reader.readInt32();
-    const InitProducerResult result = broker.initProducerID(transactionalID, timeout, clientID, username);
-    writer.writeInt32(0);
-    writer.writeInt16(result.error);
-    writer.writeInt64(result.producerID);
-    writer.writeInt16(result.producerEpoch);
+    // KIP-360 (v3+): the producer may present the id and epoch it already holds.
+    int64_t expectedProducerID = -1;
+    int16_t expectedEpoch = -1;
+    if (version >= 3) {
+        expectedProducerID = reader.readInt64();
+        expectedEpoch = reader.readInt16();
+    }
+    if (flexible) skipTags(reader, "init producer id request");
+    auto write = [&](int16_t error, int64_t producerID, int16_t epoch) {
+        writer.writeInt32(0);   // throttle
+        writer.writeInt16(error);
+        writer.writeInt64(producerID);
+        writer.writeInt16(epoch);
+        if (flexible) writer.writeUnsignedVarint(0);
+    };
+    // KafkaApis rejects a half-specified (id, epoch) pair outright, and an
+    // empty (non-null) transactional id is INVALID_REQUEST; a null id is the
+    // idempotent producer and is always accepted.
+    if ((expectedProducerID == -1) != (expectedEpoch == -1) ||
+        (hasTransactionalID && transactionalID.empty())) {
+        write(Error::INVALID_REQUEST, -1, -1);
+        return;
+    }
+    InitProducerResult result;
+    try {
+        result = broker.initProducerID(transactionalID, timeout, clientID, username,
+                                       expectedProducerID, expectedEpoch);
+    } catch (const BrokerError& failure) {
+        // The coordinator can refuse before the KIP-360 logic runs (e.g. the
+        // implicit abort of a transaction whose topic was deleted). Answer
+        // with the error instead of dropping the connection.
+        result = {failure.code, -1, -1};
+    }
+    int16_t error = result.error;
+    // KIP-360 renamed INVALID_PRODUCER_EPOCH to PRODUCER_FENCED; clients older
+    // than v4 do not know the new code and keep the old handling.
+    if (version < 4 && error == Error::PRODUCER_FENCED) error = Error::INVALID_PRODUCER_EPOCH;
+    write(error, result.producerID, result.producerEpoch);
 }
 
-void handleAddPartitionsToTxn(Writer& writer, Broker& broker, Reader& reader,
+void handleAddPartitionsToTxn(Writer& writer, Broker& broker, Reader& reader, int16_t version,
                               const std::string& username) {
     const std::string transactionalID = reader.readString();
     const int64_t producerID = reader.readInt64();
@@ -1911,8 +1955,11 @@ void handleAddPartitionsToTxn(Writer& writer, Broker& broker, Reader& reader,
         results = broker.addPartitionsToTxn(transactionalID, producerID, producerEpoch,
                                             requested, username);
     } catch (const BrokerError& error) {
+        int16_t code = error.code;
+        // KIP-360 error-code compatibility: v2+ knows PRODUCER_FENCED.
+        if (version < 2 && code == Error::PRODUCER_FENCED) code = Error::INVALID_PRODUCER_EPOCH;
         for (const auto& topic : requested) {
-            for (int32_t partition : topic.second) results[{topic.first, partition}] = error.code;
+            for (int32_t partition : topic.second) results[{topic.first, partition}] = code;
         }
     }
     writer.writeArrayLength(requested.size());
@@ -1926,7 +1973,7 @@ void handleAddPartitionsToTxn(Writer& writer, Broker& broker, Reader& reader,
     }
 }
 
-void handleAddOffsetsToTxn(Writer& writer, Broker& broker, Reader& reader,
+void handleAddOffsetsToTxn(Writer& writer, Broker& broker, Reader& reader, int16_t version,
                            const std::string& username) {
     const std::string transactionalID = reader.readString();
     const int64_t producerID = reader.readInt64();
@@ -1937,7 +1984,9 @@ void handleAddOffsetsToTxn(Writer& writer, Broker& broker, Reader& reader,
         broker.addOffsetsToTxn(transactionalID, producerID, producerEpoch, group, username);
         writer.writeInt16(Error::NONE);
     } catch (const BrokerError& error) {
-        writer.writeInt16(error.code);
+        int16_t code = error.code;
+        if (version < 2 && code == Error::PRODUCER_FENCED) code = Error::INVALID_PRODUCER_EPOCH;
+        writer.writeInt16(code);
     }
 }
 
@@ -1966,7 +2015,15 @@ void handleTxnOffsetCommit(Writer& writer, Broker& broker, Reader& reader,
         for (int32_t j = 0; j < partitionCount; ++j) {
             const int32_t partition = reader.readInt32();
             const int64_t offset = reader.readInt64();
+            // KIP-320 (v2+): the leader epoch the offset was committed against.
+            const int32_t leaderEpoch = version >= 2 ? reader.readInt32() : -1;
             (void)reader.readNullableString();
+            // A single-node broker always reports epoch 0, so any other epoch
+            // is stale.
+            if (leaderEpoch != -1 && leaderEpoch != 0) {
+                topic.partitions.push_back({partition, Error::FENCED_LEADER_EPOCH});
+                continue;
+            }
             try {
                 broker.txnOffsetCommit(transactionalID, producerID, producerEpoch, generation,
                                        memberID, group, topic.topic, partition, offset, username);
@@ -1989,7 +2046,7 @@ void handleTxnOffsetCommit(Writer& writer, Broker& broker, Reader& reader,
     }
 }
 
-void handleEndTxn(Writer& writer, Broker& broker, Reader& reader,
+void handleEndTxn(Writer& writer, Broker& broker, Reader& reader, int16_t version,
                   const std::string& username) {
     const std::string transactionalID = reader.readString();
     const int64_t producerID = reader.readInt64();
@@ -2000,7 +2057,9 @@ void handleEndTxn(Writer& writer, Broker& broker, Reader& reader,
         broker.endTxn(transactionalID, producerID, producerEpoch, commit, username);
         writer.writeInt16(Error::NONE);
     } catch (const BrokerError& error) {
-        writer.writeInt16(error.code);
+        int16_t code = error.code;
+        if (version < 2 && code == Error::PRODUCER_FENCED) code = Error::INVALID_PRODUCER_EPOCH;
+        writer.writeInt16(code);
     }
 }
 
@@ -2607,19 +2666,19 @@ std::vector<uint8_t> handleRequest(Broker& broker, MQTT::Auth* auth, Session& se
                                session.authenticationFailed);
         break;
     case INIT_PRODUCER_ID:
-        handleInitProducerID(writer, broker, reader, header.clientID, session.user);
+        handleInitProducerID(writer, broker, reader, header.apiVersion, header.clientID, session.user);
         break;
     case ADD_PARTITIONS_TO_TXN:
-        handleAddPartitionsToTxn(writer, broker, reader, session.user);
+        handleAddPartitionsToTxn(writer, broker, reader, header.apiVersion, session.user);
         break;
     case ADD_OFFSETS_TO_TXN:
-        handleAddOffsetsToTxn(writer, broker, reader, session.user);
+        handleAddOffsetsToTxn(writer, broker, reader, header.apiVersion, session.user);
         break;
     case TXN_OFFSET_COMMIT:
         handleTxnOffsetCommit(writer, broker, reader, header.apiVersion, session.user);
         break;
     case END_TXN:
-        handleEndTxn(writer, broker, reader, session.user);
+        handleEndTxn(writer, broker, reader, header.apiVersion, session.user);
         break;
     case WRITE_TXN_MARKERS:
         handleWriteTxnMarkers(writer, broker, reader, session.user);

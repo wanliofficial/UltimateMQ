@@ -33,6 +33,13 @@ public:
     bool readBoolean();
     std::string readString();
     std::string readNullableString();
+    //! Null-preserving overloads: returns false when the wire value was null
+    //! and leaves `value` untouched. The plain overloads fold null into "",
+    //! which is fine for most fields but not where the protocol distinguishes
+    //! them (InitProducerId rejects an empty transactional id but accepts a
+    //! null one).
+    bool readNullableString(std::string& value);
+    bool readCompactNullableString(std::string& value);
     std::vector<uint8_t> readBytes();
     std::vector<uint8_t> readNullableBytes();
     std::vector<uint8_t> readRaw(size_t length);
