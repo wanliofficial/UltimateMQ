@@ -92,11 +92,11 @@ const std::vector<APIRange>& apiRanges() {
         {HEARTBEAT, 0, 3},        {LEAVE_GROUP, 0, 3},
         {SYNC_GROUP, 0, 3},       {DESCRIBE_GROUPS, 0, 4},
         {LIST_GROUPS, 0, 4},
-        {API_VERSIONS, 0, 2},     {CREATE_TOPICS, 0, 4},
-        {DELETE_TOPICS, 0, 3},    {DELETE_RECORDS, 0, 0},
+        {API_VERSIONS, 0, 2},     {CREATE_TOPICS, 0, 7},
+        {DELETE_TOPICS, 0, 6},    {DELETE_RECORDS, 0, 0},
         {DESCRIBE_CONFIGS, 0, 1}, {ALTER_CONFIGS, 0, 1},
         {INCREMENTAL_ALTER_CONFIGS, 0, 0},
-        {CREATE_PARTITIONS, 0, 1},
+        {CREATE_PARTITIONS, 0, 3},
         {DESCRIBE_LOG_DIRS, 1, 1},
         {SASL_HANDSHAKE, 0, 1},
         {SASL_AUTHENTICATE, 0, 0},
@@ -142,6 +142,12 @@ bool isFlexible(int16_t apiKey, int16_t apiVersion) {
     case LIST_GROUPS:
         // KIP-482: ListGroups became flexible in v3.
         return apiVersion >= 3;
+    case CREATE_TOPICS:
+        return apiVersion >= 5;
+    case DELETE_TOPICS:
+        return apiVersion >= 4;
+    case CREATE_PARTITIONS:
+        return apiVersion >= 2;
     default:
         return false;
     }
@@ -1680,29 +1686,60 @@ void handleDeleteAcls(Writer& writer, Broker& broker, Reader& reader, int16_t ve
     if (flexible) writer.writeUnsignedVarint(0);     // top-level tagged fields
 }
 
+//! The effective config set of one topic: broker defaults merged with topic
+//! overrides, in the shape CreateTopics v5+ returns under KIP-525. `source` is
+//! 1 (DYNAMIC_TOPIC_CONFIG) for an override and 5 (DEFAULT_CONFIG) otherwise,
+//! the same codes DescribeConfigs uses.
+struct EffectiveTopicConfig {
+    std::string name;
+    std::string value;
+    int8_t source = 5;
+};
+
+std::vector<EffectiveTopicConfig> effectiveTopicConfigs(Broker& broker, const std::string& topic,
+                                                        const std::string& username) {
+    std::vector<EffectiveTopicConfig> entries;
+    const std::vector<TopicMetadata> meta = broker.topics({topic}, false, username, false);
+    if (meta.empty() || meta.front().error != Error::NONE) return entries;
+    std::map<std::string, std::string> effective = Broker::defaultTopicConfigs();
+    for (const auto& entry : meta.front().configs) effective[entry.first] = entry.second;
+    for (const auto& entry : effective) {
+        const bool overridden = meta.front().configs.count(entry.first) != 0;
+        entries.push_back({entry.first, entry.second, static_cast<int8_t>(overridden ? 1 : 5)});
+    }
+    return entries;
+}
+
 void handleCreatePartitions(Writer& writer, Broker& broker, Reader& reader,
                             int16_t version, const std::string& username) {
+    // KIP-482: CreatePartitions became flexible in v2.
+    const bool flexible = version >= 2;
     struct TopicRequest {
         std::string topic;
         int32_t newCount;
     };
     std::vector<TopicRequest> requests;
-    const int32_t count = reader.readArrayLength();
+    const int32_t count = flexible ? reader.readCompactArrayLength() : reader.readArrayLength();
     for (int32_t i = 0; i < count; ++i) {
         TopicRequest request;
-        request.topic = reader.readString();
+        request.topic = flexible ? reader.readCompactString() : reader.readString();
         request.newCount = reader.readInt32();
-        const int32_t assignmentCount = reader.readNullableArrayLength();
+        const int32_t assignmentCount = flexible ? reader.readCompactNullableArrayLength()
+                                                 : reader.readNullableArrayLength();
         for (int32_t j = 0; j < assignmentCount; ++j) {
-            const int32_t brokerCount = reader.readArrayLength();
+            const int32_t brokerCount =
+                flexible ? reader.readCompactArrayLength() : reader.readArrayLength();
             for (int32_t k = 0; k < brokerCount; ++k) (void)reader.readInt32();
+            if (flexible) skipTags(reader, "create partitions assignment");
         }
+        if (flexible) skipTags(reader, "create partitions topic");
         requests.push_back(std::move(request));
     }
     // As in CreateTopics: validate_only trails the topic array, so parsing must
     // finish before the first partition is opened.
     (void)reader.readInt32();                       // timeout_ms
     const bool validateOnly = reader.readBoolean(); // validate_only (since v0)
+    if (flexible) skipTags(reader, "create partitions request");
 
     struct Result {
         std::string topic;
@@ -1718,19 +1755,27 @@ void handleCreatePartitions(Writer& writer, Broker& broker, Reader& reader,
             results.push_back({request.topic, error.code, error.what()});
         }
     }
-    (void)version;
-    writer.writeInt32(0); // throttle_time_ms
-    writer.writeArrayLength(results.size());
+    writer.writeInt32(0); // throttle_time_ms (present since v0)
+    if (flexible) writer.writeCompactArrayLength(results.size());
+    else writer.writeArrayLength(results.size());
     for (const Result& result : results) {
-        writer.writeString(result.topic);
+        if (flexible) writer.writeCompactString(result.topic);
+        else writer.writeString(result.topic);
         writer.writeInt16(result.error);
-        if (result.error == Error::NONE) writer.writeNullableString(nullptr);
-        else writer.writeNullableString(&result.message);
+        const std::string* message =
+            (result.error == Error::NONE || result.message.empty()) ? nullptr : &result.message;
+        if (flexible) writer.writeCompactNullableString(message);
+        else writer.writeNullableString(message);
+        if (flexible) writer.writeUnsignedVarint(0); // result tagged fields
     }
+    if (flexible) writer.writeUnsignedVarint(0); // response tagged fields
 }
 
 void handleCreateTopics(Writer& writer, Broker& broker, Reader& reader,
                         int16_t version, const std::string& username) {
+    // KIP-482: CreateTopics became flexible in v5, the same version that
+    // returns topic configs (KIP-525).
+    const bool flexible = version >= 5;
     struct TopicRequest {
         std::string topic;
         int32_t partitions;
@@ -1739,26 +1784,34 @@ void handleCreateTopics(Writer& writer, Broker& broker, Reader& reader,
         std::map<std::string, std::string> configs;
     };
     std::vector<TopicRequest> requests;
-    const int32_t count = reader.readArrayLength();
+    const int32_t count = flexible ? reader.readCompactArrayLength() : reader.readArrayLength();
     for (int32_t i = 0; i < count; ++i) {
         TopicRequest request;
-        request.topic = reader.readString();
+        request.topic = flexible ? reader.readCompactString() : reader.readString();
         request.partitions = reader.readInt32();
         request.replicationFactor = reader.readInt16();
-        request.assignments = reader.readNullableArrayLength();
+        request.assignments =
+            flexible ? reader.readCompactArrayLength() : reader.readNullableArrayLength();
         for (int32_t j = 0; j < request.assignments; ++j) {
             (void)reader.readInt32();
-            const int32_t replicas = reader.readArrayLength();
+            const int32_t replicas =
+                flexible ? reader.readCompactArrayLength() : reader.readArrayLength();
             for (int32_t k = 0; k < replicas; ++k) (void)reader.readInt32();
+            if (flexible) skipTags(reader, "create topics assignment");
         }
-        const int32_t configCount = reader.readNullableArrayLength();
+        const int32_t configCount =
+            flexible ? reader.readCompactArrayLength() : reader.readNullableArrayLength();
         for (int32_t j = 0; j < configCount; ++j) {
             // Read in order: assignment evaluation order is right-to-left, so
             // inlining both calls would swap the name and the value.
-            const std::string key = reader.readString();
-            const std::string value = reader.readNullableString();
+            const std::string key =
+                flexible ? reader.readCompactString() : reader.readString();
+            const std::string value =
+                flexible ? reader.readCompactNullableString() : reader.readNullableString();
             request.configs[key] = value;
+            if (flexible) skipTags(reader, "create topics config");
         }
+        if (flexible) skipTags(reader, "create topics topic");
         requests.push_back(std::move(request));
     }
     // timeout_ms and validate_only trail the topic array. They must be parsed
@@ -1766,15 +1819,20 @@ void handleCreateTopics(Writer& writer, Broker& broker, Reader& reader,
     // the first createTopic call would already have written to disk.
     (void)reader.readInt32();
     const bool validateOnly = version >= 1 && reader.readBoolean();
+    if (flexible) skipTags(reader, "create topics request");
 
     struct TopicResult {
         std::string topic;
-        int16_t error;
+        int16_t error = Error::NONE;
         std::string message;
+        int32_t partitions = -1;
+        int16_t replicationFactor = -1;
+        std::vector<EffectiveTopicConfig> configs;
     };
     std::vector<TopicResult> results;
     for (const TopicRequest& request : requests) {
-        TopicResult result{request.topic, Error::NONE, {}};
+        TopicResult result;
+        result.topic = request.topic;
         try {
             if (request.assignments > 0) {
                 throw BrokerError(Error::INVALID_REPLICA_ASSIGNMENT,
@@ -1790,6 +1848,13 @@ void handleCreateTopics(Writer& writer, Broker& broker, Reader& reader,
             }
             broker.createTopic(request.topic, partitions, replicationFactor, request.configs,
                                username, validateOnly);
+            result.partitions = partitions;
+            result.replicationFactor = replicationFactor;
+            // KIP-525: a real creation reports the effective config set. A dry
+            // run leaves no topic behind, so there is nothing to describe.
+            if (version >= 5 && !validateOnly) {
+                result.configs = effectiveTopicConfigs(broker, request.topic, username);
+            }
         } catch (const BrokerError& error) {
             result.error = error.code;
             result.message = error.what();
@@ -1797,32 +1862,143 @@ void handleCreateTopics(Writer& writer, Broker& broker, Reader& reader,
         results.push_back(std::move(result));
     }
     if (version >= 2) writer.writeInt32(0); // throttle_time_ms
-    writer.writeArrayLength(results.size());
+    if (flexible) writer.writeCompactArrayLength(results.size());
+    else writer.writeArrayLength(results.size());
     for (const TopicResult& result : results) {
-        writer.writeString(result.topic);
+        if (flexible) writer.writeCompactString(result.topic);
+        else writer.writeString(result.topic);
+        if (version >= 7) {
+            // The id only exists once the topic does; a failed or dry-run entry
+            // keeps Kafka's ZERO_UUID default.
+            const bool created = result.error == Error::NONE && !validateOnly;
+            const std::vector<uint8_t> id =
+                created ? topicIDFor(result.topic) : std::vector<uint8_t>(16, 0);
+            writer.writeRaw(id);
+        }
         writer.writeInt16(result.error);
         if (version >= 1) {
-            if (result.error == Error::NONE) writer.writeNullableString(nullptr);
-            else writer.writeNullableString(&result.message);
+            const std::string* message =
+                (result.error == Error::NONE || result.message.empty()) ? nullptr : &result.message;
+            if (flexible) writer.writeCompactNullableString(message);
+            else writer.writeNullableString(message);
         }
+        if (version >= 5) {
+            writer.writeInt32(result.partitions);     // NumPartitions
+            writer.writeInt16(result.replicationFactor); // ReplicationFactor
+            writer.writeCompactArrayLength(result.configs.size());
+            for (const EffectiveTopicConfig& config : result.configs) {
+                writer.writeCompactString(config.name);
+                writer.writeCompactNullableString(&config.value);
+                writer.writeBoolean(false);                      // read_only
+                writer.writeInt8(static_cast<uint8_t>(config.source));
+                writer.writeBoolean(false);                      // is_sensitive
+                writer.writeUnsignedVarint(0);                   // config tagged fields
+            }
+        }
+        if (flexible) writer.writeUnsignedVarint(0); // per-topic tagged fields
     }
+    if (flexible) writer.writeUnsignedVarint(0); // response tagged fields
 }
 
 void handleDeleteTopics(Writer& writer, Broker& broker, Reader& reader,
                         int16_t version, const std::string& username) {
-    const std::vector<std::string> topics = reader.readStringArray();
-    (void)reader.readInt32();
-    if (version >= 1) writer.writeInt32(0); // throttle_time_ms
-    writer.writeArrayLength(topics.size());
-    for (const std::string& topic : topics) {
-        writer.writeString(topic);
-        try {
-            broker.deleteTopic(topic, username);
-            writer.writeInt16(Error::NONE);
-        } catch (const BrokerError& error) {
-            writer.writeInt16(error.code);
+    // KIP-482: DeleteTopics became flexible in v4. v6 replaces the name array
+    // with states that may address a topic by UUID instead of (or as well as)
+    // by name.
+    const bool flexible = version >= 4;
+    const std::vector<uint8_t> zeroID(16, 0);
+    struct TopicRequest {
+        std::string name;
+        bool hasName;
+        std::vector<uint8_t> id;
+    };
+    std::vector<TopicRequest> requests;
+    const int32_t count = flexible ? reader.readCompactArrayLength() : reader.readArrayLength();
+    if (version >= 6) {
+        for (int32_t i = 0; i < count; ++i) {
+            TopicRequest request{"", false, zeroID};
+            std::string name;
+            if (reader.readCompactNullableString(name)) {
+                request.name = name;
+                request.hasName = true;
+            }
+            request.id = reader.readRaw(16);
+            skipTags(reader, "delete topics topic");
+            requests.push_back(std::move(request));
+        }
+    } else {
+        for (int32_t i = 0; i < count; ++i) {
+            TopicRequest request{flexible ? reader.readCompactString() : reader.readString(), true,
+                                 zeroID};
+            requests.push_back(std::move(request));
         }
     }
+    (void)reader.readInt32(); // timeout_ms
+    if (flexible) skipTags(reader, "delete topics request");
+
+    struct Result {
+        std::string name;
+        bool hasName;
+        std::vector<uint8_t> id;
+        int16_t error = Error::NONE;
+        std::string message;
+    };
+    std::vector<Result> results;
+    for (const TopicRequest& request : requests) {
+        Result result{request.name, request.hasName, request.id, Error::NONE, {}};
+        try {
+            if (version >= 6) {
+                // Apache rejects the whole request when a state carries both or
+                // neither; per-topic INVALID_REQUEST keeps the siblings usable.
+                const bool hasID = request.id != zeroID;
+                if (result.hasName && hasID) {
+                    throw BrokerError(Error::INVALID_REQUEST,
+                                      "topic name and topic id cannot both be specified");
+                }
+                if (!result.hasName && !hasID) {
+                    throw BrokerError(Error::INVALID_REQUEST,
+                                      "one of topic name or topic id must be specified");
+                }
+                if (!result.hasName) {
+                    const std::optional<std::string> resolved = broker.topicNameForID(result.id);
+                    if (!resolved) {
+                        // Name stays null in the response, as in Kafka.
+                        result.error = Error::UNKNOWN_TOPIC_ID;
+                        results.push_back(std::move(result));
+                        continue;
+                    }
+                    result.name = *resolved;
+                    result.hasName = true;
+                }
+            }
+            broker.deleteTopic(result.name, username);
+        } catch (const BrokerError& error) {
+            result.error = error.code;
+            result.message = error.what();
+        }
+        results.push_back(std::move(result));
+    }
+    if (version >= 1) writer.writeInt32(0); // throttle_time_ms
+    if (flexible) writer.writeCompactArrayLength(results.size());
+    else writer.writeArrayLength(results.size());
+    for (const Result& result : results) {
+        if (flexible) {
+            if (result.hasName) writer.writeCompactNullableString(&result.name);
+            else writer.writeCompactNullableString(nullptr);
+        } else {
+            writer.writeString(result.name);
+        }
+        if (version >= 6) writer.writeRaw(result.id);
+        writer.writeInt16(result.error);
+        if (version >= 5) {
+            const std::string* message =
+                (result.error == Error::NONE || result.message.empty()) ? nullptr : &result.message;
+            if (flexible) writer.writeCompactNullableString(message);
+            else writer.writeNullableString(message);
+        }
+        if (flexible) writer.writeUnsignedVarint(0); // per-topic tagged fields
+    }
+    if (flexible) writer.writeUnsignedVarint(0); // response tagged fields
 }
 
 void handleElectLeaders(Writer& writer, Broker& broker, Reader& reader,
@@ -2465,11 +2641,30 @@ void writeUnsupported(Writer& writer, const RequestHeader& header) {
         break;
     case CREATE_TOPICS:
         if (header.apiVersion >= 2) writer.writeInt32(0);
-        writer.writeArrayLength(0);
+        if (header.apiVersion >= 5) {
+            writer.writeCompactArrayLength(0);
+            writer.writeUnsignedVarint(0);
+        } else {
+            writer.writeArrayLength(0);
+        }
         break;
     case DELETE_TOPICS:
         if (header.apiVersion >= 1) writer.writeInt32(0);
-        writer.writeArrayLength(0);
+        if (header.apiVersion >= 4) {
+            writer.writeCompactArrayLength(0);
+            writer.writeUnsignedVarint(0);
+        } else {
+            writer.writeArrayLength(0);
+        }
+        break;
+    case CREATE_PARTITIONS:
+        writer.writeInt32(0);
+        if (header.apiVersion >= 2) {
+            writer.writeCompactArrayLength(0);
+            writer.writeUnsignedVarint(0);
+        } else {
+            writer.writeArrayLength(0);
+        }
         break;
     default:
         // Unknown API key or an API whose supported range is version-gated
