@@ -59,6 +59,10 @@ constexpr int16_t INVALID_TXN_STATE = 48;
 constexpr int16_t INVALID_TXN_TIMEOUT = 50;
 constexpr int16_t CONCURRENT_TRANSACTIONS = 51;
 constexpr int16_t TRANSACTIONAL_ID_NOT_FOUND = 105;
+//! The transactional id has no metadata for this producer id. Apache's
+//! TransactionCoordinator returns this (not UNKNOWN_PRODUCER_ID) when the id
+//! exists but the request presents a producer id it never handed out.
+constexpr int16_t INVALID_PRODUCER_ID_MAPPING = 49;
 constexpr int16_t FENCED_LEADER_EPOCH = 74;
 constexpr int16_t UNKNOWN_LEADER_EPOCH = 75;
 constexpr int16_t SASL_AUTHENTICATION_FAILED = 58;

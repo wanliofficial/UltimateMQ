@@ -793,6 +793,31 @@ Broker::ProducerState& Broker::requireProducerLocked(const std::string& transact
     return found->second;
 }
 
+Broker::ProducerState& Broker::findTransactionProducerLocked(
+    const std::string& transactionalID, int64_t producerID, int16_t producerEpoch) {
+    auto found = producerStates.find(transactionalID);
+    // TransactionCoordinator treats both a missing id and a producer id it never
+    // handed out as INVALID_PRODUCER_ID_MAPPING, not UNKNOWN_PRODUCER_ID.
+    if (found == producerStates.end() || found->second.producerID != producerID) {
+        throw BrokerError(Error::INVALID_PRODUCER_ID_MAPPING, "invalid producer id mapping");
+    }
+    if (found->second.producerEpoch != producerEpoch) {
+        throw BrokerError(Error::PRODUCER_FENCED, "producer epoch mismatch");
+    }
+    return found->second;
+}
+
+Broker::ProducerState& Broker::requireTransactionProducerLocked(
+    const std::string& transactionalID, int64_t producerID, int16_t producerEpoch,
+    const std::string& username) {
+    if (auth && auth->isKafkaForbidden(username, transactionalID,
+                                       MQTT::Auth::KafkaOperation::TRANSACTIONAL_ID_WRITE)) {
+        throw BrokerError(Error::TRANSACTIONAL_ID_AUTHORIZATION_FAILED,
+                          "transactional id authorization failed");
+    }
+    return findTransactionProducerLocked(transactionalID, producerID, producerEpoch);
+}
+
 InitProducerResult Broker::initProducerID(const std::string& transactionalID,
                                           int32_t transactionTimeoutMs,
                                           const std::string& clientID,
@@ -904,18 +929,21 @@ std::map<std::pair<std::string, int32_t>, int16_t>
 Broker::addPartitionsToTxn(const std::string& transactionalID, int64_t producerID,
                            int16_t producerEpoch,
                            const std::vector<std::pair<std::string, std::vector<int32_t>>>& partitions,
-                           const std::string& username) {
+                           const std::string& username, bool internal) {
     if (transactionalID.empty()) throw BrokerError(Error::INVALID_REQUEST, "transactional id required");
     std::lock_guard<std::mutex> lock(mutex);
     expireTransactionsLocked();
-    ProducerState& producer = requireProducerLocked(transactionalID, producerID, producerEpoch, username);
+    ProducerState& producer =
+        internal ? findTransactionProducerLocked(transactionalID, producerID, producerEpoch)
+                 : requireTransactionProducerLocked(transactionalID, producerID, producerEpoch, username);
     std::map<std::pair<std::string, int32_t>, int16_t> results;
     for (const auto& topic : partitions) {
         auto found = topicMap.find(topic.first);
         for (int32_t partition : topic.second) {
             int16_t error = Error::NONE;
-            if (auth && auth->isKafkaTopicForbidden(username, topic.first,
-                                                    MQTT::Auth::KafkaTopicOperation::WRITE)) {
+            if (!internal && auth && auth->isKafkaTopicForbidden(
+                                          username, topic.first,
+                                          MQTT::Auth::KafkaTopicOperation::WRITE)) {
                 error = Error::TOPIC_AUTHORIZATION_FAILED;
             } else if (found == topicMap.end() || found->second.partitions.count(partition) == 0) {
                 error = Error::UNKNOWN_TOPIC_OR_PARTITION;
@@ -940,7 +968,8 @@ void Broker::addOffsetsToTxn(const std::string& transactionalID, int64_t produce
     if (transactionalID.empty()) throw BrokerError(Error::INVALID_REQUEST, "transactional id required");
     std::lock_guard<std::mutex> lock(mutex);
     expireTransactionsLocked();
-    ProducerState& producer = requireProducerLocked(transactionalID, producerID, producerEpoch, username);
+    ProducerState& producer =
+        requireTransactionProducerLocked(transactionalID, producerID, producerEpoch, username);
     checkGroupPermission(group, username, MQTT::Auth::KafkaOperation::GROUP_WRITE);
     if (producer.stage == ProducerState::Stage::EMPTY) producer.transactionStartedAt = nowMillis();
     producer.stage = ProducerState::Stage::ONGOING;
@@ -950,13 +979,15 @@ void Broker::addOffsetsToTxn(const std::string& transactionalID, int64_t produce
 
 void Broker::txnOffsetCommit(const std::string& transactionalID, int64_t producerID,
                              int16_t producerEpoch, int32_t generation,
-                             const std::string& memberID, const std::string& group,
+                             const std::string& memberID, const std::string& groupInstanceID,
+                             const std::string& group,
                              const std::string& topic, int32_t partition, int64_t offset,
                              const std::string& username) {
     if (transactionalID.empty()) throw BrokerError(Error::INVALID_REQUEST, "transactional id required");
     std::lock_guard<std::mutex> lock(mutex);
     expireTransactionsLocked();
-    ProducerState& producer = requireProducerLocked(transactionalID, producerID, producerEpoch, username);
+    ProducerState& producer =
+        requireTransactionProducerLocked(transactionalID, producerID, producerEpoch, username);
     if (producer.stage != ProducerState::Stage::ONGOING) throw BrokerError(Error::INVALID_TXN_STATE, "inactive transaction");
     checkGroupPermission(group, username, MQTT::Auth::KafkaOperation::GROUP_READ);
     if (producer.pendingGroups.count(group) == 0) {
@@ -967,15 +998,81 @@ void Broker::txnOffsetCommit(const std::string& transactionalID, int64_t produce
         throw BrokerError(Error::UNKNOWN_TOPIC_OR_PARTITION, "unknown offset partition");
     }
     (void)requireTopic(topic, username, false);
-    if (generation >= 0) {
-        auto groupFound = groups.find(group);
-        if (groupFound == groups.end() || groupFound->second.members.count(memberID) == 0 ||
-            groupFound->second.generation != generation || groupFound->second.state != Group::State::STABLE) {
-            throw BrokerError(Error::ILLEGAL_GENERATION, "invalid group generation");
+    // GroupCoordinator.validateOffsetCommit with isTransactional = true: a dead
+    // group is unavailable, an empty group accepts an untagged commit, and an
+    // identified commit checks the member (including a static instance id) and
+    // the generation. Unlike the consumer path it does not require STABLE, and
+    // it does not reject an anonymous commit to a non-empty group.
+    auto groupFound = groups.find(group);
+    const bool known = groupFound != groups.end();
+    if (known && groupFound->second.state == Group::State::DEAD) {
+        throw BrokerError(Error::COORDINATOR_NOT_AVAILABLE, "group is dead");
+    }
+    if (generation < 0 && (!known || groupFound->second.members.empty())) {
+        // anonymous commit against an empty group: allowed
+    } else if (generation >= 0 || !memberID.empty() || !groupInstanceID.empty()) {
+        if (!known) throw BrokerError(Error::UNKNOWN_MEMBER_ID, "unknown group member");
+        int16_t validation = validateCurrentMemberLocked(groupFound->second, memberID, groupInstanceID);
+        if (validation == Error::NONE && groupFound->second.generation != generation) {
+            validation = Error::ILLEGAL_GENERATION;
+        }
+        if (validation != Error::NONE) {
+            throw BrokerError(validation, "transactional offset commit rejected by the coordinator");
         }
     }
     if (offset < -1) throw BrokerError(Error::INVALID_COMMIT_OFFSET_SIZE, "invalid offset");
     producer.pendingOffsets[{group, topic, partition}] = offset;
+}
+
+std::map<std::pair<std::string, int32_t>, int16_t> Broker::verifyPartitionsInTxn(
+    const std::string& transactionalID, int64_t producerID, int16_t producerEpoch,
+    const std::vector<std::pair<std::string, std::vector<int32_t>>>& partitions,
+    const std::string& username, bool internal) {
+    std::map<std::pair<std::string, int32_t>, int16_t> results;
+    // TransactionCoordinator.handleVerifyPartitionsInTransaction: every
+    // partition of the transaction gets the same transaction-level error when
+    // the id/epoch does not line up, and TRANSACTION_ABORTABLE when the
+    // partition is not part of the transaction.
+    auto fill = [&](int16_t error) {
+        for (const auto& topic : partitions) {
+            for (int32_t partition : topic.second) results[{topic.first, partition}] = error;
+        }
+    };
+    if (transactionalID.empty()) {
+        fill(Error::INVALID_REQUEST);
+        return results;
+    }
+    std::lock_guard<std::mutex> lock(mutex);
+    expireTransactionsLocked();
+    if (!internal && auth &&
+        auth->isKafkaForbidden(username, transactionalID,
+                               MQTT::Auth::KafkaOperation::TRANSACTIONAL_ID_WRITE)) {
+        fill(Error::TRANSACTIONAL_ID_AUTHORIZATION_FAILED);
+        return results;
+    }
+    auto found = producerStates.find(transactionalID);
+    if (found == producerStates.end() || found->second.producerID != producerID) {
+        fill(Error::INVALID_PRODUCER_ID_MAPPING);
+        return results;
+    }
+    const ProducerState& producer = found->second;
+    if (producer.producerEpoch != producerEpoch) {
+        fill(Error::PRODUCER_FENCED);
+        return results;
+    }
+    for (const auto& topic : partitions) {
+        auto topicFound = topicMap.find(topic.first);
+        for (int32_t partition : topic.second) {
+            int16_t error = Error::NONE;
+            if (topicFound == topicMap.end() || topicFound->second.partitions.count(partition) == 0) {
+                error = Error::UNKNOWN_TOPIC_OR_PARTITION;
+            } else if (producer.addedPartitions.count({topic.first, partition}) == 0) {
+                error = Error::TRANSACTION_ABORTABLE;
+            }
+            results[{topic.first, partition}] = error;
+        }
+    }
+    return results;
 }
 
 int64_t Broker::lastStableOffsetLocked(const Topic& topic, const Partition& partition) const {
@@ -1098,7 +1195,8 @@ void Broker::endTxn(const std::string& transactionalID, int64_t producerID,
     if (transactionalID.empty()) throw BrokerError(Error::INVALID_REQUEST, "transactional id required");
     std::lock_guard<std::mutex> lock(mutex);
     expireTransactionsLocked();
-    ProducerState& producer = requireProducerLocked(transactionalID, producerID, producerEpoch, username);
+    ProducerState& producer =
+        requireTransactionProducerLocked(transactionalID, producerID, producerEpoch, username);
     if (producer.stage != ProducerState::Stage::ONGOING) throw BrokerError(Error::INVALID_TXN_STATE, "inactive transaction");
     finishTxnLocked(transactionalID, producer, commit);
 }
