@@ -170,6 +170,17 @@ struct PartitionProducers {
     std::vector<PartitionProducerState> activeProducers;
 };
 
+//! One key's answer to FindCoordinator (API 10, v4+ batches them). A single
+//! broker cluster always answers with this broker; \p error is set and the
+//! endpoint cleared to the "no node" form when the caller may not describe the
+//! group or transactional id it asked about.
+struct CoordinatorResult {
+    int16_t error = 0;
+    int32_t brokerID = -1;
+    std::string host;
+    int32_t port = -1;
+};
+
 //! One partition's entry in a DescribeLogDirs response (API 35).
 struct LogDirPartitionInfo {
     std::string topic;
@@ -381,6 +392,14 @@ public:
     int16_t groupFetchStatus(const std::string& group, const std::string& username) const;
 
     std::string findCoordinator() const;
+    //! FindCoordinator (API 10). \p keyType is 0 for a group and 1 for a
+    //! transactional id, exactly CoordinatorType.GROUP/TRANSACTION; anything
+    //! else is answered with UNKNOWN_SERVER_ERROR because Kafka's
+    //! CoordinatorType.forId throws on it. A denied DESCRIBE yields
+    //! GROUP_AUTHORIZATION_FAILED or TRANSACTIONAL_ID_AUTHORIZATION_FAILED and
+    //! a cleared endpoint, mirroring KafkaApis.getCoordinator's Node.noNode.
+    CoordinatorResult coordinatorFor(int8_t keyType, const std::string& key,
+                                     const std::string& username) const;
     JoinGroupResult joinGroup(const std::string& group, const std::string& memberID,
                               const std::string& clientID, const std::string& clientHost,
                               int32_t sessionTimeout, int32_t heartbeatInterval,
