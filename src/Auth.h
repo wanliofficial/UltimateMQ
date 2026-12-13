@@ -86,7 +86,11 @@ public:
     enum class KafkaOperation {
         GROUP_READ, GROUP_WRITE, GROUP_DESCRIBE, GROUP_DELETE,
         TRANSACTIONAL_ID_WRITE, TRANSACTIONAL_ID_DESCRIBE, CLUSTER_ADMIN,
-        CLUSTER_DESCRIBE
+        CLUSTER_DESCRIBE,
+        //! CLUSTER_ACTION gates the broker-to-broker transaction requests
+        //! (KIP-890 AddPartitionsToTxn v4+), exactly like KafkaApis'
+        //! authorizeClusterOperation(CLUSTER_ACTION).
+        CLUSTER_ACTION
     };
     bool isKafkaForbidden(const std::string& username, const std::string& resource,
                           KafkaOperation operation) const;

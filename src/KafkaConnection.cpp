@@ -101,9 +101,9 @@ const std::vector<APIRange>& apiRanges() {
         {DESCRIBE_LOG_DIRS, 0, 4},
         {SASL_HANDSHAKE, 0, 1},
         {SASL_AUTHENTICATE, 0, 0},
-        {INIT_PRODUCER_ID, 0, 5},  {ADD_PARTITIONS_TO_TXN, 0, 2},
-        {ADD_OFFSETS_TO_TXN, 0, 2}, {END_TXN, 0, 2},
-        {WRITE_TXN_MARKERS, 0, 0}, {TXN_OFFSET_COMMIT, 0, 2},
+        {INIT_PRODUCER_ID, 0, 5},  {ADD_PARTITIONS_TO_TXN, 0, 5},
+        {ADD_OFFSETS_TO_TXN, 0, 4}, {END_TXN, 0, 4},
+        {WRITE_TXN_MARKERS, 0, 1}, {TXN_OFFSET_COMMIT, 0, 4},
         {LIST_PARTITION_REASSIGNMENTS, 0, 0}, {DESCRIBE_CLUSTER, 0, 1},
         {DESCRIBE_TOPIC_PARTITIONS, 0, 0},
         {DESCRIBE_ACLS, 0, 3}, {CREATE_ACLS, 0, 3}, {DELETE_ACLS, 0, 3},
@@ -194,6 +194,18 @@ bool isFlexible(int16_t apiKey, int16_t apiVersion) {
     case OFFSET_FOR_LEADER_EPOCH:
         // KIP-482: OffsetForLeaderEpoch became flexible in v4.
         return apiVersion >= 4;
+    case ADD_PARTITIONS_TO_TXN:
+    case ADD_OFFSETS_TO_TXN:
+    case END_TXN:
+        // KIP-482: the transaction APIs became flexible in v3.
+        return apiVersion >= 3;
+    case TXN_OFFSET_COMMIT:
+        // KIP-482: TxnOffsetCommit became flexible in v3 (when it also gained
+        // the consumer group identity fields).
+        return apiVersion >= 3;
+    case WRITE_TXN_MARKERS:
+        // KIP-482: WriteTxnMarkers became flexible in v1.
+        return apiVersion >= 1;
     case DESCRIBE_GROUPS:
         // KIP-482: DescribeGroups became flexible in v5.
         return apiVersion >= 5;
@@ -2914,48 +2926,146 @@ void handleInitProducerID(Writer& writer, Broker& broker, Reader& reader, int16_
 
 void handleAddPartitionsToTxn(Writer& writer, Broker& broker, Reader& reader, int16_t version,
                               const std::string& username) {
-    const std::string transactionalID = reader.readString();
-    const int64_t producerID = reader.readInt64();
-    const int16_t producerEpoch = reader.readInt16();
-    std::vector<std::pair<std::string, std::vector<int32_t>>> requested;
-    const int32_t topicCount = reader.readArrayLength();
-    for (int32_t i = 0; i < topicCount; ++i) {
-        std::string topic = reader.readString();
-        const int32_t partitionCount = reader.readArrayLength();
-        std::vector<int32_t> partitions;
-        for (int32_t j = 0; j < partitionCount; ++j) partitions.push_back(reader.readInt32());
-        requested.push_back({std::move(topic), std::move(partitions)});
-    }
-    writer.writeInt32(0);
-    std::map<std::pair<std::string, int32_t>, int16_t> results;
-    try {
-        results = broker.addPartitionsToTxn(transactionalID, producerID, producerEpoch,
-                                            requested, username);
-    } catch (const BrokerError& error) {
-        int16_t code = error.code;
-        // KIP-360 error-code compatibility: v2+ knows PRODUCER_FENCED.
-        if (version < 2 && code == Error::PRODUCER_FENCED) code = Error::INVALID_PRODUCER_EPOCH;
-        for (const auto& topic : requested) {
-            for (int32_t partition : topic.second) results[{topic.first, partition}] = code;
+    // KIP-482: flexible from v3. KIP-890 part 2 (v4) replaces the single inline
+    // transaction with a batch of Transactions entries, each carrying its own
+    // VerifyOnly flag, and adds a top-level ErrorCode to the response.
+    const bool flexible = version >= 3;
+    struct Transaction {
+        std::string transactionalID;
+        int64_t producerID = -1;
+        int16_t producerEpoch = -1;
+        bool verifyOnly = false;
+        std::vector<std::pair<std::string, std::vector<int32_t>>> partitions;
+    };
+    auto readTopics = [&]() {
+        std::vector<std::pair<std::string, std::vector<int32_t>>> topics;
+        const int32_t topicCount =
+            flexible ? reader.readCompactArrayLength() : reader.readArrayLength();
+        for (int32_t i = 0; i < topicCount; ++i) {
+            std::string topic = flexible ? reader.readCompactString() : reader.readString();
+            const int32_t partitionCount =
+                flexible ? reader.readCompactArrayLength() : reader.readArrayLength();
+            std::vector<int32_t> partitions;
+            for (int32_t j = 0; j < partitionCount; ++j) partitions.push_back(reader.readInt32());
+            if (flexible) skipTags(reader, "add partitions topic");
+            topics.emplace_back(std::move(topic), std::move(partitions));
         }
-    }
-    writer.writeArrayLength(requested.size());
-    for (const auto& topic : requested) {
-        writer.writeString(topic.first);
-        writer.writeArrayLength(topic.second.size());
-        for (int32_t partition : topic.second) {
-            writer.writeInt32(partition);
-            writer.writeInt16(results[{topic.first, partition}]);
+        return topics;
+    };
+    std::vector<Transaction> transactions;
+    if (version >= 4) {
+        const int32_t count = reader.readCompactArrayLength();
+        for (int32_t i = 0; i < count; ++i) {
+            Transaction transaction;
+            transaction.transactionalID = reader.readCompactString();
+            transaction.producerID = reader.readInt64();
+            transaction.producerEpoch = reader.readInt16();
+            transaction.verifyOnly = reader.readBoolean();
+            transaction.partitions = readTopics();
+            skipTags(reader, "add partitions transaction");
+            transactions.push_back(std::move(transaction));
         }
+        skipTags(reader, "add partitions request");
+    } else {
+        Transaction transaction;
+        transaction.transactionalID = flexible ? reader.readCompactString() : reader.readString();
+        transaction.producerID = reader.readInt64();
+        transaction.producerEpoch = reader.readInt16();
+        transaction.partitions = readTopics();
+        if (flexible) skipTags(reader, "add partitions request");
+        transactions.push_back(std::move(transaction));
+    }
+
+    // A v4+ request is broker-to-broker, so Kafka gates it on cluster ACTION
+    // instead of the per-transactional-id and per-topic WRITE checks.
+    int16_t topLevelError = Error::NONE;
+    if (version >= 4 &&
+        broker.aclClusterForbidden(username, MQTT::Auth::KafkaOperation::CLUSTER_ACTION)) {
+        topLevelError = Error::CLUSTER_AUTHORIZATION_FAILED;
+        transactions.clear();
+    }
+
+    struct TransactionResult {
+        std::string transactionalID;
+        std::vector<std::pair<std::string, std::vector<int32_t>>> partitions;
+        std::map<std::pair<std::string, int32_t>, int16_t> errors;
+    };
+    std::vector<TransactionResult> results;
+    for (const Transaction& transaction : transactions) {
+        TransactionResult result;
+        result.transactionalID = transaction.transactionalID;
+        result.partitions = transaction.partitions;
+        try {
+            result.errors =
+                transaction.verifyOnly
+                    ? broker.verifyPartitionsInTxn(transaction.transactionalID,
+                                                   transaction.producerID,
+                                                   transaction.producerEpoch,
+                                                   transaction.partitions, username, version >= 4)
+                    : broker.addPartitionsToTxn(transaction.transactionalID,
+                                                transaction.producerID,
+                                                transaction.producerEpoch,
+                                                transaction.partitions, username, version >= 4);
+        } catch (const BrokerError& error) {
+            int16_t code = error.code;
+            // KIP-360 error-code compatibility: v2+ knows PRODUCER_FENCED.
+            if (version < 2 && code == Error::PRODUCER_FENCED) {
+                code = Error::INVALID_PRODUCER_EPOCH;
+            }
+            for (const auto& topic : transaction.partitions) {
+                for (int32_t partition : topic.second) result.errors[{topic.first, partition}] = code;
+            }
+        }
+        results.push_back(std::move(result));
+    }
+
+    auto writeTopicResults = [&](const std::pair<std::string, std::vector<int32_t>>* topics,
+                                 size_t topicCount,
+                                 const std::map<std::pair<std::string, int32_t>, int16_t>& errors) {
+        if (flexible) writer.writeCompactArrayLength(static_cast<int32_t>(topicCount));
+        else writer.writeArrayLength(static_cast<int32_t>(topicCount));
+        for (size_t i = 0; i < topicCount; ++i) {
+            const auto& topic = topics[i];
+            if (flexible) writer.writeCompactString(topic.first);
+            else writer.writeString(topic.first);
+            if (flexible) writer.writeCompactArrayLength(static_cast<int32_t>(topic.second.size()));
+            else writer.writeArrayLength(static_cast<int32_t>(topic.second.size()));
+            for (int32_t partition : topic.second) {
+                writer.writeInt32(partition);
+                auto found = errors.find({topic.first, partition});
+                writer.writeInt16(found == errors.end() ? Error::UNKNOWN_SERVER_ERROR : found->second);
+                if (flexible) writer.writeUnsignedVarint(0);    // partition tags
+            }
+            if (flexible) writer.writeUnsignedVarint(0);        // topic tags
+        }
+    };
+
+    writer.writeInt32(0);   // throttle
+    if (version >= 4) {
+        writer.writeInt16(topLevelError);
+        writer.writeCompactArrayLength(static_cast<int32_t>(results.size()));
+        for (const TransactionResult& result : results) {
+            writer.writeCompactString(result.transactionalID);
+            writeTopicResults(result.partitions.data(), result.partitions.size(), result.errors);
+            writer.writeUnsignedVarint(0);                      // transaction tags
+        }
+        writer.writeUnsignedVarint(0);                          // response tags
+    } else {
+        const TransactionResult& result = results.front();
+        writeTopicResults(result.partitions.data(), result.partitions.size(), result.errors);
+        if (flexible) writer.writeUnsignedVarint(0);             // response tags
     }
 }
 
 void handleAddOffsetsToTxn(Writer& writer, Broker& broker, Reader& reader, int16_t version,
                            const std::string& username) {
-    const std::string transactionalID = reader.readString();
+    // KIP-482: flexible from v3; v4 only adds the TRANSACTION_ABORTABLE code.
+    const bool flexible = version >= 3;
+    const std::string transactionalID = flexible ? reader.readCompactString() : reader.readString();
     const int64_t producerID = reader.readInt64();
     const int16_t producerEpoch = reader.readInt16();
-    const std::string group = reader.readString();
+    const std::string group = flexible ? reader.readCompactString() : reader.readString();
+    if (flexible) skipTags(reader, "add offsets to txn request");
     writer.writeInt32(0);
     try {
         broker.addOffsetsToTxn(transactionalID, producerID, producerEpoch, group, username);
@@ -2965,36 +3075,45 @@ void handleAddOffsetsToTxn(Writer& writer, Broker& broker, Reader& reader, int16
         if (version < 2 && code == Error::PRODUCER_FENCED) code = Error::INVALID_PRODUCER_EPOCH;
         writer.writeInt16(code);
     }
+    if (flexible) writer.writeUnsignedVarint(0);
 }
 
 void handleTxnOffsetCommit(Writer& writer, Broker& broker, Reader& reader,
                            int16_t version, const std::string& username) {
-    const std::string transactionalID = reader.readString();
-    const std::string group = reader.readString();
+    // KIP-482: flexible from v3, the same version that adds the consumer group
+    // identity (generation id, member id, static group instance id).
+    const bool flexible = version >= 3;
+    const std::string transactionalID = flexible ? reader.readCompactString() : reader.readString();
+    const std::string group = flexible ? reader.readCompactString() : reader.readString();
     const int64_t producerID = reader.readInt64();
     const int16_t producerEpoch = reader.readInt16();
     int32_t generation = -1;
     std::string memberID;
+    std::string groupInstanceID;
     if (version >= 3) {
         generation = reader.readInt32();
-        memberID = reader.readString();
+        memberID = flexible ? reader.readCompactString() : reader.readString();
+        groupInstanceID = flexible ? reader.readCompactNullableString() : reader.readNullableString();
     }
     struct TopicResult {
         std::string topic;
         std::vector<std::pair<int32_t, int16_t>> partitions;
     };
     std::vector<TopicResult> results;
-    const int32_t topicCount = reader.readArrayLength();
+    const int32_t topicCount = flexible ? reader.readCompactArrayLength() : reader.readArrayLength();
     for (int32_t i = 0; i < topicCount; ++i) {
         TopicResult topic;
-        topic.topic = reader.readString();
-        const int32_t partitionCount = reader.readArrayLength();
+        topic.topic = flexible ? reader.readCompactString() : reader.readString();
+        const int32_t partitionCount =
+            flexible ? reader.readCompactArrayLength() : reader.readArrayLength();
         for (int32_t j = 0; j < partitionCount; ++j) {
             const int32_t partition = reader.readInt32();
             const int64_t offset = reader.readInt64();
             // KIP-320 (v2+): the leader epoch the offset was committed against.
             const int32_t leaderEpoch = version >= 2 ? reader.readInt32() : -1;
-            (void)reader.readNullableString();
+            if (flexible) (void)reader.readCompactNullableString();
+            else (void)reader.readNullableString();
+            if (flexible) skipTags(reader, "txn offset commit partition");
             // A single-node broker always reports epoch 0, so any other epoch
             // is stale.
             if (leaderEpoch != -1 && leaderEpoch != 0) {
@@ -3003,32 +3122,45 @@ void handleTxnOffsetCommit(Writer& writer, Broker& broker, Reader& reader,
             }
             try {
                 broker.txnOffsetCommit(transactionalID, producerID, producerEpoch, generation,
-                                       memberID, group, topic.topic, partition, offset, username);
+                                       memberID, groupInstanceID, group, topic.topic, partition,
+                                       offset, username);
                 topic.partitions.push_back({partition, Error::NONE});
             } catch (const BrokerError& error) {
                 topic.partitions.push_back({partition, error.code});
             }
         }
+        if (flexible) skipTags(reader, "txn offset commit topic");
         results.push_back(std::move(topic));
     }
+    if (flexible) skipTags(reader, "txn offset commit request");
+
     writer.writeInt32(0);
-    writer.writeArrayLength(results.size());
+    if (flexible) writer.writeCompactArrayLength(static_cast<int32_t>(results.size()));
+    else writer.writeArrayLength(static_cast<int32_t>(results.size()));
     for (const TopicResult& topic : results) {
-        writer.writeString(topic.topic);
-        writer.writeArrayLength(topic.partitions.size());
+        if (flexible) writer.writeCompactString(topic.topic);
+        else writer.writeString(topic.topic);
+        if (flexible) writer.writeCompactArrayLength(static_cast<int32_t>(topic.partitions.size()));
+        else writer.writeArrayLength(static_cast<int32_t>(topic.partitions.size()));
         for (const auto& partition : topic.partitions) {
             writer.writeInt32(partition.first);
             writer.writeInt16(partition.second);
+            if (flexible) writer.writeUnsignedVarint(0);        // partition tags
         }
+        if (flexible) writer.writeUnsignedVarint(0);            // topic tags
     }
+    if (flexible) writer.writeUnsignedVarint(0);                // response tags
 }
 
 void handleEndTxn(Writer& writer, Broker& broker, Reader& reader, int16_t version,
                   const std::string& username) {
-    const std::string transactionalID = reader.readString();
+    // KIP-482: flexible from v3; v4 only adds the TRANSACTION_ABORTABLE code.
+    const bool flexible = version >= 3;
+    const std::string transactionalID = flexible ? reader.readCompactString() : reader.readString();
     const int64_t producerID = reader.readInt64();
     const int16_t producerEpoch = reader.readInt16();
     const bool commit = reader.readBoolean();
+    if (flexible) skipTags(reader, "end txn request");
     writer.writeInt32(0);
     try {
         broker.endTxn(transactionalID, producerID, producerEpoch, commit, username);
@@ -3038,11 +3170,13 @@ void handleEndTxn(Writer& writer, Broker& broker, Reader& reader, int16_t versio
         if (version < 2 && code == Error::PRODUCER_FENCED) code = Error::INVALID_PRODUCER_EPOCH;
         writer.writeInt16(code);
     }
+    if (flexible) writer.writeUnsignedVarint(0);
 }
 
-void handleWriteTxnMarkers(Writer& writer, Broker& broker, Reader& reader,
+void handleWriteTxnMarkers(Writer& writer, Broker& broker, Reader& reader, int16_t version,
                            const std::string& username) {
-    const int32_t markerCount = reader.readArrayLength();
+    // KIP-482: flexible from v1.
+    const bool flexible = version >= 1;
     struct Marker {
         int64_t producerID;
         int16_t producerEpoch;
@@ -3052,17 +3186,21 @@ void handleWriteTxnMarkers(Writer& writer, Broker& broker, Reader& reader,
         std::map<std::pair<std::string, int32_t>, int16_t> errors;
     };
     std::vector<Marker> markers;
+    const int32_t markerCount = flexible ? reader.readCompactArrayLength() : reader.readArrayLength();
     for (int32_t i = 0; i < markerCount; ++i) {
         Marker marker;
         marker.producerID = reader.readInt64();
         marker.producerEpoch = reader.readInt16();
         marker.commit = reader.readBoolean();
-        const int32_t topicCount = reader.readArrayLength();
+        const int32_t topicCount =
+            flexible ? reader.readCompactArrayLength() : reader.readArrayLength();
         for (int32_t j = 0; j < topicCount; ++j) {
-            std::string topic = reader.readString();
-            const int32_t partitionCount = reader.readArrayLength();
+            std::string topic = flexible ? reader.readCompactString() : reader.readString();
+            const int32_t partitionCount =
+                flexible ? reader.readCompactArrayLength() : reader.readArrayLength();
             std::vector<int32_t> partitions;
             for (int32_t k = 0; k < partitionCount; ++k) partitions.push_back(reader.readInt32());
+            if (flexible) skipTags(reader, "txn marker topic");
             marker.partitions.emplace_back(std::move(topic), std::move(partitions));
         }
         try {
@@ -3075,21 +3213,32 @@ void handleWriteTxnMarkers(Writer& writer, Broker& broker, Reader& reader,
                 for (int32_t partition : topic.second) marker.errors[{topic.first, partition}] = error.code;
             }
         }
+        if (flexible) skipTags(reader, "txn marker");
         markers.push_back(std::move(marker));
     }
-    writer.writeArrayLength(markers.size());
+    if (flexible) skipTags(reader, "write txn markers request");
+
+    if (flexible) writer.writeCompactArrayLength(static_cast<int32_t>(markers.size()));
+    else writer.writeArrayLength(static_cast<int32_t>(markers.size()));
     for (const Marker& marker : markers) {
         writer.writeInt64(marker.producerID);
-        writer.writeArrayLength(marker.partitions.size());
+        if (flexible) writer.writeCompactArrayLength(static_cast<int32_t>(marker.partitions.size()));
+        else writer.writeArrayLength(static_cast<int32_t>(marker.partitions.size()));
         for (const auto& topic : marker.partitions) {
-            writer.writeString(topic.first);
-            writer.writeArrayLength(topic.second.size());
+            if (flexible) writer.writeCompactString(topic.first);
+            else writer.writeString(topic.first);
+            if (flexible) writer.writeCompactArrayLength(static_cast<int32_t>(topic.second.size()));
+            else writer.writeArrayLength(static_cast<int32_t>(topic.second.size()));
             for (int32_t partition : topic.second) {
                 writer.writeInt32(partition);
                 writer.writeInt16(marker.errors.at({topic.first, partition}));
+                if (flexible) writer.writeUnsignedVarint(0);    // partition tags
             }
+            if (flexible) writer.writeUnsignedVarint(0);        // topic tags
         }
+        if (flexible) writer.writeUnsignedVarint(0);            // marker tags
     }
+    if (flexible) writer.writeUnsignedVarint(0);                // response tags
 }
 
 //! KIP-784 (DescribeLogDirs v4) reports the size of the volume behind each log
@@ -3729,6 +3878,47 @@ void writeUnsupported(Writer& writer, const RequestHeader& header) {
             writer.writeArrayLength(0);
         }
         break;
+    case ADD_PARTITIONS_TO_TXN:
+        // AddPartitionsToTxnResponse: throttle, then either the v4+ top-level
+        // error plus ResultsByTransaction or the v3-and-below topic results.
+        writer.writeInt32(0);
+        if (header.apiVersion >= 4) {
+            writer.writeInt16(Error::UNSUPPORTED_VERSION);
+            writer.writeCompactArrayLength(0);
+            writer.writeUnsignedVarint(0);
+        } else if (header.apiVersion >= 3) {
+            writer.writeCompactArrayLength(0);
+            writer.writeUnsignedVarint(0);
+        } else {
+            writer.writeArrayLength(0);
+        }
+        break;
+    case ADD_OFFSETS_TO_TXN:
+    case END_TXN:
+        // AddOffsetsToTxnResponse / EndTxnResponse: throttle + error code.
+        writer.writeInt32(0);
+        writer.writeInt16(Error::UNSUPPORTED_VERSION);
+        if (header.apiVersion >= 3) writer.writeUnsignedVarint(0);
+        break;
+    case TXN_OFFSET_COMMIT:
+        // TxnOffsetCommitResponse: throttle, then the topic results.
+        writer.writeInt32(0);
+        if (header.apiVersion >= 3) {
+            writer.writeCompactArrayLength(0);
+            writer.writeUnsignedVarint(0);
+        } else {
+            writer.writeArrayLength(0);
+        }
+        break;
+    case WRITE_TXN_MARKERS:
+        // WriteTxnMarkersResponse: the per-marker results, flexible from v1.
+        if (header.apiVersion >= 1) {
+            writer.writeCompactArrayLength(0);
+            writer.writeUnsignedVarint(0);
+        } else {
+            writer.writeArrayLength(0);
+        }
+        break;
     default:
         // Unknown API key or an API whose supported range is version-gated
         // elsewhere: there is no response schema to fill, so the error code
@@ -4009,7 +4199,7 @@ std::vector<uint8_t> handleRequest(Broker& broker, MQTT::Auth* auth, Session& se
         handleEndTxn(writer, broker, reader, header.apiVersion, session.user);
         break;
     case WRITE_TXN_MARKERS:
-        handleWriteTxnMarkers(writer, broker, reader, session.user);
+        handleWriteTxnMarkers(writer, broker, reader, header.apiVersion, session.user);
         break;
     case ELECT_LEADERS:
         handleElectLeaders(writer, broker, reader, header.apiVersion, session.user);

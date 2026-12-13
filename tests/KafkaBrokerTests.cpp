@@ -668,6 +668,110 @@ TEST(KafkaBrokerTest, TransactionVisibilityAndControlMarkers) {
     EXPECT_EQ(broker.fetch("events", 0, 0, 1024, {}, false).records.size(), 4U);
 }
 
+TEST(KafkaBrokerTest, TransactionLookupAndVerifyPartitionsSemantics) {
+    Broker broker;
+    broker.createTopic("events", 2, 1, {}, {});
+    const auto producer = broker.initProducerID("txn", 30000, "client");
+    ASSERT_EQ(producer.error, Error::NONE);
+
+    // TransactionCoordinator returns INVALID_PRODUCER_ID_MAPPING (49) when the
+    // id has no metadata for the presented producer id.
+    try {
+        broker.addPartitionsToTxn("txn", producer.producerID + 1000, producer.producerEpoch,
+                                  {{"events", {0}}}, {});
+        FAIL() << "an unknown producer id was accepted";
+    } catch (const BrokerError& error) {
+        EXPECT_EQ(error.code, Error::INVALID_PRODUCER_ID_MAPPING);
+    }
+    // VerifyOnly reports in-band: an id with no metadata becomes
+    // INVALID_PRODUCER_ID_MAPPING for each requested partition.
+    const auto unknownVerify =
+        broker.verifyPartitionsInTxn("no-such-txn", producer.producerID,
+                                     producer.producerEpoch, {{"events", {0}}}, {});
+    EXPECT_EQ(unknownVerify.at({"events", 0}), Error::INVALID_PRODUCER_ID_MAPPING);
+
+    // VerifyOnly: a partition that was never added is TRANSACTION_ABORTABLE,
+    // an added one is NONE.
+    auto verify = broker.verifyPartitionsInTxn("txn", producer.producerID,
+                                              producer.producerEpoch, {{"events", {0, 1}}}, {});
+    EXPECT_EQ(verify.at({"events", 0}), Error::TRANSACTION_ABORTABLE);
+    EXPECT_EQ(verify.at({"events", 1}), Error::TRANSACTION_ABORTABLE);
+
+    ASSERT_EQ(broker.addPartitionsToTxn("txn", producer.producerID, producer.producerEpoch,
+                                        {{"events", {0}}}, {}).at({"events", 0}), Error::NONE);
+    verify = broker.verifyPartitionsInTxn("txn", producer.producerID, producer.producerEpoch,
+                                          {{"events", {0, 1}}}, {});
+    EXPECT_EQ(verify.at({"events", 0}), Error::NONE);
+    EXPECT_EQ(verify.at({"events", 1}), Error::TRANSACTION_ABORTABLE);
+
+    verify = broker.verifyPartitionsInTxn("txn", producer.producerID,
+                                          static_cast<int16_t>(producer.producerEpoch + 1),
+                                          {{"events", {0}}}, {});
+    EXPECT_EQ(verify.at({"events", 0}), Error::PRODUCER_FENCED);
+    verify = broker.verifyPartitionsInTxn("txn", producer.producerID, producer.producerEpoch,
+                                          {{"missing", {0}}}, {});
+    EXPECT_EQ(verify.at({"missing", 0}), Error::UNKNOWN_TOPIC_OR_PARTITION);
+}
+
+TEST(KafkaBrokerTest, TxnOffsetCommitValidatesGenerationAndStaticMembership) {
+    Broker broker;
+    broker.createTopic("events", 1, 1, {}, {});
+    const auto producer = broker.initProducerID("grp-txn", 30000, "client");
+    ASSERT_EQ(producer.error, Error::NONE);
+    ASSERT_EQ(broker.addPartitionsToTxn("grp-txn", producer.producerID, producer.producerEpoch,
+                                        {{"events", {0}}}, {}).at({"events", 0}), Error::NONE);
+    broker.addOffsetsToTxn("grp-txn", producer.producerID, producer.producerEpoch, "grp", {});
+
+    // An untagged commit is allowed while the group is still empty.
+    EXPECT_NO_THROW(broker.txnOffsetCommit("grp-txn", producer.producerID, producer.producerEpoch,
+                                           -1, "", "", "grp", "events", 0, 1, {}));
+
+    // A named member that the group has never seen is UNKNOWN_MEMBER_ID. (An
+    // untagged commit is accepted before the member check, so the instance id
+    // only matters once an identity is presented.)
+    try {
+        broker.txnOffsetCommit("grp-txn", producer.producerID, producer.producerEpoch, 0,
+                               "ghost", "", "grp", "events", 0, 2, {});
+        FAIL() << "an unknown member was accepted";
+    } catch (const BrokerError& error) {
+        EXPECT_EQ(error.code, Error::UNKNOWN_MEMBER_ID);
+    }
+
+    const JoinGroupResult joined = broker.joinGroupWith(
+        "grp", "", "c1", "127.0.0.1", 10000, 3000, "consumer", "range", 10000, {}, {},
+        std::chrono::milliseconds(0), "static-1");
+    ASSERT_EQ(joined.error, Error::NONE);
+    ASSERT_FALSE(joined.memberID.empty());
+    broker.syncGroup("grp", joined.memberID, joined.generation, {}, {}, "static-1");
+
+    EXPECT_NO_THROW(broker.txnOffsetCommit("grp-txn", producer.producerID, producer.producerEpoch,
+                                           joined.generation, joined.memberID, "static-1", "grp",
+                                           "events", 0, 3, {}));
+    // A different instance id for the same member is fenced.
+    try {
+        broker.txnOffsetCommit("grp-txn", producer.producerID, producer.producerEpoch,
+                               joined.generation, joined.memberID, "static-2", "grp", "events",
+                               0, 4, {});
+    } catch (const BrokerError& error) {
+        EXPECT_EQ(error.code, Error::UNKNOWN_MEMBER_ID);
+    }
+    // A stale generation is ILLEGAL_GENERATION, whether or not the group is
+    // stable: Kafka's transactional validateOffsetCommit only compares the
+    // member and generation, it does not require the STABLE state.
+    const JoinGroupResult second = broker.joinGroupWith(
+        "grp", "", "c2", "127.0.0.1", 10000, 3000, "consumer", "range", 10000, {}, {},
+        std::chrono::milliseconds(0), "static-2");
+    ASSERT_EQ(second.error, Error::NONE);
+    EXPECT_THROW(broker.txnOffsetCommit("grp-txn", producer.producerID, producer.producerEpoch,
+                                        joined.generation, joined.memberID, "static-1", "grp",
+                                        "events", 0, 5, {}),
+                 BrokerError);
+    EXPECT_NO_THROW(broker.txnOffsetCommit("grp-txn", producer.producerID,
+                                          producer.producerEpoch, second.generation,
+                                          second.memberID, "static-2", "grp", "events", 0, 5,
+                                          {}));
+}
+
 TEST(KafkaBrokerTest, TransactionMarkersCompleteOnlyRequestedPartitions) {
     Broker broker;
     broker.createTopic("events", 2, 1, {}, {});

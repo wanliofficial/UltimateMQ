@@ -387,18 +387,29 @@ public:
                                       const std::string& username = {},
                                       int64_t expectedProducerID = -1,
                                       int16_t expectedEpoch = -1);
+    //! \c internal marks an AddPartitionsToTxn v4+ request that came from a
+    //! broker: Kafka already gated it on cluster ACTION, so the per-transaction
+    //! and per-topic authorization checks are skipped.
     std::map<std::pair<std::string, int32_t>, int16_t> addPartitionsToTxn(
         const std::string& transactionalID, int64_t producerID, int16_t producerEpoch,
         const std::vector<std::pair<std::string, std::vector<int32_t>>>& partitions,
-        const std::string& username);
+        const std::string& username, bool internal = false);
     void addOffsetsToTxn(const std::string& transactionalID, int64_t producerID,
                          int16_t producerEpoch, const std::string& group,
                          const std::string& username);
     void txnOffsetCommit(const std::string& transactionalID, int64_t producerID,
                          int16_t producerEpoch, int32_t generation,
-                         const std::string& memberID, const std::string& group,
+                         const std::string& memberID, const std::string& groupInstanceID,
+                         const std::string& group,
                          const std::string& topic, int32_t partition, int64_t offset,
                          const std::string& username);
+    //! KIP-890 part 2 / AddPartitionsToTxn v4+ VerifyOnly: the coordinator asks
+    //! the (single) partition owner whether these partitions are still part of
+    //! the producer's transaction. It does not mutate anything.
+    std::map<std::pair<std::string, int32_t>, int16_t> verifyPartitionsInTxn(
+        const std::string& transactionalID, int64_t producerID, int16_t producerEpoch,
+        const std::vector<std::pair<std::string, std::vector<int32_t>>>& partitions,
+        const std::string& username, bool internal = false);
     void endTxn(const std::string& transactionalID, int64_t producerID,
                 int16_t producerEpoch, bool commit, const std::string& username);
     std::map<std::pair<std::string, int32_t>, int16_t> writeTxnMarkers(
@@ -658,6 +669,16 @@ private:
     ProducerState& requireProducerLocked(const std::string& transactionalID,
                                          int64_t producerID, int16_t producerEpoch,
                                          const std::string& username);
+    ProducerState& findTransactionProducerLocked(const std::string& transactionalID,
+                                                int64_t producerID, int16_t producerEpoch);
+    //! TransactionCoordinator's lookup: an id with no metadata, or a mismatched
+    //! producer id, is INVALID_PRODUCER_ID_MAPPING (49), while an epoch mismatch
+    //! is PRODUCER_FENCED. Keep this distinct from requireProducerLocked(), whose
+    //! UNKNOWN_PRODUCER_ID is what the produce path reports.
+    ProducerState& requireTransactionProducerLocked(const std::string& transactionalID,
+                                                    int64_t producerID,
+                                                    int16_t producerEpoch,
+                                                    const std::string& username);
     int16_t checkSequenceLocked(const std::string& topic, int32_t partition,
                                 const std::vector<ProducedRecord>& records,
                                 int64_t& duplicateBaseOffset);

@@ -513,11 +513,14 @@ bool Auth::isKafkaForbidden(const std::string& username, const std::string& reso
         break;
     case KafkaOperation::CLUSTER_ADMIN:
     case KafkaOperation::CLUSTER_DESCRIBE:
+    case KafkaOperation::CLUSTER_ACTION:
         // Kafka names the cluster resource "kafka-cluster"; the legacy file
         // rules above keep using the shorter "cluster".
         resourceType = RESOURCE_CLUSTER;
         resourceName = "kafka-cluster";
-        operationCode = operation == KafkaOperation::CLUSTER_ADMIN ? ACL_ALTER : ACL_DESCRIBE;
+        operationCode = operation == KafkaOperation::CLUSTER_ADMIN ? ACL_ALTER
+                        : operation == KafkaOperation::CLUSTER_ACTION ? ACL_CLUSTER_ACTION
+                                                                      : ACL_DESCRIBE;
         break;
     }
     switch (evaluateAclBindings(username, resourceType, resourceName, operationCode)) {
