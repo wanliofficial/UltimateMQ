@@ -80,6 +80,9 @@ constexpr int16_t UNKNOWN_TOPIC_ID = 100;
 //! transaction. Produce v11 surfaces this code directly; older versions fold it
 //! into INVALID_TXN_STATE so pre-3.8 clients keep their retry behaviour.
 constexpr int16_t TRANSACTION_ABORTABLE = 120;
+//! KIP-405 / Fetch v14+: the requested offset was moved to tiered storage. This
+//! broker keeps every log locally, so the code exists only to match 3.8's table.
+constexpr int16_t OFFSET_MOVED_TO_TIERED_STORAGE = 109;
 } // namespace Error
 
 } // namespace Kafka
