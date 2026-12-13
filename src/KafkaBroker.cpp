@@ -1439,6 +1439,31 @@ int16_t Broker::groupFetchStatus(const std::string& group, const std::string& us
     return Error::NONE;
 }
 
+CoordinatorResult Broker::coordinatorFor(int8_t keyType, const std::string& key,
+                                          const std::string& username) const {
+    CoordinatorResult result;
+    if (keyType == 0) {
+        if (auth && auth->isKafkaForbidden(username, key,
+                                          MQTT::Auth::KafkaOperation::GROUP_DESCRIBE)) {
+            result.error = Error::GROUP_AUTHORIZATION_FAILED;
+        }
+    } else if (keyType == 1) {
+        if (auth && auth->isKafkaForbidden(username, key,
+                                          MQTT::Auth::KafkaOperation::TRANSACTIONAL_ID_DESCRIBE)) {
+            result.error = Error::TRANSACTIONAL_ID_AUTHORIZATION_FAILED;
+        }
+    } else {
+        // CoordinatorType.forId throws on an id outside {GROUP, TRANSACTION},
+        // which KafkaApis turns into UNKNOWN_SERVER_ERROR.
+        result.error = Error::UNKNOWN_SERVER_ERROR;
+    }
+    if (result.error != Error::NONE) return result;  // Node.noNode: -1/""/-1
+    result.brokerID = brokerID();
+    result.host = advertisedHost();
+    result.port = advertisedPort();
+    return result;
+}
+
 std::string Broker::findCoordinator() const { return host + ":" + std::to_string(port); }
 
 JoinGroupResult Broker::joinGroup(const std::string& group,

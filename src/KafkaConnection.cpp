@@ -89,7 +89,7 @@ const std::vector<APIRange>& apiRanges() {
         {METADATA, 0, 12},        {LIST_OFFSETS, 0, 8},
         {OFFSET_FOR_LEADER_EPOCH, 0, 3},
         {OFFSET_COMMIT, 0, 7},    {OFFSET_FETCH, 0, 8},
-        {FIND_COORDINATOR, 0, 1}, {JOIN_GROUP, 0, 5},
+        {FIND_COORDINATOR, 0, 4}, {JOIN_GROUP, 0, 5},
         {HEARTBEAT, 0, 3},        {LEAVE_GROUP, 0, 3},
         {SYNC_GROUP, 0, 3},       {DESCRIBE_GROUPS, 0, 4},
         {LIST_GROUPS, 0, 4},
@@ -170,6 +170,9 @@ bool isFlexible(int16_t apiKey, int16_t apiVersion) {
     case DESCRIBE_LOG_DIRS:
         // KIP-482: DescribeLogDirs became flexible in v2.
         return apiVersion >= 2;
+    case FIND_COORDINATOR:
+        // KIP-482: FindCoordinator became flexible in v3.
+        return apiVersion >= 3;
     default:
         return false;
     }
@@ -1048,15 +1051,58 @@ void handleOffsetFetch(Writer& writer, Broker& broker, Reader& reader,
     if (flexible) writer.writeUnsignedVarint(0);                // response tags
 }
 
-void handleFindCoordinator(Writer& writer, Broker& broker, Reader& reader, int16_t version) {
-    (void)reader.readString();
-    if (version >= 1) (void)reader.readInt8();
-    if (version >= 1) writer.writeInt32(0);
-    writer.writeInt16(Error::NONE);
-    if (version >= 1) writer.writeNullableString(nullptr);
-    writer.writeInt32(broker.brokerID());
-    writer.writeString(broker.advertisedHost());
-    writer.writeInt32(broker.advertisedPort());
+void handleFindCoordinator(Writer& writer, Broker& broker, Reader& reader, int16_t version,
+                           const std::string& username) {
+    // KIP-482: FindCoordinator became flexible in v3. v4 (KIP-699) replaces the
+    // single Key with CoordinatorKeys and answers one entry per key.
+    const bool flexible = version >= 3;
+    // Field order on the wire is the declaration order in the schema, filtered
+    // by version: Key (0-3), KeyType (1+), CoordinatorKeys (4+). So from v4 the
+    // key type comes *before* the batched keys, not after.
+    std::vector<std::string> keys;
+    if (version < 4) {
+        keys.push_back(flexible ? reader.readCompactString() : reader.readString());
+    }
+    // v0 predates KeyType and can only ask for a group coordinator.
+    const int8_t keyType = version >= 1 ? reader.readInt8() : 0;
+    if (version >= 4) {
+        const int32_t keyCount = reader.readCompactArrayLength();
+        for (int32_t i = 0; i < keyCount; ++i) keys.push_back(reader.readCompactString());
+    }
+    if (flexible) skipTags(reader, "find coordinator request");
+    std::vector<CoordinatorResult> results;
+    results.reserve(keys.size());
+    for (const std::string& key : keys) {
+        results.push_back(broker.coordinatorFor(keyType, key, username));
+    }
+    if (version >= 1) writer.writeInt32(0);  // throttle_time_ms
+    if (version >= 4) {
+        writer.writeCompactArrayLength(results.size());
+        for (size_t i = 0; i < results.size(); ++i) {
+            const CoordinatorResult& result = results[i];
+            writer.writeCompactString(keys[i]);
+            writer.writeInt32(result.brokerID);
+            writer.writeCompactString(result.host);
+            writer.writeInt32(result.port);
+            writer.writeInt16(result.error);
+            writer.writeCompactNullableString(nullptr);  // error_message
+            writer.writeUnsignedVarint(0);               // coordinator tags
+        }
+        writer.writeUnsignedVarint(0);                   // response tags
+        return;
+    }
+    // v4 replaced the top-level fields with Coordinators; v0-v3 report the one
+    // key they asked about here.
+    const CoordinatorResult& result = results.front();
+    writer.writeInt16(result.error);
+    // error_message is a nullable string in v1+, compact from v3 (KIP-482).
+    if (version >= 3) writer.writeCompactNullableString(nullptr);
+    else if (version >= 1) writer.writeNullableString(nullptr);
+    writer.writeInt32(result.brokerID);
+    if (flexible) writer.writeCompactString(result.host);
+    else writer.writeString(result.host);
+    writer.writeInt32(result.port);
+    if (flexible) writer.writeUnsignedVarint(0);            // response tags
 }
 
 void handleJoinGroup(Writer& writer, Broker& broker, Reader& reader,
@@ -3048,6 +3094,23 @@ void writeUnsupported(Writer& writer, const RequestHeader& header) {
             writer.writeArrayLength(0);
         }
         break;
+    case FIND_COORDINATOR:
+        // FindCoordinatorResponse: throttle (v1+), then either the single
+        // coordinator (v0-v3) or the per-key array (v4+).
+        if (header.apiVersion >= 1) writer.writeInt32(0);
+        if (header.apiVersion >= 4) {
+            writer.writeCompactArrayLength(0);
+            writer.writeUnsignedVarint(0);
+        } else {
+            writer.writeInt16(Error::UNSUPPORTED_VERSION);
+            if (header.apiVersion >= 1) writer.writeNullableString(nullptr);
+            writer.writeInt32(-1);
+            if (header.apiVersion >= 3) writer.writeCompactString("");
+            else writer.writeString("");
+            writer.writeInt32(-1);
+            if (header.apiVersion >= 3) writer.writeUnsignedVarint(0);
+        }
+        break;
     case CREATE_TOPICS:
         if (header.apiVersion >= 2) writer.writeInt32(0);
         if (header.apiVersion >= 5) {
@@ -3278,7 +3341,7 @@ std::vector<uint8_t> handleRequest(Broker& broker, MQTT::Auth* auth, Session& se
         handleOffsetFetch(writer, broker, reader, header.apiVersion, session.user);
         break;
     case FIND_COORDINATOR:
-        handleFindCoordinator(writer, broker, reader, header.apiVersion);
+        handleFindCoordinator(writer, broker, reader, header.apiVersion, session.user);
         break;
     case JOIN_GROUP:
         handleJoinGroup(writer, broker, reader, header.apiVersion, descriptor, header.clientID, session.user);

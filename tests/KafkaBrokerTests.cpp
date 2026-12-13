@@ -669,6 +669,44 @@ TEST(KafkaBrokerTest, SingleNodeElectionRequiresClusterAdministration) {
     std::remove(aclPath.c_str());
 }
 
+TEST(KafkaBrokerTest, FindCoordinatorKeyTypesAndDenials) {
+    // FindCoordinator v1+ carries a KeyType: 0 is a group, 1 a transactional id,
+    // and both are gated on DESCRIBE of their resource. CoordinatorType.forId
+    // throws on anything else, which KafkaApis maps to UNKNOWN_SERVER_ERROR.
+    const std::string aclPath = temporaryStatePath() + ".acl";
+    {
+        std::ofstream acl(aclPath);
+        acl << "consumer,group-describe,workers\n"
+               "consumer,txn-id-describe,orders\n";
+    }
+    MQTT::Auth auth;
+    ASSERT_TRUE(auth.loadAcl(aclPath));
+    Broker broker(&auth);
+    const CoordinatorResult group = broker.coordinatorFor(0, "workers", "consumer");
+    EXPECT_EQ(group.error, Error::NONE);
+    EXPECT_EQ(group.brokerID, broker.brokerID());
+    EXPECT_EQ(group.host, broker.advertisedHost());
+    EXPECT_EQ(group.port, broker.advertisedPort());
+    const CoordinatorResult txn = broker.coordinatorFor(1, "orders", "consumer");
+    EXPECT_EQ(txn.error, Error::NONE);
+    EXPECT_EQ(txn.host, broker.advertisedHost());
+    // A denial reports the error and the "no node" endpoint (-1/""/-1).
+    const CoordinatorResult intruder = broker.coordinatorFor(0, "workers", "intruder");
+    EXPECT_EQ(intruder.error, Error::GROUP_AUTHORIZATION_FAILED);
+    EXPECT_EQ(intruder.brokerID, -1);
+    EXPECT_TRUE(intruder.host.empty());
+    EXPECT_EQ(intruder.port, -1);
+    const CoordinatorResult deniedTxn = broker.coordinatorFor(1, "orders", "intruder");
+    EXPECT_EQ(deniedTxn.error, Error::TRANSACTIONAL_ID_AUTHORIZATION_FAILED);
+    EXPECT_EQ(deniedTxn.brokerID, -1);
+    // A key type outside {GROUP, TRANSACTION} is a client bug.
+    const CoordinatorResult bogus = broker.coordinatorFor(9, "workers", "consumer");
+    EXPECT_EQ(bogus.error, Error::UNKNOWN_SERVER_ERROR);
+    EXPECT_EQ(bogus.brokerID, -1);
+    EXPECT_EQ(bogus.port, -1);
+    std::remove(aclPath.c_str());
+}
+
 TEST(KafkaBrokerTest, OffsetDeletionAndDedicatedGroupACL) {
     const std::string aclPath = temporaryStatePath() + ".acl";
     {
