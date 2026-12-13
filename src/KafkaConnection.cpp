@@ -93,7 +93,7 @@ const std::vector<APIRange>& apiRanges() {
         {HEARTBEAT, 0, 3},        {LEAVE_GROUP, 0, 3},
         {SYNC_GROUP, 0, 3},       {DESCRIBE_GROUPS, 0, 4},
         {LIST_GROUPS, 0, 4},
-        {API_VERSIONS, 0, 2},     {CREATE_TOPICS, 0, 7},
+        {API_VERSIONS, 0, 3},     {CREATE_TOPICS, 0, 7},
         {DELETE_TOPICS, 0, 6},    {DELETE_RECORDS, 0, 0},
         {DESCRIBE_CONFIGS, 0, 4}, {ALTER_CONFIGS, 0, 2},
         {INCREMENTAL_ALTER_CONFIGS, 0, 1},
@@ -201,15 +201,52 @@ std::string peerHost(int descriptor) {
     return source && ::inet_ntop(address.ss_family, source, host, sizeof(host)) ? host : "";
 }
 
-void writeApiVersions(Writer& writer, int16_t version, int16_t error = Error::NONE) {
-    writer.writeInt16(error);
-    writer.writeArrayLength(apiRanges().size());
+//! The ApiVersions entry alone, which is all KIP-511 puts in an
+//! UNSUPPORTED_VERSION answer.
+std::vector<APIRange> apiVersionsEntry() {
     for (const APIRange& range : apiRanges()) {
+        if (range.key == API_VERSIONS) return {range};
+    }
+    return {};
+}
+
+//! Kafka's ApiVersionsRequest.SOFTWARE_NAME_VERSION_PATTERN: alphanumeric at
+//! both ends with alphanumerics, '-' and '.' in between. v3 validates the
+//! client software name and version against it and answers INVALID_REQUEST.
+bool validSoftwareName(const std::string& value) {
+    const auto alnum = [](char c) {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
+    };
+    if (value.empty() || !alnum(value.front()) || !alnum(value.back())) return false;
+    for (const char c : value) {
+        if (!alnum(c) && c != '-' && c != '.') return false;
+    }
+    return true;
+}
+
+void writeApiVersions(Writer& writer, int16_t version, int16_t error = Error::NONE,
+                      const std::vector<APIRange>* ranges = nullptr) {
+    // KIP-482: ApiVersions became flexible in v3. Its *response header* stays
+    // v0 (see hasFlexibleResponseHeader) so that a client which cannot parse the
+    // body can still read the correlation id and fall back; only the body is
+    // compact and carries tags.
+    const bool flexible = version >= 3;
+    const std::vector<APIRange>& entries = ranges ? *ranges : apiRanges();
+    writer.writeInt16(error);
+    if (flexible) writer.writeCompactArrayLength(entries.size());
+    else writer.writeArrayLength(entries.size());
+    for (const APIRange& range : entries) {
         writer.writeInt16(range.key);
         writer.writeInt16(range.minimum);
         writer.writeInt16(range.maximum);
+        if (flexible) writer.writeUnsignedVarint(0);  // ApiVersion tagged fields
     }
-    if (version >= 1) writer.writeInt32(0);
+    if (version >= 1) writer.writeInt32(0);           // throttle_time_ms
+    // SupportedFeatures, FinalizedFeaturesEpoch, FinalizedFeatures and
+    // ZkMigrationReady are all tagged fields: omitting them means "no features",
+    // epoch -1 and false, which is what a broker without finalized features
+    // reports.
+    if (flexible) writer.writeUnsignedVarint(0);       // response tagged fields
 }
 
 void writeMetadata(Writer& writer, Broker& broker, Reader& reader,
@@ -3309,15 +3346,32 @@ std::vector<uint8_t> handleRequest(Broker& broker, MQTT::Auth* auth, Session& se
         return writer.finish();
     }
     switch (header.apiKey) {
-    case API_VERSIONS:
-        if (supported(header)) {
-            writeApiVersions(writer, header.apiVersion);
-        } else {
-            // KIP-511: negotiate down without assuming an unsupported body's schema.
+    case API_VERSIONS: {
+        if (!supported(header)) {
+            // KIP-511: an unsupported version is answered with the *v0* schema
+            // and only the ApiVersions entry, so the client learns which version
+            // to retry with without parsing a body shape it does not know.
             reader.skipRemaining();
-            writeApiVersions(writer, 0, Error::UNSUPPORTED_VERSION);
+            const std::vector<APIRange> only = apiVersionsEntry();
+            writeApiVersions(writer, 0, Error::UNSUPPORTED_VERSION, &only);
+            break;
         }
+        // v3 adds the client software name/version (KIP-511). Apache parses them
+        // whether or not they validate, then answers INVALID_REQUEST with an
+        // empty ApiKeys list.
+        bool valid = true;
+        if (header.apiVersion >= 3) {
+            const std::string name = reader.readCompactString();
+            const std::string softwareVersion = reader.readCompactString();
+            skipTags(reader, "api versions request");
+            valid = validSoftwareName(name) && validSoftwareName(softwareVersion);
+        }
+        const std::vector<APIRange> none;
+        writeApiVersions(writer, header.apiVersion,
+                         valid ? Error::NONE : Error::INVALID_REQUEST,
+                         valid ? nullptr : &none);
         break;
+    }
     case METADATA:
         writeMetadata(writer, broker, reader, header.apiVersion, session.user);
         break;
