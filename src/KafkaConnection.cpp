@@ -90,7 +90,7 @@ const std::vector<APIRange>& apiRanges() {
         {OFFSET_FOR_LEADER_EPOCH, 0, 3},
         {OFFSET_COMMIT, 0, 7},    {OFFSET_FETCH, 0, 8},
         {FIND_COORDINATOR, 0, 4}, {JOIN_GROUP, 0, 5},
-        {HEARTBEAT, 0, 3},        {LEAVE_GROUP, 0, 3},
+        {HEARTBEAT, 0, 4},        {LEAVE_GROUP, 0, 5},
         {SYNC_GROUP, 0, 3},       {DESCRIBE_GROUPS, 0, 4},
         {LIST_GROUPS, 0, 4},
         {API_VERSIONS, 0, 3},     {CREATE_TOPICS, 0, 7},
@@ -176,6 +176,12 @@ bool isFlexible(int16_t apiKey, int16_t apiVersion) {
     case DELETE_RECORDS:
         // KIP-482: DeleteRecords became flexible in v2.
         return apiVersion >= 2;
+    case HEARTBEAT:
+        // KIP-482: Heartbeat became flexible in v4.
+        return apiVersion >= 4;
+    case LEAVE_GROUP:
+        // KIP-482: LeaveGroup became flexible in v4 (v5 only adds Reason).
+        return apiVersion >= 4;
     default:
         return false;
     }
@@ -1214,54 +1220,88 @@ void handleJoinGroup(Writer& writer, Broker& broker, Reader& reader,
 
 void handleHeartbeat(Writer& writer, Broker& broker, Reader& reader, int16_t version,
                      const std::string& username) {
-    const std::string group = reader.readString();
+    // KIP-482: Heartbeat became flexible in v4; no field was added after v3.
+    const bool flexible = version >= 4;
+    const std::string group = flexible ? reader.readCompactString() : reader.readString();
     const int32_t generation = reader.readInt32();
-    const std::string memberID = reader.readString();
+    const std::string memberID = flexible ? reader.readCompactString() : reader.readString();
     // KIP-345 (v3+): the static member's durable instance id (null when dynamic).
-    const std::string groupInstanceID = version >= 3 ? reader.readNullableString() : std::string();
-    if (version >= 1) writer.writeInt32(0);
+    std::string groupInstanceID;
+    if (version >= 3) {
+        groupInstanceID = flexible ? reader.readCompactNullableString()
+                                   : reader.readNullableString();
+    }
+    if (flexible) skipTags(reader, "heartbeat request");
+    if (version >= 1) writer.writeInt32(0);  // throttle_time_ms
     try {
         broker.heartbeatGroup(group, memberID, generation, username, groupInstanceID);
         writer.writeInt16(Error::NONE);
     } catch (const BrokerError& error) {
         writer.writeInt16(error.code);
     }
+    if (flexible) writer.writeUnsignedVarint(0);  // response tags
 }
 
 void handleLeaveGroup(Writer& writer, Broker& broker, Reader& reader, int16_t version,
                       const std::string& username) {
-    const std::string group = reader.readString();
+    // KIP-482: LeaveGroup became flexible in v4. v5 (KIP-800) adds a per-member
+    // Reason, which the coordinator only logs.
+    const bool flexible = version >= 4;
+    const std::string group = flexible ? reader.readCompactString() : reader.readString();
     std::vector<std::pair<std::string, std::string>> members;
     if (version >= 3) {
         // v3 batch form: each identity is (member id, optional instance id).
-        const int32_t count = reader.readArrayLength();
+        const int32_t count =
+            flexible ? reader.readCompactArrayLength() : reader.readArrayLength();
         members.reserve(static_cast<size_t>(std::max(0, count)));
         for (int32_t i = 0; i < count; ++i) {
-            const std::string memberID = reader.readString();
-            const std::string instanceID = reader.readNullableString();
+            const std::string memberID = flexible ? reader.readCompactString() : reader.readString();
+            const std::string instanceID = flexible ? reader.readCompactNullableString()
+                                                    : reader.readNullableString();
+            // KIP-800: the reason has no wire effect on the outcome; Apache only
+            // puts it in the coordinator's log line.
+            if (version >= 5) {
+                if (flexible) (void)reader.readCompactNullableString();
+                else (void)reader.readNullableString();
+            }
+            if (flexible) skipTags(reader, "leave group member");
             members.emplace_back(memberID, instanceID);
         }
     } else {
         members.emplace_back(reader.readString(), std::string());
     }
-    if (version >= 1) writer.writeInt32(0);
+    if (flexible) skipTags(reader, "leave group request");
+    if (version >= 1) writer.writeInt32(0);  // throttle_time_ms
     try {
         const std::vector<LeaveMemberResult> results =
             broker.leaveGroupMembers(group, members, username);
         writer.writeInt16(Error::NONE);
         if (version >= 3) {
-            writer.writeArrayLength(results.size());
+            if (flexible) writer.writeCompactArrayLength(results.size());
+            else writer.writeArrayLength(results.size());
             for (const LeaveMemberResult& result : results) {
-                writer.writeString(result.memberID);
-                if (result.groupInstanceId.empty()) writer.writeNullableString(nullptr);
-                else writer.writeNullableString(&result.groupInstanceId);
+                if (flexible) writer.writeCompactString(result.memberID);
+                else writer.writeString(result.memberID);
+                if (result.groupInstanceId.empty()) {
+                    if (flexible) writer.writeCompactNullableString(nullptr);
+                    else writer.writeNullableString(nullptr);
+                } else if (flexible) {
+                    writer.writeCompactNullableString(&result.groupInstanceId);
+                } else {
+                    writer.writeNullableString(&result.groupInstanceId);
+                }
                 writer.writeInt16(result.error);
+                if (flexible) writer.writeUnsignedVarint(0);  // member tags
             }
         }
     } catch (const BrokerError& error) {
         writer.writeInt16(error.code);
-        if (version >= 3) writer.writeArrayLength(0);
+        if (version >= 3) {
+            if (flexible) writer.writeCompactArrayLength(0);
+            else writer.writeArrayLength(0);
+        }
     }
+    if (flexible) writer.writeUnsignedVarint(0);  // response tags
 }
 
 void handleSyncGroup(Writer& writer, Broker& broker, Reader& reader, int16_t version,
@@ -3135,6 +3175,23 @@ void writeUnsupported(Writer& writer, const RequestHeader& header) {
             writer.writeArrayLength(0);
             if (header.apiVersion >= 2) writer.writeInt16(Error::NONE);
         }
+        break;
+    case HEARTBEAT:
+        // HeartbeatResponse: throttle (v1+), then the error code.
+        if (header.apiVersion >= 1) writer.writeInt32(0);
+        writer.writeInt16(Error::UNSUPPORTED_VERSION);
+        if (header.apiVersion >= 4) writer.writeUnsignedVarint(0);
+        break;
+    case LEAVE_GROUP:
+        // LeaveGroupResponse: throttle (v1+), error, then the per-member
+        // results (v3+).
+        if (header.apiVersion >= 1) writer.writeInt32(0);
+        writer.writeInt16(Error::UNSUPPORTED_VERSION);
+        if (header.apiVersion >= 3) {
+            if (header.apiVersion >= 4) writer.writeCompactArrayLength(0);
+            else writer.writeArrayLength(0);
+        }
+        if (header.apiVersion >= 4) writer.writeUnsignedVarint(0);
         break;
     case DELETE_RECORDS:
         // DeleteRecordsResponse: throttle, then the per-topic results; v2 adds
