@@ -668,6 +668,50 @@ TEST(KafkaBrokerTest, TransactionVisibilityAndControlMarkers) {
     EXPECT_EQ(broker.fetch("events", 0, 0, 1024, {}, false).records.size(), 4U);
 }
 
+TEST(KafkaBrokerTest, AlterPartitionAppliesEpochOrderingRules) {
+    Broker broker;
+    broker.createTopic("alter", 2, 1, {}, {});
+    const int32_t me = broker.brokerID();
+
+    // An unknown topic or partition is reported per partition, not thrown.
+    EXPECT_EQ(broker.alterPartition("nope", 0, 0, {me}, 0, 0, 3, {}).error,
+              Error::UNKNOWN_TOPIC_OR_PARTITION);
+    EXPECT_EQ(broker.alterPartition("alter", 9, 0, {me}, 0, 0, 3, {}).error,
+              Error::UNKNOWN_TOPIC_OR_PARTITION);
+
+    // A single-node partition is already in the desired state, so the first
+    // AlterPartition is Kafka's equalsAllowStalePartitionEpoch no-op: it echoes
+    // the current leader/ISR/epoch instead of bumping partitionEpoch.
+    AlterPartitionResult state = broker.alterPartition("alter", 0, 0, {me}, 0, 0, 3, {});
+    EXPECT_EQ(state.error, Error::NONE);
+    EXPECT_EQ(state.leader, me);
+    EXPECT_EQ(state.leaderEpoch, 0);
+    EXPECT_EQ(state.isr, std::vector<int32_t>{me});
+    EXPECT_EQ(state.leaderRecoveryState, 0);
+    EXPECT_EQ(state.partitionEpoch, 0);
+
+    // A partition epoch ahead of ours means this node is no longer the
+    // controller and the leader must rediscover it.
+    EXPECT_EQ(broker.alterPartition("alter", 0, 0, {me}, 0, 5, 3, {}).error,
+              Error::NOT_CONTROLLER);
+
+    // KIP-841: an ISR member that is offline (or an empty ISR) is
+    // INELIGIBLE_REPLICA on v2+ and the older OPERATION_NOT_ATTEMPTED on v0/v1.
+    EXPECT_EQ(broker.alterPartition("alter", 0, 0, {me, me + 1}, 0, 0, 3, {}).error,
+              Error::INELIGIBLE_REPLICA);
+    EXPECT_EQ(broker.alterPartition("alter", 0, 0, {me, me + 1}, 0, 0, 1, {}).error,
+              Error::OPERATION_NOT_ATTEMPTED);
+    EXPECT_EQ(broker.alterPartition("alter", 0, 0, {}, 0, 0, 3, {}).error,
+              Error::INELIGIBLE_REPLICA);
+
+    // KIP-704: a recovering leader owns a single-replica ISR, and a recovered
+    // partition cannot go back to recovering.
+    EXPECT_EQ(broker.alterPartition("alter", 0, 0, {me, me + 1}, 1, 0, 3, {}).error,
+              Error::INVALID_REQUEST);
+    EXPECT_EQ(broker.alterPartition("alter", 0, 0, {me}, 1, 0, 3, {}).error,
+              Error::INVALID_REQUEST);
+}
+
 TEST(KafkaBrokerTest, TransactionLookupAndVerifyPartitionsSemantics) {
     Broker broker;
     broker.createTopic("events", 2, 1, {}, {});

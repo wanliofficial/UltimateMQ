@@ -63,6 +63,18 @@ struct PartitionMetadata {
     std::vector<int32_t> offlineReplicas;
 };
 
+//! One partition's answer to AlterPartition (API 56, KIP-841). On success the
+//! leader/epochs/ISR echo the accepted state; on failure only \c error matters
+//! and the remaining fields carry Kafka's schema defaults.
+struct AlterPartitionResult {
+    int16_t error = 0;
+    int32_t leader = -1;
+    int32_t leaderEpoch = 0;
+    std::vector<int32_t> isr;
+    int8_t leaderRecoveryState = 0;
+    int32_t partitionEpoch = 0;
+};
+
 struct ProducedRecord {
     std::optional<std::vector<uint8_t>> key;
     std::optional<std::vector<uint8_t>> value;
@@ -302,6 +314,14 @@ public:
     std::vector<PartitionMetadata> partitions(const std::string& topic) const;
     void validatePartitionElection(const std::string& topic, int32_t partition,
                                    const std::string& username);
+    //! KIP-841 AlterPartition (controller -> broker). Applies one partition's
+    //! new ISR/leader/recovery state after the same epoch ordering checks
+    //! KafkaController.tryProcessAlterPartition performs. The cluster action
+    //! authorization and the broker id/epoch check happen in the handler.
+    AlterPartitionResult alterPartition(const std::string& topic, int32_t partition,
+                                        int32_t leaderEpoch, const std::vector<int32_t>& isr,
+                                        int8_t leaderRecoveryState, int32_t partitionEpoch,
+                                        int16_t requestVersion, const std::string& username);
 
     ProduceResult produce(const std::string& topic, int32_t partition,
                           std::vector<ProducedRecord>& records, int16_t requiredAcks,
@@ -557,6 +577,13 @@ private:
         int64_t lastCompactionMs = 0;
         //! Current leader epoch (KIP-320). Single broker: stays 0.
         int32_t leaderEpoch = 0;
+        //! KIP-704: 0 = RECOVERED, 1 = RECOVERING. Single broker never
+        //! enters recovery, but AlterPartition tracks the value it accepted.
+        int8_t leaderRecoveryState = 0;
+        //! KIP-841: monotonic version of the ISR/leader state, bumped by every
+        //! accepted AlterPartition. Controller-driven, so it is not persisted:
+        //! a restart lets the controller re-seed it.
+        int32_t partitionEpoch = 0;
         //! epoch -> first offset written under that epoch. The end offset of an
         //! epoch is the start offset of the next one; the newest epoch ends at
         //! the log end offset. Persisted; seeded with the initial epoch.

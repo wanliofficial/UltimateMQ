@@ -108,7 +108,7 @@ const std::vector<APIRange>& apiRanges() {
         {DESCRIBE_TOPIC_PARTITIONS, 0, 0},
         {DESCRIBE_ACLS, 0, 3}, {CREATE_ACLS, 0, 3}, {DELETE_ACLS, 0, 3},
         {DESCRIBE_PRODUCERS, 0, 0},
-        {ALTER_PARTITIONS, 0, 0}, {ELECT_LEADERS, 0, 2},
+        {ALTER_PARTITIONS, 0, 3}, {ELECT_LEADERS, 0, 2},
         {DELETE_GROUPS, 0, 2}, {OFFSET_DELETE, 0, 0},
         {DESCRIBE_TRANSACTIONS, 0, 0}, {LIST_TRANSACTIONS, 0, 1},
     };
@@ -2808,72 +2808,155 @@ void handleElectLeaders(Writer& writer, Broker& broker, Reader& reader,
     if (flexible) writer.writeUnsignedVarint(0);           // response tagged fields
 }
 
-void handleAlterPartitions(Writer& writer, Broker& broker, Reader& reader,
+void handleAlterPartitions(Writer& writer, Broker& broker, Reader& reader, int16_t version,
                            const std::string& username) {
+    // AlterPartition is flexible from v0 (KIP-482 / KIP-841): compact strings,
+    // compact arrays and tagged fields everywhere. v1 adds LeaderRecoveryState
+    // (KIP-704), v2 swaps TopicName for TopicId (KIP-841), and v3 replaces the
+    // NewIsr[] of broker ids with NewIsrWithEpochs[] of (BrokerId, BrokerEpoch)
+    // pairs (KIP-903).
+    struct PartitionRequest {
+        int32_t index = 0;
+        int32_t leaderEpoch = -1;
+        std::vector<int32_t> isr;
+        int8_t leaderRecoveryState = 0;
+        int32_t partitionEpoch = -1;
+    };
+    struct TopicRequest {
+        std::string name;
+        std::vector<uint8_t> id;
+        std::vector<PartitionRequest> partitions;
+    };
     struct PartitionResult {
-        int32_t partition;
-        int32_t leader;
-        int16_t error;
+        int32_t index = 0;
+        int16_t error = Error::NONE;
+        AlterPartitionResult state;
     };
     struct TopicResult {
-        std::string topic;
+        std::string name;
+        std::vector<uint8_t> id;
         std::vector<PartitionResult> partitions;
     };
-    std::vector<TopicResult> results;
-    int16_t topLevelError = Error::NONE;
+
+    const int32_t brokerID = reader.readInt32();
+    const int64_t brokerEpoch = reader.readInt64();
+    std::vector<TopicRequest> topics;
     const int32_t topicCount = reader.readCompactArrayLength();
     for (int32_t i = 0; i < topicCount; ++i) {
-        TopicResult topic;
-        topic.topic = reader.readCompactString();
+        TopicRequest topic;
+        if (version >= 2) {
+            topic.id = reader.readRaw(16);
+        } else {
+            topic.name = reader.readCompactString();
+        }
         const int32_t partitionCount = reader.readCompactArrayLength();
         for (int32_t j = 0; j < partitionCount; ++j) {
-            const int32_t partition = reader.readInt32();
-            const int32_t leader = reader.readInt32();
+            PartitionRequest partition;
+            partition.index = reader.readInt32();
+            partition.leaderEpoch = reader.readInt32();
             const int32_t replicaCount = reader.readCompactArrayLength();
-            std::vector<int32_t> isr;
-            for (int32_t k = 0; k < replicaCount; ++k) isr.push_back(reader.readInt32());
-            skipTags(reader, "partition");
-            int16_t error = Error::NONE;
-            try {
-                if (leader != broker.brokerID()) throw BrokerError(Error::INVALID_REPLICA_ASSIGNMENT,
-                                                                   "leader must be the single broker");
-                if (isr.empty() || isr.size() != 1 || isr.front() != broker.brokerID()) {
-                    throw BrokerError(Error::INVALID_REPLICA_ASSIGNMENT,
-                                      "single-node ISR must contain only this broker");
+            for (int32_t k = 0; k < replicaCount; ++k) {
+                if (version >= 3) {
+                    const int32_t replicaID = reader.readInt32();
+                    (void)reader.readInt64();   // BrokerEpoch is informational here
+                    partition.isr.push_back(replicaID);
+                } else {
+                    partition.isr.push_back(reader.readInt32());
                 }
-                broker.validatePartitionElection(topic.topic, partition, username);
-            } catch (const BrokerError& failure) {
-                error = failure.code;
             }
-            topic.partitions.push_back({partition, leader, error});
+            if (version >= 1) partition.leaderRecoveryState = reader.readInt8();
+            partition.partitionEpoch = reader.readInt32();
+            skipTags(reader, "alter partition partition");
+            topic.partitions.push_back(std::move(partition));
         }
-        skipTags(reader, "topic");
-        results.push_back(std::move(topic));
+        skipTags(reader, "alter partition topic");
+        topics.push_back(std::move(topic));
     }
-    // AlterPartitions v0 request schema: Topics, TimeoutMs, TaggedFields.
-    (void)reader.readInt32();
-    skipTags(reader, "request body");
-    writer.writeInt32(0);
+    skipTags(reader, "alter partition request");
+
+    // KafkaApis.authorizeClusterOperation(CLUSTER_ACTION) runs before the
+    // controller sees the request, and a broker id/epoch this node no longer is
+    // gets a top-level STALE_BROKER_EPOCH with no topic results.
+    int16_t topLevelError = Error::NONE;
+    if (broker.aclClusterForbidden(username, MQTT::Auth::KafkaOperation::CLUSTER_ACTION)) {
+        topLevelError = Error::CLUSTER_AUTHORIZATION_FAILED;
+    } else if (brokerID != broker.brokerID() || brokerEpoch != 0) {
+        topLevelError = Error::STALE_BROKER_EPOCH;
+    }
+
+    std::vector<TopicResult> results;
+    if (topLevelError == Error::NONE) {
+        for (const TopicRequest& topic : topics) {
+            TopicResult result;
+            result.name = topic.name;
+            result.id = topic.id;
+            std::optional<std::string> resolved;
+            if (version >= 2) {
+                resolved = broker.topicNameForID(topic.id);
+            } else {
+                resolved = topic.name;
+            }
+            for (const PartitionRequest& partition : topic.partitions) {
+                PartitionResult entry;
+                entry.index = partition.index;
+                if (!resolved) {
+                    // KIP-516: v2+ names a topic by id, so an id this broker does
+                    // not know is UNKNOWN_TOPIC_ID rather than a missing name.
+                    entry.error = Error::UNKNOWN_TOPIC_ID;
+                } else {
+                    entry.state = broker.alterPartition(
+                        *resolved, partition.index, partition.leaderEpoch, partition.isr,
+                        partition.leaderRecoveryState, partition.partitionEpoch, version,
+                        username);
+                    entry.error = entry.state.error;
+                }
+                result.partitions.push_back(std::move(entry));
+            }
+            results.push_back(std::move(result));
+        }
+    }
+
+    auto writeIsr = [&](const std::vector<int32_t>& isr) {
+        writer.writeCompactArrayLength(static_cast<int32_t>(isr.size()));
+        for (int32_t replica : isr) writer.writeInt32(replica);
+    };
+
+    writer.writeInt32(0);   // throttle
     writer.writeInt16(topLevelError);
-    writer.writeCompactArrayLength(results.size());
+    writer.writeCompactArrayLength(static_cast<int32_t>(results.size()));
     for (const TopicResult& topic : results) {
-        writer.writeCompactString(topic.topic);
-        writer.writeCompactArrayLength(topic.partitions.size());
-        for (const PartitionResult& partition : topic.partitions) {
-            writer.writeInt32(partition.partition);
-            writer.writeInt32(partition.leader);
-            writer.writeInt32(0);
-            writer.writeCompactArrayLength(1);
-            writer.writeInt32(broker.brokerID());
-            writer.writeCompactArrayLength(1);
-            writer.writeInt32(broker.brokerID());
-            writer.writeInt16(partition.error);
-            writer.writeCompactNullableString(nullptr);
-            writer.writeUnsignedVarint(0);
+        if (version >= 2) {
+            const std::vector<uint8_t> zeroID(16, 0);
+            writer.writeRaw(topic.id.empty() ? zeroID : topic.id);
+        } else {
+            writer.writeCompactString(topic.name);
         }
-        writer.writeUnsignedVarint(0);
+        writer.writeCompactArrayLength(static_cast<int32_t>(topic.partitions.size()));
+        for (const PartitionResult& partition : topic.partitions) {
+            writer.writeInt32(partition.index);
+            writer.writeInt16(partition.error);
+            if (partition.error == Error::NONE) {
+                writer.writeInt32(partition.state.leader);
+                writer.writeInt32(partition.state.leaderEpoch);
+                writeIsr(partition.state.isr);
+                if (version >= 1) {
+                    writer.writeInt8(static_cast<uint8_t>(partition.state.leaderRecoveryState));
+                }
+                writer.writeInt32(partition.state.partitionEpoch);
+            } else {
+                // Schema defaults for the error branch; clients read ErrorCode
+                // and ignore the rest.
+                writer.writeInt32(0);   // LeaderId
+                writer.writeInt32(0);   // LeaderEpoch
+                writeIsr({});
+                if (version >= 1) writer.writeInt8(0);
+                writer.writeInt32(0);   // PartitionEpoch
+            }
+            writer.writeUnsignedVarint(0);      // partition tagged fields
+        }
+        writer.writeUnsignedVarint(0);          // topic tagged fields
     }
-    writer.writeUnsignedVarint(0);
+    writer.writeUnsignedVarint(0);              // response tagged fields
 }
 
 void handleInitProducerID(Writer& writer, Broker& broker, Reader& reader, int16_t version,
@@ -3919,6 +4002,14 @@ void writeUnsupported(Writer& writer, const RequestHeader& header) {
             writer.writeArrayLength(0);
         }
         break;
+    case ALTER_PARTITIONS:
+        // AlterPartitionResponse: flexible from v0, so throttle + a top-level
+        // error and an empty compact topic array.
+        writer.writeInt32(0);
+        writer.writeInt16(Error::UNSUPPORTED_VERSION);
+        writer.writeCompactArrayLength(0);
+        writer.writeUnsignedVarint(0);
+        break;
     default:
         // Unknown API key or an API whose supported range is version-gated
         // elsewhere: there is no response schema to fill, so the error code
@@ -4205,7 +4296,7 @@ std::vector<uint8_t> handleRequest(Broker& broker, MQTT::Auth* auth, Session& se
         handleElectLeaders(writer, broker, reader, header.apiVersion, session.user);
         break;
     case ALTER_PARTITIONS:
-        handleAlterPartitions(writer, broker, reader, session.user);
+        handleAlterPartitions(writer, broker, reader, header.apiVersion, session.user);
         break;
     case DESCRIBE_TOPIC_PARTITIONS:
         handleDescribeTopicPartitions(writer, broker, reader, session.user);

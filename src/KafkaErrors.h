@@ -65,6 +65,16 @@ constexpr int16_t TRANSACTIONAL_ID_NOT_FOUND = 105;
 constexpr int16_t INVALID_PRODUCER_ID_MAPPING = 49;
 constexpr int16_t FENCED_LEADER_EPOCH = 74;
 constexpr int16_t UNKNOWN_LEADER_EPOCH = 75;
+//! KIP-841 AlterPartition: the request names a broker (or broker epoch) this
+//! node no longer is, so the controller must be rediscovered.
+constexpr int16_t STALE_BROKER_EPOCH = 77;
+//! The new ISR contains a replica that is not online (KIP-841).
+constexpr int16_t INELIGIBLE_REPLICA = 107;
+//! The controller rejected the ISR update because its ZK/KRaft version moved.
+constexpr int16_t INVALID_UPDATE_VERSION = 95;
+//! Pre-KIP-841 answer for an ineligible ISR: the broker did not attempt the
+//! operation, which the leader retries.
+constexpr int16_t OPERATION_NOT_ATTEMPTED = 55;
 constexpr int16_t SASL_AUTHENTICATION_FAILED = 58;
 constexpr int16_t UNKNOWN_PRODUCER_ID = 59;
 constexpr int16_t NON_EMPTY_GROUP = 68;

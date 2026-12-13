@@ -259,6 +259,88 @@ void Broker::validatePartitionElection(const std::string& topic, int32_t partiti
     // A single-node partition is already led by its only ISR member; election is a no-op.
 }
 
+AlterPartitionResult Broker::alterPartition(
+    const std::string& topic, int32_t partition, int32_t leaderEpoch,
+    const std::vector<int32_t>& isr, int8_t leaderRecoveryState, int32_t partitionEpoch,
+    int16_t requestVersion, const std::string& username) {
+    (void)username;
+    AlterPartitionResult result;
+    std::lock_guard<std::mutex> lock(mutex);
+    auto found = topicMap.find(topic);
+    if (found == topicMap.end() || found->second.partitions.count(partition) == 0) {
+        result.error = Error::UNKNOWN_TOPIC_OR_PARTITION;
+        return result;
+    }
+    Partition& state = found->second.partitions.at(partition);
+    // KafkaController.tryProcessAlterPartition's ordering: a request ahead of
+    // our epochs means this node stopped being the controller, a request behind
+    // our leader epoch is fenced.
+    if (leaderEpoch > state.leaderEpoch || partitionEpoch > state.partitionEpoch) {
+        result.error = Error::NOT_CONTROLLER;
+        return result;
+    }
+    if (leaderEpoch < state.leaderEpoch) {
+        result.error = Error::FENCED_LEADER_EPOCH;
+        return result;
+    }
+    // equalsAllowStalePartitionEpoch: the same leader/ISR/recovery state is an
+    // idempotent success even when the request carries an older partition
+    // epoch, so a retried AlterPartition does not bump the version twice.
+    const std::vector<int32_t> currentIsr{brokerID()};
+    if (leaderEpoch == state.leaderEpoch && isr == currentIsr &&
+        leaderRecoveryState == state.leaderRecoveryState) {
+        result.leader = brokerID();
+        result.leaderEpoch = state.leaderEpoch;
+        result.isr = currentIsr;
+        result.leaderRecoveryState = state.leaderRecoveryState;
+        result.partitionEpoch = state.partitionEpoch;
+        return result;
+    }
+    if (partitionEpoch < state.partitionEpoch) {
+        result.error = Error::INVALID_UPDATE_VERSION;
+        return result;
+    }
+    // KIP-704: a recovering leader owns a single-replica ISR, and a partition
+    // that already recovered cannot go back to recovering.
+    if (leaderRecoveryState == 1 && isr.size() > 1) {
+        result.error = Error::INVALID_REQUEST;
+        return result;
+    }
+    if (state.leaderRecoveryState == 0 && leaderRecoveryState == 1) {
+        result.error = Error::INVALID_REQUEST;
+        return result;
+    }
+    // KIP-841: every replica added to the ISR must be online. This broker is the
+    // only live one, so any other member is ineligible; v2+ names the code and
+    // v0/v1 reports the older OPERATION_NOT_ATTEMPTED the leader retries. An
+    // empty ISR leaves the partition leaderless, which the same set-difference
+    // argument makes ineligible here.
+    if (isr.empty()) {
+        result.error = requestVersion > 1 ? Error::INELIGIBLE_REPLICA
+                                          : Error::OPERATION_NOT_ATTEMPTED;
+        return result;
+    }
+    for (int32_t replica : isr) {
+        if (replica != brokerID()) {
+            result.error = requestVersion > 1 ? Error::INELIGIBLE_REPLICA
+                                              : Error::OPERATION_NOT_ATTEMPTED;
+            return result;
+        }
+    }
+    state.leaderEpoch = leaderEpoch;
+    // KIP-841: the controller CASes the partition's version, so an accepted
+    // update bumps partitionEpoch by one. The response reports the new version,
+    // which the leader uses for its next request.
+    state.partitionEpoch = partitionEpoch + 1;
+    state.leaderRecoveryState = leaderRecoveryState;
+    result.leader = brokerID();
+    result.leaderEpoch = leaderEpoch;
+    result.isr = isr;
+    result.leaderRecoveryState = leaderRecoveryState;
+    result.partitionEpoch = state.partitionEpoch;
+    return result;
+}
+
 void Broker::createTopic(const std::string& name, int32_t partitions,
                          int16_t replicationFactor,
                          const std::map<std::string, std::string>& configs,
