@@ -375,6 +375,10 @@ public:
     fetchOffsets(const std::string& group,
                  const std::vector<std::pair<std::string, int32_t>>& partitions,
                  const std::string& username) const;
+    //! Group-level status for OffsetFetch v8+, which reports a bad group id or
+    //! a denied DESCRIBE once per group instead of on every partition. Returns
+    //! Error::NONE when the group may be read.
+    int16_t groupFetchStatus(const std::string& group, const std::string& username) const;
 
     std::string findCoordinator() const;
     JoinGroupResult joinGroup(const std::string& group, const std::string& memberID,

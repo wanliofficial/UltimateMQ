@@ -1431,6 +1431,14 @@ Broker::fetchOffsets(const std::string& group,
     return result;
 }
 
+int16_t Broker::groupFetchStatus(const std::string& group, const std::string& username) const {
+    if (group.empty()) return Error::INVALID_GROUP_ID;
+    if (auth && auth->isKafkaForbidden(username, group, MQTT::Auth::KafkaOperation::GROUP_READ)) {
+        return Error::GROUP_AUTHORIZATION_FAILED;
+    }
+    return Error::NONE;
+}
+
 std::string Broker::findCoordinator() const { return host + ":" + std::to_string(port); }
 
 JoinGroupResult Broker::joinGroup(const std::string& group,
