@@ -13,6 +13,7 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
+#include <sys/statvfs.h>
 #include <unistd.h>
 
 namespace Kafka {
@@ -97,7 +98,7 @@ const std::vector<APIRange>& apiRanges() {
         {DESCRIBE_CONFIGS, 0, 4}, {ALTER_CONFIGS, 0, 2},
         {INCREMENTAL_ALTER_CONFIGS, 0, 1},
         {CREATE_PARTITIONS, 0, 3},
-        {DESCRIBE_LOG_DIRS, 1, 1},
+        {DESCRIBE_LOG_DIRS, 0, 4},
         {SASL_HANDSHAKE, 0, 1},
         {SASL_AUTHENTICATE, 0, 0},
         {INIT_PRODUCER_ID, 0, 4},  {ADD_PARTITIONS_TO_TXN, 0, 2},
@@ -166,6 +167,9 @@ bool isFlexible(int16_t apiKey, int16_t apiVersion) {
     case OFFSET_FETCH:
         // KIP-482: OffsetFetch became flexible in v6.
         return apiVersion >= 6;
+    case DESCRIBE_LOG_DIRS:
+        // KIP-482: DescribeLogDirs became flexible in v2.
+        return apiVersion >= 2;
     default:
         return false;
     }
@@ -2659,41 +2663,81 @@ void handleWriteTxnMarkers(Writer& writer, Broker& broker, Reader& reader,
     }
 }
 
+//! KIP-784 (DescribeLogDirs v4) reports the size of the volume behind each log
+//! directory. Apache asks the filesystem, which is statvfs(3) here; a failure
+//! means "unknown" and is encoded as the schema default (-1).
+std::pair<int64_t, int64_t> volumeSpace(const std::string& path) {
+    struct statvfs stats {};
+    if (::statvfs(path.c_str(), &stats) != 0) return {-1, -1};
+    return {static_cast<int64_t>(stats.f_blocks) * static_cast<int64_t>(stats.f_frsize),
+            static_cast<int64_t>(stats.f_bavail) * static_cast<int64_t>(stats.f_frsize)};
+}
+
 void handleDescribeLogDirs(Writer& writer, Broker& broker, Reader& reader, int16_t version,
                            const std::string& username) {
-    (void)version; // only v1 is advertised, whose layout is written below
+    // KIP-482: DescribeLogDirs became flexible in v2. v3 adds a top-level error
+    // code for cluster-level failures; v4 (KIP-784) adds the volume sizes.
+    const bool flexible = version >= 2;
     // A null topic array means "every topic"; an explicit topic with an empty
     // partition list means every partition of that topic.
-    const int32_t topicCount = reader.readNullableArrayLength();
+    const int32_t topicCount = flexible ? reader.readCompactNullableArrayLength()
+                                        : reader.readNullableArrayLength();
     const bool allTopics = topicCount < 0;
     std::map<std::string, std::vector<int32_t>> requested;
     for (int32_t index = 0; index < topicCount; ++index) {
-        const std::string topic = reader.readString();
-        const int32_t partitionCount = reader.readArrayLength();
+        const std::string topic = flexible ? reader.readCompactString() : reader.readString();
+        const int32_t partitionCount =
+            flexible ? reader.readCompactArrayLength() : reader.readArrayLength();
         std::vector<int32_t>& partitions = requested[topic];
         for (int32_t partitionIndex = 0; partitionIndex < partitionCount; ++partitionIndex) {
             partitions.push_back(reader.readInt32());
         }
+        if (flexible) skipTags(reader, "describe log dirs topic");
     }
-    const std::vector<LogDirPartitionInfo> info =
-        broker.logDirInfo(requested, allTopics, username);
+    if (flexible) skipTags(reader, "describe log dirs request");
+    // DESCRIBE on the cluster gates the whole response: Apache answers an empty
+    // result list, and from v3 it can also say why.
+    const bool denied =
+        broker.aclClusterForbidden(username, MQTT::Auth::KafkaOperation::CLUSTER_DESCRIBE);
     std::map<std::string, std::vector<const LogDirPartitionInfo*>> byTopic;
-    for (const LogDirPartitionInfo& entry : info) byTopic[entry.topic].push_back(&entry);
-    writer.writeInt32(0);       // throttle_time_ms
-    writer.writeArrayLength(1); // every partition shares one log root
-    writer.writeInt16(Error::NONE);
-    writer.writeString(broker.logDirectory());
-    writer.writeArrayLength(byTopic.size());
-    for (const auto& topic : byTopic) {
-        writer.writeString(topic.first);
-        writer.writeArrayLength(topic.second.size());
-        for (const LogDirPartitionInfo* entry : topic.second) {
-            writer.writeInt32(entry->partition);
-            writer.writeInt64(entry->size);
-            writer.writeInt64(entry->offsetLag);
-            writer.writeBoolean(false); // is_future_key
-        }
+    if (!denied) {
+        const std::vector<LogDirPartitionInfo> info =
+            broker.logDirInfo(requested, allTopics, username);
+        for (const LogDirPartitionInfo& entry : info) byTopic[entry.topic].push_back(&entry);
     }
+    writer.writeInt32(0);       // throttle_time_ms (all versions)
+    if (version >= 3) writer.writeInt16(denied ? Error::CLUSTER_AUTHORIZATION_FAILED : Error::NONE);
+    const int32_t resultCount = denied ? 0 : 1;  // every partition shares one log root
+    if (flexible) writer.writeCompactArrayLength(resultCount);
+    else writer.writeArrayLength(resultCount);
+    if (resultCount == 1) {
+        writer.writeInt16(Error::NONE);
+        if (flexible) writer.writeCompactString(broker.logDirectory());
+        else writer.writeString(broker.logDirectory());
+        if (flexible) writer.writeCompactArrayLength(byTopic.size());
+        else writer.writeArrayLength(byTopic.size());
+        for (const auto& topic : byTopic) {
+            if (flexible) writer.writeCompactString(topic.first);
+            else writer.writeString(topic.first);
+            if (flexible) writer.writeCompactArrayLength(topic.second.size());
+            else writer.writeArrayLength(topic.second.size());
+            for (const LogDirPartitionInfo* entry : topic.second) {
+                writer.writeInt32(entry->partition);
+                writer.writeInt64(entry->size);
+                writer.writeInt64(entry->offsetLag);
+                writer.writeBoolean(false); // is_future_key
+                if (flexible) writer.writeUnsignedVarint(0);   // partition tags
+            }
+            if (flexible) writer.writeUnsignedVarint(0);       // topic tags
+        }
+        if (version >= 4) {
+            const std::pair<int64_t, int64_t> space = volumeSpace(broker.logDirectory());
+            writer.writeInt64(space.first);
+            writer.writeInt64(space.second);
+        }
+        if (flexible) writer.writeUnsignedVarint(0);           // result tags
+    }
+    if (flexible) writer.writeUnsignedVarint(0);               // response tags
 }
 
 //! DescribeCluster (API 60, flexible from v0). Answers with this broker as the
@@ -2990,6 +3034,18 @@ void writeUnsupported(Writer& writer, const RequestHeader& header) {
         } else {
             writer.writeArrayLength(0);
             if (header.apiVersion >= 2) writer.writeInt16(Error::NONE);
+        }
+        break;
+    case DESCRIBE_LOG_DIRS:
+        // DescribeLogDirsResponse: throttle, optional top-level error (v3+),
+        // then the per-directory results; v2+ adds trailing tags per struct.
+        writer.writeInt32(0);
+        if (header.apiVersion >= 3) writer.writeInt16(Error::UNSUPPORTED_VERSION);
+        if (header.apiVersion >= 2) {
+            writer.writeCompactArrayLength(0);
+            writer.writeUnsignedVarint(0);
+        } else {
+            writer.writeArrayLength(0);
         }
         break;
     case CREATE_TOPICS:
