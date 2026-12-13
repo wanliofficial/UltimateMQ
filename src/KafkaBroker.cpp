@@ -226,6 +226,13 @@ void Broker::checkReadPermission(const std::string& topic, const std::string& us
     }
 }
 
+void Broker::checkDeletePermission(const std::string& topic, const std::string& username) const {
+    if (auth && auth->isKafkaTopicForbidden(username, topic,
+                                            MQTT::Auth::KafkaTopicOperation::DELETE)) {
+        throw BrokerError(Error::TOPIC_AUTHORIZATION_FAILED, "topic delete denied");
+    }
+}
+
 void Broker::checkGroupPermission(const std::string& group, const std::string& username,
                                   MQTT::Auth::KafkaOperation operation) const {
     if (group.empty()) throw BrokerError(Error::INVALID_GROUP_ID, "empty group id");
@@ -1256,7 +1263,15 @@ OffsetResult Broker::deleteRecords(const std::string& topicName, int32_t partiti
                                    int64_t beforeOffset, const std::string& username) {
     std::lock_guard<std::mutex> lock(mutex);
     try {
-        Topic& topic = requireTopic(topicName, username, true);
+        // DeleteRecords authorizes DELETE on the topic. It must not go through
+        // requireTopic(write=true): that path checks WRITE and can auto-create
+        // the topic, which would turn a delete against a typo into a new topic.
+        checkDeletePermission(topicName, username);
+        auto existing = topicMap.find(topicName);
+        if (existing == topicMap.end()) {
+            return {-1, -1, Error::UNKNOWN_TOPIC_OR_PARTITION};
+        }
+        Topic& topic = existing->second;
         auto found = topic.partitions.find(partitionID);
         if (found == topic.partitions.end()) {
             return {-1, -1, Error::UNKNOWN_TOPIC_OR_PARTITION};

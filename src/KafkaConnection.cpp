@@ -94,7 +94,7 @@ const std::vector<APIRange>& apiRanges() {
         {SYNC_GROUP, 0, 3},       {DESCRIBE_GROUPS, 0, 4},
         {LIST_GROUPS, 0, 4},
         {API_VERSIONS, 0, 3},     {CREATE_TOPICS, 0, 7},
-        {DELETE_TOPICS, 0, 6},    {DELETE_RECORDS, 0, 0},
+        {DELETE_TOPICS, 0, 6},    {DELETE_RECORDS, 0, 2},
         {DESCRIBE_CONFIGS, 0, 4}, {ALTER_CONFIGS, 0, 2},
         {INCREMENTAL_ALTER_CONFIGS, 0, 1},
         {CREATE_PARTITIONS, 0, 3},
@@ -173,6 +173,9 @@ bool isFlexible(int16_t apiKey, int16_t apiVersion) {
     case FIND_COORDINATOR:
         // KIP-482: FindCoordinator became flexible in v3.
         return apiVersion >= 3;
+    case DELETE_RECORDS:
+        // KIP-482: DeleteRecords became flexible in v2.
+        return apiVersion >= 2;
     default:
         return false;
     }
@@ -1440,7 +1443,7 @@ void handleListGroups(Writer& writer, Broker& broker, Reader& reader, int16_t ve
     if (flexible) writer.writeUnsignedVarint(0);   // response tagged fields
 }
 
-void handleDeleteRecords(Writer& writer, Broker& broker, Reader& reader,
+void handleDeleteRecords(Writer& writer, Broker& broker, Reader& reader, int16_t version,
                          const std::string& username) {
     struct PartResult {
         int32_t partition;
@@ -1450,32 +1453,46 @@ void handleDeleteRecords(Writer& writer, Broker& broker, Reader& reader,
         std::string topic;
         std::vector<PartResult> partitions;
     };
+    // KIP-482: DeleteRecords became flexible in v2.
+    const bool flexible = version >= 2;
     std::vector<TopicResult> topics;
-    const int32_t topicCount = reader.readArrayLength();
+    const int32_t topicCount =
+        flexible ? reader.readCompactArrayLength() : reader.readArrayLength();
     for (int32_t i = 0; i < topicCount; ++i) {
         TopicResult topic;
-        topic.topic = reader.readString();
-        const int32_t partitionCount = reader.readArrayLength();
+        topic.topic = flexible ? reader.readCompactString() : reader.readString();
+        const int32_t partitionCount =
+            flexible ? reader.readCompactArrayLength() : reader.readArrayLength();
         for (int32_t j = 0; j < partitionCount; ++j) {
             const int32_t partition = reader.readInt32();
             const int64_t offset = reader.readInt64();
             topic.partitions.push_back(
                 {partition, broker.deleteRecords(topic.topic, partition, offset, username)});
+            if (flexible) skipTags(reader, "delete records partition");
         }
+        if (flexible) skipTags(reader, "delete records topic");
         topics.push_back(std::move(topic));
     }
     (void)reader.readInt32(); // timeout_ms
+    if (flexible) skipTags(reader, "delete records request");
     writer.writeInt32(0);     // throttle_time_ms (v0+)
-    writer.writeArrayLength(topics.size());
+    if (flexible) writer.writeCompactArrayLength(topics.size());
+    else writer.writeArrayLength(topics.size());
     for (const TopicResult& topic : topics) {
-        writer.writeString(topic.topic);
-        writer.writeArrayLength(topic.partitions.size());
+        if (flexible) writer.writeCompactString(topic.topic);
+        else writer.writeString(topic.topic);
+        if (flexible) writer.writeCompactArrayLength(topic.partitions.size());
+        else writer.writeArrayLength(topic.partitions.size());
         for (const PartResult& partition : topic.partitions) {
             writer.writeInt32(partition.partition);
+            // Apache's INVALID_LOW_WATERMARK: a failed partition reports -1.
             writer.writeInt64(partition.result.error == Error::NONE ? partition.result.offset : -1);
             writer.writeInt16(partition.result.error);
+            if (flexible) writer.writeUnsignedVarint(0);   // partition result tags
         }
+        if (flexible) writer.writeUnsignedVarint(0);       // topic result tags
     }
+    if (flexible) writer.writeUnsignedVarint(0);           // response tags
 }
 
 //! ConfigType (int8) and documentation for the topic configs this broker knows.
@@ -3119,6 +3136,17 @@ void writeUnsupported(Writer& writer, const RequestHeader& header) {
             if (header.apiVersion >= 2) writer.writeInt16(Error::NONE);
         }
         break;
+    case DELETE_RECORDS:
+        // DeleteRecordsResponse: throttle, then the per-topic results; v2 adds
+        // a tag section to every struct.
+        writer.writeInt32(0);
+        if (header.apiVersion >= 2) {
+            writer.writeCompactArrayLength(0);
+            writer.writeUnsignedVarint(0);
+        } else {
+            writer.writeArrayLength(0);
+        }
+        break;
     case DESCRIBE_LOG_DIRS:
         // DescribeLogDirsResponse: throttle, optional top-level error (v3+),
         // then the per-directory results; v2+ adds trailing tags per struct.
@@ -3428,7 +3456,7 @@ std::vector<uint8_t> handleRequest(Broker& broker, MQTT::Auth* auth, Session& se
         handleDeleteTopics(writer, broker, reader, header.apiVersion, session.user);
         break;
     case DELETE_RECORDS:
-        handleDeleteRecords(writer, broker, reader, session.user);
+        handleDeleteRecords(writer, broker, reader, header.apiVersion, session.user);
         break;
     case DESCRIBE_CONFIGS:
         handleDescribeConfigs(writer, broker, reader, header.apiVersion, session.user);

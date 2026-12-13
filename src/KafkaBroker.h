@@ -596,6 +596,9 @@ private:
     Topic& requireTopic(const std::string& name, const std::string& username, bool write);
     void checkWritePermission(const std::string& topic, const std::string& username) const;
     void checkReadPermission(const std::string& topic, const std::string& username) const;
+    //! DeleteRecords is gated on DELETE of the topic (KafkaApis authorizes DELETE
+    //! before it touches the partition), which is neither READ nor WRITE.
+    void checkDeletePermission(const std::string& topic, const std::string& username) const;
     void checkGroupPermission(const std::string& group, const std::string& username,
                               MQTT::Auth::KafkaOperation operation) const;
     void checkClusterPermission(const std::string& username) const;

@@ -92,9 +92,9 @@ public:
                           KafkaOperation operation) const;
 
     //! The topic operations the broker gates on. Metadata is gated on DESCRIBE,
-    //! fetch on READ, produce on WRITE and auto-creation on CREATE, exactly as
-    //! KafkaApis maps them onto AclOperation.
-    enum class KafkaTopicOperation { READ, WRITE, DESCRIBE, CREATE };
+    //! fetch on READ, produce on WRITE, auto-creation on CREATE and DeleteRecords
+    //! on DELETE, exactly as KafkaApis maps them onto AclOperation.
+    enum class KafkaTopicOperation { READ, WRITE, DESCRIBE, CREATE, DELETE };
 
     //! True when a Kafka *topic* operation is forbidden. This is the Kafka
     //! counterpart of isForbidden(): the legacy MQTT-style topic rules and the

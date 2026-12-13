@@ -609,6 +609,7 @@ bool Auth::isKafkaTopicForbidden(const std::string& username, const std::string&
     case KafkaTopicOperation::WRITE: operationCode = ACL_WRITE; break;
     case KafkaTopicOperation::DESCRIBE: operationCode = ACL_DESCRIBE; break;
     case KafkaTopicOperation::CREATE: operationCode = ACL_CREATE; break;
+    case KafkaTopicOperation::DELETE: operationCode = ACL_DELETE; break;
     }
     return !kafkaResourceAllowed(username, RESOURCE_TOPIC, topic, operationCode, topic);
 }
