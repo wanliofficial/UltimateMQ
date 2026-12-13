@@ -84,7 +84,7 @@ void skipTags(Reader& reader, const char* location) {
 
 const std::vector<APIRange>& apiRanges() {
     static const std::vector<APIRange> ranges = {
-        {PRODUCE, 0, 3},          {FETCH, 0, 11},
+        {PRODUCE, 0, 11},         {FETCH, 0, 11},
         {METADATA, 0, 12},        {LIST_OFFSETS, 0, 4},
         {OFFSET_FOR_LEADER_EPOCH, 0, 3},
         {OFFSET_COMMIT, 0, 7},    {OFFSET_FETCH, 0, 5},
@@ -94,8 +94,8 @@ const std::vector<APIRange>& apiRanges() {
         {LIST_GROUPS, 0, 4},
         {API_VERSIONS, 0, 2},     {CREATE_TOPICS, 0, 7},
         {DELETE_TOPICS, 0, 6},    {DELETE_RECORDS, 0, 0},
-        {DESCRIBE_CONFIGS, 0, 1}, {ALTER_CONFIGS, 0, 1},
-        {INCREMENTAL_ALTER_CONFIGS, 0, 0},
+        {DESCRIBE_CONFIGS, 0, 4}, {ALTER_CONFIGS, 0, 2},
+        {INCREMENTAL_ALTER_CONFIGS, 0, 1},
         {CREATE_PARTITIONS, 0, 3},
         {DESCRIBE_LOG_DIRS, 1, 1},
         {SASL_HANDSHAKE, 0, 1},
@@ -148,6 +148,15 @@ bool isFlexible(int16_t apiKey, int16_t apiVersion) {
         return apiVersion >= 4;
     case CREATE_PARTITIONS:
         return apiVersion >= 2;
+    case DESCRIBE_CONFIGS:
+        return apiVersion >= 4;
+    case ALTER_CONFIGS:
+        return apiVersion >= 2;
+    case INCREMENTAL_ALTER_CONFIGS:
+        return apiVersion >= 1;
+    case PRODUCE:
+        // KIP-482: Produce became flexible in v9.
+        return apiVersion >= 9;
     default:
         return false;
     }
@@ -385,16 +394,24 @@ void writeMetadata(Writer& writer, Broker& broker, Reader& reader,
 
 void handleProduce(Writer& writer, Broker& broker, Reader& reader,
                    int16_t version, const std::string& username, bool& suppressResponse) {
+    // KIP-482: Produce became flexible in v9.
+    const bool flexible = version >= 9;
     std::string transactionalID;
+    bool hasTransactionalID = false;
     // Kafka Produce v3 adds transactionalId; v2 still starts with requiredAcks.
-    if (version >= 3) transactionalID = reader.readNullableString();
+    if (version >= 3) {
+        if (flexible) hasTransactionalID = reader.readCompactNullableString(transactionalID);
+        else hasTransactionalID = reader.readNullableString(transactionalID);
+    }
+    (void)hasTransactionalID;
     const int16_t requiredAcks = reader.readInt16();
     suppressResponse = requiredAcks == 0;
     (void)reader.readInt32();
-    const int32_t topicCount = reader.readArrayLength();
+    const int32_t topicCount = flexible ? reader.readCompactArrayLength() : reader.readArrayLength();
     struct PartitionResult {
         int32_t partition;
         ProduceResult result;
+        std::string message;
     };
     struct TopicResult {
         std::string topic;
@@ -403,41 +420,84 @@ void handleProduce(Writer& writer, Broker& broker, Reader& reader,
     std::vector<TopicResult> results;
     for (int32_t topicIndex = 0; topicIndex < topicCount; ++topicIndex) {
         TopicResult topic;
-        topic.topic = reader.readString();
-        const int32_t partitionCount = reader.readArrayLength();
+        topic.topic = flexible ? reader.readCompactString() : reader.readString();
+        const int32_t partitionCount =
+            flexible ? reader.readCompactArrayLength() : reader.readArrayLength();
         for (int32_t partitionIndex = 0; partitionIndex < partitionCount; ++partitionIndex) {
             const int32_t partitionID = reader.readInt32();
-            const std::vector<uint8_t> messageSet = version >= 3
-                ? reader.readNullableBytes() : reader.readBytes();
+            std::vector<uint8_t> messageSet;
+            if (flexible) messageSet = reader.readCompactNullableBytes();
+            else if (version >= 3) messageSet = reader.readNullableBytes();
+            else messageSet = reader.readBytes();
+            if (flexible) skipTags(reader, "produce partition");
             try {
                 std::vector<ProducedRecord> records =
                     decodeProduceRecords(messageSet, version, broker.maxMessageBytes(),
                                          !transactionalID.empty());
                 ProduceResult result = broker.produce(topic.topic, partitionID, records,
                                                       requiredAcks, username, transactionalID);
-                topic.partitions.push_back({partitionID, result});
+                // KIP-890 part 1 (Produce v11) is the only version allowed to
+                // surface TRANSACTION_ABORTABLE; older clients get the code
+                // they were built to retry, INVALID_TXN_STATE.
+                std::string message;
+                if (result.error == Error::TRANSACTION_ABORTABLE) {
+                    message = "Partition was not added to the transaction";
+                    if (version <= 10) result.error = Error::INVALID_TXN_STATE;
+                }
+                topic.partitions.push_back({partitionID, result, message});
             } catch (const BrokerError& error) {
                 // PRODUCE never carries the KIP-360 code; a stale epoch is the
                 // classic INVALID_PRODUCER_EPOCH here.
-                const int16_t code = error.code == Error::PRODUCER_FENCED
-                                         ? Error::INVALID_PRODUCER_EPOCH : error.code;
-                topic.partitions.push_back({partitionID, {code, -1, 0}});
+                int16_t code = error.code == Error::PRODUCER_FENCED
+                                   ? Error::INVALID_PRODUCER_EPOCH : error.code;
+                if (code == Error::TRANSACTION_ABORTABLE && version <= 10) {
+                    code = Error::INVALID_TXN_STATE;
+                }
+                topic.partitions.push_back({partitionID, {code, -1, 0}, error.what()});
             }
         }
+        if (flexible) skipTags(reader, "produce topic");
         results.push_back(std::move(topic));
     }
-    writer.writeArrayLength(results.size());
+    if (flexible) skipTags(reader, "produce request");
+
+    if (flexible) writer.writeCompactArrayLength(results.size());
+    else writer.writeArrayLength(results.size());
     for (const TopicResult& topic : results) {
-        writer.writeString(topic.topic);
-        writer.writeArrayLength(topic.partitions.size());
+        if (flexible) writer.writeCompactString(topic.topic);
+        else writer.writeString(topic.topic);
+        if (flexible) writer.writeCompactArrayLength(topic.partitions.size());
+        else writer.writeArrayLength(topic.partitions.size());
         for (const PartitionResult& partition : topic.partitions) {
             writer.writeInt32(partition.partition);
             writer.writeInt16(partition.result.error);
             writer.writeInt64(partition.result.baseOffset);
-            if (version >= 2) writer.writeInt64(-1);
+            if (version >= 2) writer.writeInt64(-1);        // log_append_time_ms
+            // KIP-467 (v8+): the batch was dropped as a whole, so there are no
+            // per-record indexes to report; the message explains the failure.
+            if (version >= 5) writer.writeInt64(partition.result.logStartOffset);
+            if (version >= 8) {
+                if (flexible) writer.writeCompactArrayLength(0);
+                else writer.writeArrayLength(0);            // record_errors
+                if (partition.result.error == Error::NONE || partition.message.empty()) {
+                    if (flexible) writer.writeCompactNullableString(nullptr);
+                    else writer.writeNullableString(nullptr);
+                } else if (flexible) {
+                    writer.writeCompactNullableString(&partition.message);
+                } else {
+                    writer.writeNullableString(&partition.message);
+                }
+            }
+            if (flexible) {
+                // v10 can also carry CurrentLeader (tag 0). This broker always
+                // leads every partition it stores, so the tag stays absent.
+                writer.writeUnsignedVarint(0);              // partition tags
+            }
         }
+        if (flexible) writer.writeUnsignedVarint(0);        // topic tags
     }
-    if (version >= 1) writer.writeInt32(0);
+    if (version >= 1) writer.writeInt32(0);                 // throttle_time_ms
+    if (flexible) writer.writeUnsignedVarint(0);            // response tags
 }
 
 void handleFetch(Writer& writer, Broker& broker, Reader& reader,
@@ -1148,8 +1208,45 @@ void handleDeleteRecords(Writer& writer, Broker& broker, Reader& reader,
     }
 }
 
+//! ConfigType (int8) and documentation for the topic configs this broker knows.
+//! Kafka reports both from its ConfigDef; UNKNOWN + null documentation is the
+//! protocol-sanctioned answer for a key it has no metadata for.
+struct TopicConfigDoc {
+    int8_t type = 0;
+    const char* documentation = nullptr;
+};
+
+TopicConfigDoc topicConfigDoc(const std::string& key) {
+    // ConfigType: 1 BOOLEAN, 2 STRING, 3 INT, 4 SHORT, 5 LONG, 6 DOUBLE,
+    // 7 LIST, 8 CLASS, 9 PASSWORD.
+    if (key == "cleanup.policy") {
+        return {7, "The retention policy to use on log segments: delete, compact, or both."};
+    }
+    if (key == "retention.ms") {
+        return {5, "The maximum time a log segment is retained before it is deleted."};
+    }
+    if (key == "retention.bytes") {
+        return {5, "The maximum size a partition may grow to before old segments are deleted."};
+    }
+    if (key == "segment.bytes") {
+        return {3, "The maximum size of a single log segment file."};
+    }
+    if (key == "max.message.bytes") {
+        return {3, "The largest record batch size allowed for a single partition."};
+    }
+    if (key == "min.insync.replicas") {
+        return {3, "The minimum number of replicas that must acknowledge a write."};
+    }
+    if (key == "delete.retention.ms") {
+        return {5, "How long tombstone markers are retained when cleanup.policy is compact."};
+    }
+    return {};
+}
+
 void handleDescribeConfigs(Writer& writer, Broker& broker, Reader& reader,
                            int16_t version, const std::string& username) {
+    // KIP-482: DescribeConfigs became flexible in v4.
+    const bool flexible = version >= 4;
     struct Resource {
         uint8_t type = 0;
         std::string name;
@@ -1157,21 +1254,28 @@ void handleDescribeConfigs(Writer& writer, Broker& broker, Reader& reader,
         bool allKeys = true;
     };
     std::vector<Resource> resources;
-    const int32_t resourceCount = reader.readArrayLength();
+    const int32_t resourceCount =
+        flexible ? reader.readCompactArrayLength() : reader.readArrayLength();
     for (int32_t i = 0; i < resourceCount; ++i) {
         Resource resource;
         resource.type = reader.readInt8();
-        resource.name = reader.readString();
-        const int32_t keyCount = reader.readNullableArrayLength();
+        resource.name = flexible ? reader.readCompactString() : reader.readString();
+        const int32_t keyCount = flexible ? reader.readCompactNullableArrayLength()
+                                          : reader.readNullableArrayLength();
         resource.allKeys = keyCount < 0;
-        for (int32_t k = 0; k < keyCount; ++k) resource.keys.push_back(reader.readString());
+        for (int32_t k = 0; k < keyCount; ++k) {
+            resource.keys.push_back(flexible ? reader.readCompactString() : reader.readString());
+        }
+        if (flexible) skipTags(reader, "describe configs resource");
         resources.push_back(std::move(resource));
     }
     if (version >= 1) (void)reader.readBoolean(); // include_synonyms
-    if (version >= 3) (void)reader.readBoolean(); // include_documentation
+    const bool includeDocumentation = version >= 3 && reader.readBoolean();
+    if (flexible) skipTags(reader, "describe configs request");
 
-    writer.writeInt32(0);                          // throttle_time_ms (all versions)
-    writer.writeArrayLength(resources.size());
+    writer.writeInt32(0); // throttle_time_ms (all versions)
+    if (flexible) writer.writeCompactArrayLength(resources.size());
+    else writer.writeArrayLength(resources.size());
     for (const Resource& resource : resources) {
         const int32_t topicType = 2; // ConfigResource.Type.TOPIC
         const std::vector<TopicMetadata> meta =
@@ -1183,11 +1287,15 @@ void handleDescribeConfigs(Writer& writer, Broker& broker, Reader& reader,
                                   : (meta.empty() ? Error::UNKNOWN_TOPIC_OR_PARTITION
                                                   : meta.front().error);
         writer.writeInt16(error);
-        writer.writeNullableString(nullptr);
+        if (flexible) writer.writeCompactNullableString(nullptr);
+        else writer.writeNullableString(nullptr);
         writer.writeInt8(resource.type);
-        writer.writeString(resource.name);
+        if (flexible) writer.writeCompactString(resource.name);
+        else writer.writeString(resource.name);
         if (error != Error::NONE) {
-            writer.writeArrayLength(0);
+            if (flexible) writer.writeCompactArrayLength(0);
+            else writer.writeArrayLength(0);
+            if (flexible) writer.writeUnsignedVarint(0); // result tagged fields
             continue;
         }
         const std::map<std::string, std::string>& overrides = meta.front().configs;
@@ -1205,33 +1313,55 @@ void handleDescribeConfigs(Writer& writer, Broker& broker, Reader& reader,
                 if (effective.find(key) != effective.end()) names.push_back(key);
             }
         }
-        writer.writeArrayLength(names.size());
+        if (flexible) writer.writeCompactArrayLength(names.size());
+        else writer.writeArrayLength(names.size());
         for (const std::string& key : names) {
             const auto override = overrides.find(key);
             const bool isDefault = override == overrides.end();
-            writer.writeString(key);
-            writer.writeNullableString(&effective[key]);
+            const TopicConfigDoc doc = topicConfigDoc(key);
+            if (flexible) writer.writeCompactString(key);
+            else writer.writeString(key);
+            if (flexible) writer.writeCompactNullableString(&effective[key]);
+            else writer.writeNullableString(&effective[key]);
             writer.writeBoolean(false);            // read_only
+            if (version == 0) writer.writeBoolean(isDefault); // is_default (v0 only)
             if (version >= 1) {
                 // DEFAULT_CONFIG (5) when the topic falls back to the broker
                 // default, DYNAMIC_TOPIC_CONFIG (1) when overridden.
                 writer.writeInt8(isDefault ? 5 : 1);
             }
-            if (version == 0) writer.writeBoolean(isDefault); // is_default (v0 only)
             writer.writeBoolean(false);            // is_sensitive
-            if (version >= 1) writer.writeArrayLength(0); // synonyms
+            if (version >= 1) {
+                // Synonyms are not modelled; an empty array is legal.
+                if (flexible) writer.writeCompactArrayLength(0);
+                else writer.writeArrayLength(0);
+            }
+            if (version >= 3) {
+                writer.writeInt8(static_cast<uint8_t>(doc.type)); // config_type
+                const std::string documentation =
+                    includeDocumentation && doc.documentation ? doc.documentation : std::string();
+                const std::string* value =
+                    includeDocumentation && doc.documentation ? &documentation : nullptr;
+                // Documentation is a string field: compact in v4+.
+                if (flexible) writer.writeCompactNullableString(value);
+                else writer.writeNullableString(value);
+            }
+            if (flexible) writer.writeUnsignedVarint(0); // config tagged fields
         }
+        if (flexible) writer.writeUnsignedVarint(0); // result tagged fields
     }
+    if (flexible) writer.writeUnsignedVarint(0); // response tagged fields
 }
 
-//! AlterConfigs (API 33) and IncrementalAlterConfigs (API 44). Both are
-//! non-flexible here (33 v0-1, 44 v0) and share one request shape; the
-//! incremental form adds a per-entry operation byte. A full replace (33)
-//! validates every value first and then swaps the topic's whole config map,
+//! AlterConfigs (API 33) and IncrementalAlterConfigs (API 44) share one request
+//! shape; the incremental form adds a per-entry operation byte. A full replace
+//! (33) validates every value first and then swaps the topic's whole config map,
 //! while the incremental form (44) applies SET/DELETE per key. The response is
 //! one result per resource, so a bad topic does not sink its siblings.
+//! KIP-482: AlterConfigs became flexible in v2, IncrementalAlterConfigs in v1.
 void handleAlterConfigs(Writer& writer, Broker& broker, Reader& reader,
-                        const std::string& username, bool incremental) {
+                        int16_t version, const std::string& username, bool incremental) {
+    const bool flexible = incremental ? version >= 1 : version >= 2;
     struct Resource {
         uint8_t type = 0;
         std::string name;
@@ -1244,23 +1374,27 @@ void handleAlterConfigs(Writer& writer, Broker& broker, Reader& reader,
         std::string message;
     };
     std::vector<Resource> resources;
-    const int32_t resourceCount = reader.readArrayLength();
+    const int32_t resourceCount =
+        flexible ? reader.readCompactArrayLength() : reader.readArrayLength();
     for (int32_t i = 0; i < resourceCount; ++i) {
         Resource resource;
         resource.type = reader.readInt8();
-        resource.name = reader.readString();
-        const int32_t configCount = reader.readArrayLength();
+        resource.name = flexible ? reader.readCompactString() : reader.readString();
+        const int32_t configCount =
+            flexible ? reader.readCompactArrayLength() : reader.readArrayLength();
         for (int32_t c = 0; c < configCount; ++c) {
             AlterConfigEntry entry;
-            entry.name = reader.readString();
+            entry.name = flexible ? reader.readCompactString() : reader.readString();
             if (incremental) entry.operation = static_cast<int8_t>(reader.readInt8());
-            const std::string value = reader.readNullableString();
-            entry.value = value;
+            entry.value = flexible ? reader.readCompactNullableString() : reader.readNullableString();
+            if (flexible) skipTags(reader, "alter configs entry");
             resource.entries.push_back(std::move(entry));
         }
+        if (flexible) skipTags(reader, "alter configs resource");
         resources.push_back(std::move(resource));
     }
     const bool validateOnly = reader.readBoolean();
+    if (flexible) skipTags(reader, "alter configs request");
 
     std::vector<Result> results;
     results.reserve(resources.size());
@@ -1288,18 +1422,20 @@ void handleAlterConfigs(Writer& writer, Broker& broker, Reader& reader,
         results.push_back(std::move(result));
     }
 
-    writer.writeInt32(0); // throttle_time_ms
-    writer.writeArrayLength(results.size());
+    writer.writeInt32(0); // throttle_time_ms (all versions)
+    if (flexible) writer.writeCompactArrayLength(results.size());
+    else writer.writeArrayLength(results.size());
     for (const Result& result : results) {
         writer.writeInt16(result.error);
-        if (result.message.empty()) {
-            writer.writeNullableString(nullptr);
-        } else {
-            writer.writeNullableString(&result.message);
-        }
+        const std::string* message = result.message.empty() ? nullptr : &result.message;
+        if (flexible) writer.writeCompactNullableString(message);
+        else writer.writeNullableString(message);
         writer.writeInt8(result.type);
-        writer.writeString(result.name);
+        if (flexible) writer.writeCompactString(result.name);
+        else writer.writeString(result.name);
+        if (flexible) writer.writeUnsignedVarint(0); // result tagged fields
     }
+    if (flexible) writer.writeUnsignedVarint(0); // response tagged fields
 }
 
 //! DescribeTopicPartitions (API 75, KIP-966, flexible from v0). A paginated,
@@ -2625,8 +2761,15 @@ void writeUnsupported(Writer& writer, const RequestHeader& header) {
         writer.writeArrayLength(0);
         break;
     case PRODUCE:
-        if (header.apiVersion >= 1) writer.writeInt32(0);
-        writer.writeArrayLength(0);
+        // ProduceResponse writes the responses array first, then throttle.
+        if (header.apiVersion >= 9) {
+            writer.writeCompactArrayLength(0);
+            if (header.apiVersion >= 1) writer.writeInt32(0);
+            writer.writeUnsignedVarint(0);
+        } else {
+            writer.writeArrayLength(0);
+            if (header.apiVersion >= 1) writer.writeInt32(0);
+        }
         break;
     case LIST_OFFSETS:
         if (header.apiVersion >= 2) writer.writeInt32(0);
@@ -2666,6 +2809,29 @@ void writeUnsupported(Writer& writer, const RequestHeader& header) {
             writer.writeArrayLength(0);
         }
         break;
+    case DESCRIBE_CONFIGS:
+        writer.writeInt32(0);
+        if (header.apiVersion >= 4) {
+            writer.writeCompactArrayLength(0);
+            writer.writeUnsignedVarint(0);
+        } else {
+            writer.writeArrayLength(0);
+        }
+        break;
+    case ALTER_CONFIGS:
+    case INCREMENTAL_ALTER_CONFIGS: {
+        // 33 is flexible from v2, 44 from v1.
+        const bool flexible = header.apiKey == ALTER_CONFIGS ? header.apiVersion >= 2
+                                                             : header.apiVersion >= 1;
+        writer.writeInt32(0);
+        if (flexible) {
+            writer.writeCompactArrayLength(0);
+            writer.writeUnsignedVarint(0);
+        } else {
+            writer.writeArrayLength(0);
+        }
+        break;
+    }
     default:
         // Unknown API key or an API whose supported range is version-gated
         // elsewhere: there is no response schema to fill, so the error code
@@ -2950,10 +3116,10 @@ std::vector<uint8_t> handleRequest(Broker& broker, MQTT::Auth* auth, Session& se
         handleDeleteAcls(writer, broker, reader, header.apiVersion, session.user);
         break;
     case ALTER_CONFIGS:
-        handleAlterConfigs(writer, broker, reader, session.user, false);
+        handleAlterConfigs(writer, broker, reader, header.apiVersion, session.user, false);
         break;
     case INCREMENTAL_ALTER_CONFIGS:
-        handleAlterConfigs(writer, broker, reader, session.user, true);
+        handleAlterConfigs(writer, broker, reader, header.apiVersion, session.user, true);
         break;
     default:
         writeUnsupported(writer, header);

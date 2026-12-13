@@ -594,9 +594,16 @@ ProduceResult Broker::produce(const std::string& topicName, int32_t partitionID,
         if (!transactionalID.empty()) {
             producer = &requireProducerLocked(transactionalID, records.front().producerID,
                                               records.front().producerEpoch, username);
-            if (producer->stage != ProducerState::Stage::ONGOING ||
-                producer->addedPartitions.count({topicName, partitionID}) == 0) {
+            if (producer->stage != ProducerState::Stage::ONGOING) {
                 return {Error::INVALID_TXN_STATE, -1, 0};
+            }
+            if (producer->addedPartitions.count({topicName, partitionID}) == 0) {
+                // KIP-890 part 1: the transaction is live but this partition was
+                // never added to it. Produce v11 reports TRANSACTION_ABORTABLE;
+                // the handler folds that back to INVALID_TXN_STATE for v10 and
+                // below, which is exactly what Apache's AddPartitionsToTxnManager
+                // does for pre-3.8 clients.
+                return {Error::TRANSACTION_ABORTABLE, -1, 0};
             }
             if (producer->partitionOffsets.count({topicName, partitionID}) == 0 &&
                 producer->partitionOffsets.size() >= 10000) {
