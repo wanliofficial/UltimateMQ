@@ -126,6 +126,34 @@ TEST(KafkaWireTest, CompactFieldsRoundTrip) {
     EXPECT_THROW(nullReader.readCompactArrayLength(), ProtocolError);
 }
 
+TEST(KafkaWireTest, CompactNullableBytesDistinguishNullFromEmpty) {
+    // KIP-482 COMPACT_RECORDS: varint length + 1, with 0 reserved for null.
+    Writer writer;
+    writer.writeCompactNullableBytes(nullptr);
+    const std::vector<uint8_t> empty;
+    writer.writeCompactNullableBytes(&empty);
+    const std::vector<uint8_t> payload = {1, 2, 3};
+    writer.writeCompactNullableBytes(&payload);
+
+    Reader reader(writer.finish());
+    EXPECT_TRUE(reader.readCompactNullableBytes().empty());  // null
+    EXPECT_EQ(reader.readCompactNullableBytes().size(), 0U); // empty, not null
+    EXPECT_EQ(reader.readCompactNullableBytes(), payload);
+    EXPECT_EQ(reader.remaining(), 0U);
+
+    // The null and empty encodings differ on the wire: 0 vs 1.
+    Writer encoded;
+    encoded.writeCompactNullableBytes(nullptr);
+    EXPECT_EQ(encoded.finish(), std::vector<uint8_t>{0});
+    Writer encodedEmpty;
+    encodedEmpty.writeCompactNullableBytes(&empty);
+    EXPECT_EQ(encodedEmpty.finish(), std::vector<uint8_t>{1});
+
+    // A length that overruns the buffer is a protocol error, not a short read.
+    Reader truncated(std::vector<uint8_t>{5, 0xAA});
+    EXPECT_THROW(truncated.readCompactNullableBytes(), ProtocolError);
+}
+
 TEST(KafkaWireTest, RejectsTruncatedAndInvalidValues) {
     Reader truncated(std::vector<uint8_t>{0, 1});
     EXPECT_THROW(truncated.readInt32(), ProtocolError);

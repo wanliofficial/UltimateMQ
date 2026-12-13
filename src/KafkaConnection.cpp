@@ -84,7 +84,7 @@ void skipTags(Reader& reader, const char* location) {
 
 const std::vector<APIRange>& apiRanges() {
     static const std::vector<APIRange> ranges = {
-        {PRODUCE, 0, 11},         {FETCH, 0, 11},
+        {PRODUCE, 0, 11},         {FETCH, 0, 13},
         {METADATA, 0, 12},        {LIST_OFFSETS, 0, 4},
         {OFFSET_FOR_LEADER_EPOCH, 0, 3},
         {OFFSET_COMMIT, 0, 7},    {OFFSET_FETCH, 0, 5},
@@ -157,6 +157,9 @@ bool isFlexible(int16_t apiKey, int16_t apiVersion) {
     case PRODUCE:
         // KIP-482: Produce became flexible in v9.
         return apiVersion >= 9;
+    case FETCH:
+        // KIP-482: Fetch became flexible in v12.
+        return apiVersion >= 12;
     default:
         return false;
     }
@@ -502,6 +505,11 @@ void handleProduce(Writer& writer, Broker& broker, Reader& reader,
 
 void handleFetch(Writer& writer, Broker& broker, Reader& reader,
                  int16_t version, const std::string& username) {
+    // KIP-482: Fetch became flexible in v12. v13 (KIP-516) addresses topics by
+    // UUID instead of name in both directions.
+    const bool flexible = version >= 12;
+    const std::vector<uint8_t> zeroID(16, 0);
+    (void)zeroID;
     (void)reader.readInt32();                       // replica_id: this is a consumer
     const int32_t maxWait = reader.readInt32();
     const int32_t minBytes = reader.readInt32();
@@ -519,14 +527,16 @@ void handleFetch(Writer& writer, Broker& broker, Reader& reader,
         int32_t currentLeaderEpoch;
         int64_t offset;
         int32_t maxBytes;
+        bool unknownID = false;
         FetchResult result;
     };
     struct FetchTopic {
         std::string topic;
+        std::vector<uint8_t> id;
         std::vector<FetchPartition> partitions;
     };
     std::vector<FetchTopic> topics;
-    const int32_t topicCount = reader.readArrayLength();
+    const int32_t topicCount = flexible ? reader.readCompactArrayLength() : reader.readArrayLength();
     auto responseBytes = [version](const FetchResult& result) {
         return result.error == Error::NONE ? encodeMessageSet(result.records, version).size() : 0;
     };
@@ -542,6 +552,17 @@ void handleFetch(Writer& writer, Broker& broker, Reader& reader,
                                      (version >= 11 ? 4 : 0) +
                                      partition.result.abortedTransactions.size() * 16 + 4;
         const size_t partitionQuota = remaining > fixedOverhead ? remaining - fixedOverhead : 0;
+        if (partition.unknownID) {
+            // KIP-516: a fetch addressed by an id this broker does not know
+            // answers UNKNOWN_TOPIC_ID per partition with the response
+            // defaults (Apache's FetchResponse.partitionResponse).
+            partition.result = FetchResult{};
+            partition.result.error = Error::UNKNOWN_TOPIC_ID;
+            partition.result.highWatermark = -1;
+            partition.result.lastStableOffset = -1;
+            partition.result.logStartOffset = -1;
+            return;
+        }
         const int32_t allowance = partition.maxBytes < 0 ? partition.maxBytes : static_cast<int32_t>(
             std::min<size_t>(static_cast<size_t>(partition.maxBytes), partitionQuota));
         partition.result = broker.fetch(topic.topic, partition.partition, partition.offset,
@@ -571,8 +592,15 @@ void handleFetch(Writer& writer, Broker& broker, Reader& reader,
     };
     for (int32_t topicIndex = 0; topicIndex < topicCount; ++topicIndex) {
         FetchTopic topic;
-        topic.topic = reader.readString();
-        const int32_t partitionCount = reader.readArrayLength();
+        if (version >= 13) {
+            topic.id = reader.readRaw(16);
+            const std::optional<std::string> name = broker.topicNameForID(topic.id);
+            if (name) topic.topic = *name;
+        } else {
+            topic.topic = flexible ? reader.readCompactString() : reader.readString();
+        }
+        const int32_t partitionCount =
+            flexible ? reader.readCompactArrayLength() : reader.readArrayLength();
         for (int32_t partitionIndex = 0; partitionIndex < partitionCount; ++partitionIndex) {
             FetchPartition partition;
             partition.partition = reader.readInt32();
@@ -580,28 +608,40 @@ void handleFetch(Writer& writer, Broker& broker, Reader& reader,
             // record is read.
             partition.currentLeaderEpoch = version >= 9 ? reader.readInt32() : -1;
             partition.offset = reader.readInt64();
+            // KIP-320 (v12+): the epoch of the last record the consumer saw.
+            // Single-broker logs never diverge, so there is nothing to
+            // truncate; the field is parsed for framing only.
+            if (version >= 12) (void)reader.readInt32();
             // v5 adds the follower's log start offset; this broker is the
             // leader, so the value is informational and ignored.
             if (version >= 5) (void)reader.readInt64();
             partition.maxBytes = reader.readInt32();
+            if (flexible) skipTags(reader, "fetch partition");
+            partition.unknownID = version >= 13 && topic.topic.empty();
             refreshPartition(topic, partition);
             topic.partitions.push_back(std::move(partition));
         }
+        if (flexible) skipTags(reader, "fetch topic");
         topics.push_back(std::move(topic));
     }
     // KIP-227: the partitions an incremental fetch asks to drop. Parsed and
     // ignored because this broker never establishes a session.
     if (version >= 7) {
-        const int32_t forgottenCount = reader.readArrayLength();
+        const int32_t forgottenCount =
+            flexible ? reader.readCompactArrayLength() : reader.readArrayLength();
         for (int32_t i = 0; i < forgottenCount; ++i) {
-            (void)reader.readString();
-            const int32_t partitionCount = reader.readArrayLength();
+            if (version >= 13) (void)reader.readRaw(16);
+            else (void)(flexible ? reader.readCompactString() : reader.readString());
+            const int32_t partitionCount =
+                flexible ? reader.readCompactArrayLength() : reader.readArrayLength();
             for (int32_t j = 0; j < partitionCount; ++j) (void)reader.readInt32();
+            if (flexible) skipTags(reader, "forgotten topic");
         }
     }
     // KIP-392 (v11+): the consumer's rack, used only for rack-aware replica
     // selection, which a single-broker cluster does not do.
-    if (version >= 11) (void)reader.readString();
+    if (version >= 11) (void)(flexible ? reader.readCompactString() : reader.readString());
+    if (flexible) skipTags(reader, "fetch request");
     const auto deadline = std::chrono::steady_clock::now() +
                           std::chrono::milliseconds(std::clamp(maxWait, 0, 30000));
     // A partition error completes the delayed fetch immediately: consumers
@@ -633,10 +673,14 @@ void handleFetch(Writer& writer, Broker& broker, Reader& reader,
         writer.writeInt16(Error::NONE);
         writer.writeInt32(0);
     }
-    writer.writeArrayLength(topics.size());
+    if (flexible) writer.writeCompactArrayLength(topics.size());
+    else writer.writeArrayLength(topics.size());
     for (const FetchTopic& topic : topics) {
-        writer.writeString(topic.topic);
-        writer.writeArrayLength(topic.partitions.size());
+        if (version >= 13) writer.writeRaw(topic.id);
+        else if (flexible) writer.writeCompactString(topic.topic);
+        else writer.writeString(topic.topic);
+        if (flexible) writer.writeCompactArrayLength(topic.partitions.size());
+        else writer.writeArrayLength(topic.partitions.size());
         for (const FetchPartition& partition : topic.partitions) {
             writer.writeInt32(partition.partition);
             writer.writeInt16(partition.result.error);
@@ -644,13 +688,26 @@ void handleFetch(Writer& writer, Broker& broker, Reader& reader,
             if (version >= 4) writer.writeInt64(partition.result.lastStableOffset);
             // v5 adds the log start offset, before the aborted-transaction list.
             if (version >= 5) writer.writeInt64(partition.result.logStartOffset);
+            // v12's tagged fields (DivergingEpoch 0, CurrentLeader 1,
+            // SnapshotId 2) live at the end of the partition struct, after
+            // Records - they are written with the trailing tag count below.
+            // All three are omitted: single-broker logs never diverge and this
+            // broker always leads what it stores, so a consumer has nothing to
+            // truncate and no leader to switch to.
             if (version >= 4) {
                 if (readCommitted) {
-                    writer.writeArrayLength(partition.result.abortedTransactions.size());
+                    if (flexible) {
+                        writer.writeCompactArrayLength(partition.result.abortedTransactions.size());
+                    } else {
+                        writer.writeArrayLength(partition.result.abortedTransactions.size());
+                    }
                     for (const AbortedTransaction& aborted : partition.result.abortedTransactions) {
                         writer.writeInt64(aborted.producerID);
                         writer.writeInt64(aborted.firstOffset);
+                        if (flexible) writer.writeUnsignedVarint(0); // aborted txn tags
                     }
+                } else if (flexible) {
+                    writer.writeUnsignedVarint(0);              // null aborted transactions
                 } else {
                     writer.writeInt32(-1);
                 }
@@ -660,9 +717,18 @@ void handleFetch(Writer& writer, Broker& broker, Reader& reader,
             const std::vector<uint8_t> records = partition.result.error == Error::NONE
                                                     ? encodeMessageSet(partition.result.records, version)
                                                     : std::vector<uint8_t>{};
-            writer.writeBytes(records);
+            if (flexible) {
+                // An empty record set is a zero-length body, not null: the
+                // consumer distinguishes "no records here" from "wrong id".
+                writer.writeCompactNullableBytes(&records);
+            } else {
+                writer.writeBytes(records);
+            }
+            if (flexible) writer.writeUnsignedVarint(0);        // partition tags
         }
+        if (flexible) writer.writeUnsignedVarint(0);            // topic tags
     }
+    if (flexible) writer.writeUnsignedVarint(0);                // response tags
 }
 
 void handleListOffsets(Writer& writer, Broker& broker, Reader& reader,
@@ -2757,8 +2823,19 @@ void writeUnsupported(Writer& writer, const RequestHeader& header) {
         writer.writeArrayLength(0);
         break;
     case FETCH:
+        // FetchResponse: throttle, optional top-level error/session, then the
+        // responses array; v12+ adds trailing tags.
         if (header.apiVersion >= 1) writer.writeInt32(0);
-        writer.writeArrayLength(0);
+        if (header.apiVersion >= 7) {
+            writer.writeInt16(Error::NONE);
+            writer.writeInt32(0);
+        }
+        if (header.apiVersion >= 12) {
+            writer.writeCompactArrayLength(0);
+            writer.writeUnsignedVarint(0);
+        } else {
+            writer.writeArrayLength(0);
+        }
         break;
     case PRODUCE:
         // ProduceResponse writes the responses array first, then throttle.
