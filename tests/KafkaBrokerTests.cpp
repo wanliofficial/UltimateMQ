@@ -300,6 +300,18 @@ TEST(KafkaBrokerTest, StaticMembershipFencesReplacedIncarnations) {
     }();
     EXPECT_EQ(fenced.code, Error::FENCED_INSTANCE_ID);
     EXPECT_NO_THROW(broker.heartbeatGroup("grp", second.memberID, second.generation, {}, "inst-1"));
+    // An instance id nobody holds is an unknown member, not a fence: Apache
+    // resolves the request's instance id against the static members, so it
+    // never compares it with the addressed member's stored one.
+    const BrokerError unknownInstance = [&] {
+        try {
+            broker.heartbeatGroup("grp", second.memberID, second.generation, {}, "inst-9");
+        } catch (const BrokerError& error) {
+            return error;
+        }
+        return BrokerError(Error::NONE, "");
+    }();
+    EXPECT_EQ(unknownInstance.code, Error::UNKNOWN_MEMBER_ID);
 
     // Committing offsets as the fenced incarnation is rejected too.
     EXPECT_THROW(broker.commitOffset("grp", first.generation, first.memberID, "events", 0, 1, {},
@@ -379,6 +391,101 @@ TEST(KafkaBrokerTest, CoordinatesBasicConsumerGroup) {
     broker.heartbeatGroup("group", "member-a", 2);
     broker.leaveGroup("group", "member-a");
     EXPECT_THROW(broker.heartbeatGroup("group", "member-a", 3), BrokerError);
+}
+
+TEST(KafkaBrokerTest, SyncGroupMatchesCoordinatorRules) {
+    Broker broker;
+    const std::vector<uint8_t> metadata = {1, 2, 3};
+    broker.joinGroup("sync", "member-a", "client-a", "127.0.0.1", 10000, 3000, "consumer",
+                     "range", 10000, metadata);
+    const JoinGroupResult joined =
+        broker.joinGroup("sync", "member-b", "client-b", "127.0.0.1", 10000, 3000, "consumer",
+                         "range", 10000, metadata);
+    ASSERT_EQ(joined.generation, 2);
+    ASSERT_EQ(joined.leaderID, "member-a");
+
+    auto syncError = [&](const std::string& member, int32_t generation,
+                         std::vector<std::pair<std::string, std::vector<uint8_t>>> assignments,
+                         const std::string& instance = {}, const std::string& type = {},
+                         const std::string& name = {}) {
+        try {
+            broker.syncGroup("sync", member, generation, std::move(assignments), {}, instance,
+                             type, name);
+            return Error::NONE;
+        } catch (const BrokerError& error) {
+            return error.code;
+        }
+    };
+    // GroupCoordinator.validateSyncGroup: membership first, then the
+    // generation, then the KIP-559 protocol echo.
+    EXPECT_EQ(syncError("ghost", 2, {}), Error::UNKNOWN_MEMBER_ID);
+    EXPECT_EQ(syncError("member-a", 1, {}), Error::ILLEGAL_GENERATION);
+    EXPECT_EQ(syncError("member-a", 2, {}, {}, "consumer", "roundrobin"),
+              Error::INCONSISTENT_GROUP_PROTOCOL);
+    EXPECT_EQ(syncError("member-a", 2, {}, {}, "connect", "range"),
+              Error::INCONSISTENT_GROUP_PROTOCOL);
+
+    std::vector<uint8_t> sent;
+    {
+        Writer writer;
+        writer.writeInt16(0);
+        writer.writeArrayLength(1);
+        writer.writeString("events");
+        writer.writeArrayLength(1);
+        writer.writeInt32(0);
+        writer.writeNullableBytes(nullptr);
+        sent = writer.finish();
+    }
+    // Only the leader carries an assignment list; the member it leaves out is
+    // filled with an empty assignment instead of failing the whole group.
+    const SyncGroupResult leader =
+        broker.syncGroup("sync", "member-a", 2, {{"member-a", sent}}, {}, {}, "consumer", "range");
+    EXPECT_EQ(leader.assignment, sent);
+    EXPECT_TRUE(leader.protocolKnown);
+    EXPECT_EQ(leader.protocolType, "consumer");
+    EXPECT_EQ(leader.protocolName, "range");
+    const SyncGroupResult follower = broker.syncGroup("sync", "member-b", 2, {});
+    std::vector<uint8_t> filled;
+    {
+        Writer writer;
+        writer.writeInt16(0);
+        writer.writeArrayLength(0);
+        writer.writeNullableBytes(nullptr);
+        filled = writer.finish();
+    }
+    EXPECT_EQ(follower.assignment, filled);
+
+    // A stable group ignores the request body: the leader's second sync hands
+    // back the stored assignment rather than rewriting the generation.
+    std::vector<uint8_t> replacement;
+    {
+        Writer writer;
+        writer.writeInt16(0);
+        writer.writeArrayLength(1);
+        writer.writeString("other");
+        writer.writeArrayLength(1);
+        writer.writeInt32(3);
+        writer.writeNullableBytes(nullptr);
+        replacement = writer.finish();
+    }
+    const SyncGroupResult resync =
+        broker.syncGroup("sync", "member-a", 2, {{"member-a", replacement}});
+    EXPECT_EQ(resync.assignment, sent);
+    EXPECT_EQ(broker.memberAssignment("sync", "member-a", 2), sent);
+
+    // A member id the leader invents is ignored, exactly as Apache's
+    // Map[memberId -> assignment] drops ids that are not in the group. This
+    // needs a fresh generation: a stable group ignores the body entirely.
+    broker.joinGroup("sync2", "member-a", "client-a", "127.0.0.1", 10000, 3000, "consumer",
+                     "range", 10000, metadata);
+    const JoinGroupResult second =
+        broker.joinGroup("sync2", "member-b", "client-b", "127.0.0.1", 10000, 3000, "consumer",
+                         "range", 10000, metadata);
+    const SyncGroupResult extras = broker.syncGroup(
+        "sync2", "member-a", second.generation, {{"ghost", sent}, {"member-a", sent}});
+    EXPECT_EQ(extras.assignment, sent);
+    EXPECT_EQ(broker.memberAssignment("sync2", "member-b", second.generation), filled);
+    EXPECT_EQ(broker.describeGroups({"sync2"}).at(0).members.size(), 2U);
 }
 
 TEST(KafkaBrokerTest, TransactionVisibilityAndControlMarkers) {

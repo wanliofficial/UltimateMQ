@@ -67,6 +67,18 @@ inline void logError(const char *format, ...) {
     va_end(args);
 }
 
+//! Non-fatal anomaly worth surfacing: the operation succeeded, but the broker
+//! had to paper over something a client got wrong.
+inline void logWarn(const char *format, ...) FLOWMQ_PRINTF_FORMAT(1, 2);
+inline void logWarn(const char *format, ...) {
+    va_list args;
+    va_start(args, format);
+    std::fputs("[flowmq] warn: ", stderr);
+    std::vfprintf(stderr, format, args);
+    std::fputc('\n', stderr);
+    va_end(args);
+}
+
 } // namespace MQTT
 
 #endif
