@@ -19,9 +19,27 @@ std::string temporaryStatePath() {
         .string();
 }
 
-std::vector<std::pair<std::string, std::vector<uint8_t>>> groupAssignment() {
+//! Joins a group the way a real client does: the first contact carries the empty
+//! member id, because only that may create the group (getOrMaybeCreateGroup).
+//! A stale id pointing at a group that no longer exists is UNKNOWN_MEMBER_ID.
+JoinGroupResult joinAs(Broker& broker, const std::string& group, const std::string& clientID,
+                       const std::vector<uint8_t>& metadata = {1, 2, 3},
+                       const std::string& protocolType = "consumer",
+                       const std::string& protocol = "range",
+                       const std::string& instance = {},
+                       const std::vector<std::pair<std::string, std::vector<uint8_t>>>& protocols =
+                           {},
+                       const std::string& username = {},
+                       const std::string& memberID = {}) {
+    return broker.joinGroupWith(group, memberID, clientID, "127.0.0.1", 10000, 3000, protocolType,
+                                protocol, 10000, metadata, username,
+                                std::chrono::milliseconds(0), instance, false, protocols);
+}
+
+std::vector<std::pair<std::string, std::vector<uint8_t>>> groupAssignment(
+    const std::vector<std::string>& members) {
     std::vector<std::pair<std::string, std::vector<uint8_t>>> assignments;
-    for (const std::string& member : {std::string("member-a"), std::string("member-b")}) {
+    for (const std::string& member : members) {
         Writer writer;
         writer.writeInt16(0);
         writer.writeArrayLength(1);
@@ -376,33 +394,34 @@ TEST(KafkaBrokerTest, BatchedLeaveAndGroupAuthorizedOperations) {
 TEST(KafkaBrokerTest, CoordinatesBasicConsumerGroup) {
     Broker broker;
     const std::vector<uint8_t> metadata = {1, 2, 3};
-    auto joined = broker.joinGroup("group", "member-a", "client-a", "127.0.0.1",
-                                   10000, 3000, "consumer", "range", 10000, metadata);
-    ASSERT_EQ(joined.members.size(), 1U);
-    joined = broker.joinGroup("group", "member-b", "client-b", "127.0.0.1",
-                              10000, 3000, "consumer", "range", 10000, metadata);
-    ASSERT_EQ(joined.members.size(), 2U);
-    ASSERT_EQ(joined.generation, 2);
-    ASSERT_EQ(joined.leaderID, "member-a");
-    broker.syncGroup("group", "member-a", 2, groupAssignment());
-    broker.syncGroup("group", "member-b", 2, {});
-    EXPECT_FALSE(broker.memberAssignment("group", "member-a", 2).empty());
-    EXPECT_FALSE(broker.memberAssignment("group", "member-b", 2).empty());
-    broker.heartbeatGroup("group", "member-a", 2);
-    broker.leaveGroup("group", "member-a");
-    EXPECT_THROW(broker.heartbeatGroup("group", "member-a", 3), BrokerError);
+    const JoinGroupResult first = joinAs(broker, "group", "client-a", metadata);
+    ASSERT_EQ(first.members.size(), 1U);
+    ASSERT_EQ(first.generation, 1);
+    const JoinGroupResult second = joinAs(broker, "group", "client-b", metadata);
+    ASSERT_EQ(second.members.size(), 2U);
+    ASSERT_EQ(second.generation, 2);
+    // The first member to join leads the group.
+    EXPECT_EQ(second.leaderID, first.memberID);
+    const std::string& leader = first.memberID;
+    const std::string& follower = second.memberID;
+    broker.syncGroup("group", leader, second.generation, groupAssignment({leader, follower}));
+    broker.syncGroup("group", follower, second.generation, {});
+    EXPECT_FALSE(broker.memberAssignment("group", leader, second.generation).empty());
+    EXPECT_FALSE(broker.memberAssignment("group", follower, second.generation).empty());
+    broker.heartbeatGroup("group", leader, second.generation);
+    broker.leaveGroup("group", leader);
+    EXPECT_THROW(broker.heartbeatGroup("group", leader, second.generation + 1), BrokerError);
 }
 
 TEST(KafkaBrokerTest, SyncGroupMatchesCoordinatorRules) {
     Broker broker;
     const std::vector<uint8_t> metadata = {1, 2, 3};
-    broker.joinGroup("sync", "member-a", "client-a", "127.0.0.1", 10000, 3000, "consumer",
-                     "range", 10000, metadata);
-    const JoinGroupResult joined =
-        broker.joinGroup("sync", "member-b", "client-b", "127.0.0.1", 10000, 3000, "consumer",
-                         "range", 10000, metadata);
+    const JoinGroupResult first = joinAs(broker, "sync", "client-a", metadata);
+    const JoinGroupResult joined = joinAs(broker, "sync", "client-b", metadata);
     ASSERT_EQ(joined.generation, 2);
-    ASSERT_EQ(joined.leaderID, "member-a");
+    ASSERT_EQ(joined.leaderID, first.memberID);
+    const std::string& leader = first.memberID;
+    const std::string& follower = joined.memberID;
 
     auto syncError = [&](const std::string& member, int32_t generation,
                          std::vector<std::pair<std::string, std::vector<uint8_t>>> assignments,
@@ -419,10 +438,10 @@ TEST(KafkaBrokerTest, SyncGroupMatchesCoordinatorRules) {
     // GroupCoordinator.validateSyncGroup: membership first, then the
     // generation, then the KIP-559 protocol echo.
     EXPECT_EQ(syncError("ghost", 2, {}), Error::UNKNOWN_MEMBER_ID);
-    EXPECT_EQ(syncError("member-a", 1, {}), Error::ILLEGAL_GENERATION);
-    EXPECT_EQ(syncError("member-a", 2, {}, {}, "consumer", "roundrobin"),
+    EXPECT_EQ(syncError(leader, 1, {}), Error::ILLEGAL_GENERATION);
+    EXPECT_EQ(syncError(leader, 2, {}, {}, "consumer", "roundrobin"),
               Error::INCONSISTENT_GROUP_PROTOCOL);
-    EXPECT_EQ(syncError("member-a", 2, {}, {}, "connect", "range"),
+    EXPECT_EQ(syncError(leader, 2, {}, {}, "connect", "range"),
               Error::INCONSISTENT_GROUP_PROTOCOL);
 
     std::vector<uint8_t> sent;
@@ -438,13 +457,13 @@ TEST(KafkaBrokerTest, SyncGroupMatchesCoordinatorRules) {
     }
     // Only the leader carries an assignment list; the member it leaves out is
     // filled with an empty assignment instead of failing the whole group.
-    const SyncGroupResult leader =
-        broker.syncGroup("sync", "member-a", 2, {{"member-a", sent}}, {}, {}, "consumer", "range");
-    EXPECT_EQ(leader.assignment, sent);
-    EXPECT_TRUE(leader.protocolKnown);
-    EXPECT_EQ(leader.protocolType, "consumer");
-    EXPECT_EQ(leader.protocolName, "range");
-    const SyncGroupResult follower = broker.syncGroup("sync", "member-b", 2, {});
+    const SyncGroupResult leaderSync =
+        broker.syncGroup("sync", leader, 2, {{leader, sent}}, {}, {}, "consumer", "range");
+    EXPECT_EQ(leaderSync.assignment, sent);
+    EXPECT_TRUE(leaderSync.protocolKnown);
+    EXPECT_EQ(leaderSync.protocolType, "consumer");
+    EXPECT_EQ(leaderSync.protocolName, "range");
+    const SyncGroupResult followerSync = broker.syncGroup("sync", follower, 2, {});
     std::vector<uint8_t> filled;
     {
         Writer writer;
@@ -453,7 +472,7 @@ TEST(KafkaBrokerTest, SyncGroupMatchesCoordinatorRules) {
         writer.writeNullableBytes(nullptr);
         filled = writer.finish();
     }
-    EXPECT_EQ(follower.assignment, filled);
+    EXPECT_EQ(followerSync.assignment, filled);
 
     // A stable group ignores the request body: the leader's second sync hands
     // back the stored assignment rather than rewriting the generation.
@@ -469,23 +488,137 @@ TEST(KafkaBrokerTest, SyncGroupMatchesCoordinatorRules) {
         replacement = writer.finish();
     }
     const SyncGroupResult resync =
-        broker.syncGroup("sync", "member-a", 2, {{"member-a", replacement}});
+        broker.syncGroup("sync", leader, 2, {{leader, replacement}});
     EXPECT_EQ(resync.assignment, sent);
-    EXPECT_EQ(broker.memberAssignment("sync", "member-a", 2), sent);
+    EXPECT_EQ(broker.memberAssignment("sync", leader, 2), sent);
 
     // A member id the leader invents is ignored, exactly as Apache's
     // Map[memberId -> assignment] drops ids that are not in the group. This
     // needs a fresh generation: a stable group ignores the body entirely.
-    broker.joinGroup("sync2", "member-a", "client-a", "127.0.0.1", 10000, 3000, "consumer",
-                     "range", 10000, metadata);
-    const JoinGroupResult second =
-        broker.joinGroup("sync2", "member-b", "client-b", "127.0.0.1", 10000, 3000, "consumer",
-                         "range", 10000, metadata);
+    const JoinGroupResult again = joinAs(broker, "sync2", "client-a", metadata);
+    const JoinGroupResult second = joinAs(broker, "sync2", "client-b", metadata);
     const SyncGroupResult extras = broker.syncGroup(
-        "sync2", "member-a", second.generation, {{"ghost", sent}, {"member-a", sent}});
+        "sync2", again.memberID, second.generation,
+        {{"ghost", sent}, {again.memberID, sent}});
     EXPECT_EQ(extras.assignment, sent);
-    EXPECT_EQ(broker.memberAssignment("sync2", "member-b", second.generation), filled);
+    EXPECT_EQ(broker.memberAssignment("sync2", second.memberID, second.generation), filled);
     EXPECT_EQ(broker.describeGroups({"sync2"}).at(0).members.size(), 2U);
+}
+
+TEST(KafkaBrokerTest, JoinGroupNegotiatesProtocolsAndKeepsGenerationsStable) {
+    Broker broker;
+    // GroupMetadata.selectProtocol: each member votes over the protocols *every*
+    // current member supports, so "sticky" wins even though A prefers "range".
+    const JoinGroupResult first =
+        joinAs(broker, "negotiate", "client-a", {}, "consumer", "range", {},
+               {{"range", {1}}, {"sticky", {2}}});
+    const JoinGroupResult second =
+        joinAs(broker, "negotiate", "client-b", {}, "consumer", "sticky", {},
+               {{"sticky", {3}}});
+    ASSERT_EQ(second.generation, 2);
+    EXPECT_EQ(second.protocolType, "consumer");
+    EXPECT_EQ(second.protocol, "sticky");
+    // Members are handed the metadata of the protocol the group settled on
+    // (MemberMetadata.metadata(protocolName)), not the one they led with.
+    ASSERT_EQ(second.members.size(), 2U);
+    for (const GroupMember& member : second.members) {
+        if (member.memberID == first.memberID) {
+            EXPECT_EQ(member.metadata, std::vector<uint8_t>({2}));
+        } else {
+            EXPECT_EQ(member.memberID, second.memberID);
+            EXPECT_EQ(member.metadata, std::vector<uint8_t>({3}));
+        }
+    }
+
+    // A follower that rejoins with exactly the same protocols while the group
+    // is still completing the rebalance gets the current generation back
+    // instead of starting another one (MemberMetadata.matches).
+    const JoinGroupResult repeated =
+        joinAs(broker, "negotiate", "client-b", {}, "consumer", "sticky", {},
+               {{"sticky", {3}}}, {}, second.memberID);
+    EXPECT_EQ(repeated.generation, 2);
+
+    broker.syncGroup("negotiate", first.memberID, 2,
+                     groupAssignment({first.memberID, second.memberID}));
+    broker.syncGroup("negotiate", second.memberID, 2, {});
+
+    // Stable: an unchanged follower still does not bump the generation, while
+    // the leader's rejoin always does - that is how a consumer asks for a fresh
+    // assignment after a metadata refresh.
+    const JoinGroupResult stableFollower =
+        joinAs(broker, "negotiate", "client-b", {}, "consumer", "sticky", {},
+               {{"sticky", {3}}}, {}, second.memberID);
+    EXPECT_EQ(stableFollower.generation, 2);
+    const JoinGroupResult leadingRejoin =
+        joinAs(broker, "negotiate", "client-a", {}, "consumer", "range", {},
+               {{"range", {1}}, {"sticky", {2}}}, {}, first.memberID);
+    EXPECT_EQ(leadingRejoin.generation, 3);
+}
+
+TEST(KafkaBrokerTest, StaticLeaderRejoinSkipsAssignment) {
+    Broker broker;
+    const JoinGroupResult first =
+        joinAs(broker, "static-skip", "client-a", {}, "consumer", "range", "inst-1");
+    const JoinGroupResult second = joinAs(broker, "static-skip", "client-b", {4});
+    ASSERT_EQ(second.generation, 2);
+    ASSERT_EQ(second.leaderID, first.memberID);
+    broker.syncGroup("static-skip", first.memberID, 2,
+                     groupAssignment({first.memberID, second.memberID}));
+    broker.syncGroup("static-skip", second.memberID, 2, {});
+
+    // KIP-345/KIP-814: the same instance id rejoining a stable group without
+    // changing the protocol keeps the generation and replaces the incarnation.
+    const auto rejoin = [&](bool supportSkippingAssignment) {
+        return broker.joinGroupWith("static-skip", "", "client-a", "127.0.0.1", 10000, 3000,
+                                    "consumer", "range", 10000, {1, 2, 3}, "",
+                                    std::chrono::milliseconds(0), "inst-1", false,
+                                    {{"range", {1, 2, 3}}}, supportSkippingAssignment);
+    };
+    const JoinGroupResult skipped = rejoin(true);
+    EXPECT_EQ(skipped.generation, 2);
+    EXPECT_NE(skipped.memberID, first.memberID);
+    // The replacement takes over leadership, and a v9 client may skip its
+    // assignor because nothing about the group changed.
+    EXPECT_EQ(skipped.leaderID, skipped.memberID);
+    EXPECT_TRUE(skipped.skipAssignment);
+    // Before v9 the coordinator answered with the *previous* leader id, so the
+    // reconnected leader does not recognise itself and skips the assignor
+    // without needing a flag; the generation still does not move.
+    const JoinGroupResult again = rejoin(false);
+    EXPECT_EQ(again.generation, 2);
+    EXPECT_NE(again.memberID, skipped.memberID);
+    EXPECT_FALSE(again.skipAssignment);
+    EXPECT_EQ(again.leaderID, skipped.memberID);
+    EXPECT_TRUE(again.members.empty());
+}
+
+TEST(KafkaBrokerTest, JoinGroupRejectsInconsistentProtocols) {
+    Broker broker;
+    const auto failure = [](auto&& call) {
+        try {
+            call();
+        } catch (const BrokerError& error) {
+            return error.code;
+        }
+        return Error::NONE;
+    };
+    (void)joinAs(broker, "typed", "client-a");
+    // Every later member has to agree on the protocol type...
+    EXPECT_EQ(failure([&] { joinAs(broker, "typed", "client-b", {}, "connect"); }),
+              Error::INCONSISTENT_GROUP_PROTOCOL);
+    // ...and share at least one protocol with every current member.
+    EXPECT_EQ(failure([&] { joinAs(broker, "typed", "client-b", {}, "consumer", "roundrobin"); }),
+              Error::INCONSISTENT_GROUP_PROTOCOL);
+    // An empty protocol list cannot start a group either.
+    EXPECT_EQ(failure([&] { joinAs(broker, "fresh", "client-a", {}, "consumer", "", {}, {}); }),
+              Error::INCONSISTENT_GROUP_PROTOCOL);
+    // Only the empty member id may create a group; a stale id is unknown
+    // (getOrMaybeCreateGroup).
+    EXPECT_EQ(failure([&] {
+                  broker.joinGroup("gone", "stale-member", "client-a", "127.0.0.1", 10000, 3000,
+                                   "consumer", "range", 10000, {1, 2, 3});
+              }),
+              Error::UNKNOWN_MEMBER_ID);
 }
 
 TEST(KafkaBrokerTest, TransactionVisibilityAndControlMarkers) {
@@ -873,8 +1006,8 @@ TEST(KafkaBrokerTest, OffsetDeletionAndDedicatedGroupACL) {
     broker.createTopic("events", 1, 1, {}, "consumer");
     EXPECT_THROW(broker.joinGroup("workers", "m", "c", "127.0.0.1", 10000, 3000,
                                   "consumer", "range", 10000, {}, "intruder"), BrokerError);
-    const auto joined = broker.joinGroup("workers", "m", "c", "127.0.0.1", 10000, 3000,
-                                         "consumer", "range", 10000, {}, "consumer");
+    const JoinGroupResult joined = joinAs(broker, "workers", "c", {}, "consumer", "range", {}, {},
+                                          "consumer");
     Writer assignment;
     assignment.writeInt16(0);
     assignment.writeArrayLength(1);
@@ -882,7 +1015,8 @@ TEST(KafkaBrokerTest, OffsetDeletionAndDedicatedGroupACL) {
     assignment.writeArrayLength(1);
     assignment.writeInt32(0);
     assignment.writeNullableBytes(nullptr);
-    broker.syncGroup("workers", "m", joined.generation, {{"m", assignment.finish()}}, "consumer");
+    broker.syncGroup("workers", joined.memberID, joined.generation,
+                     {{joined.memberID, assignment.finish()}}, "consumer");
     broker.commitOffset("workers", -1, "", "events", 0, 1, "consumer");
     EXPECT_EQ(broker.fetchOffsets("workers", {{"events", 0}}, "consumer").at({"events", 0}).offset, 1);
     EXPECT_EQ(broker.fetchOffsets("workers", {{"events", 0}}, "intruder").at({"events", 0}).error,
@@ -921,8 +1055,7 @@ TEST(KafkaBrokerTest, DeletesGroupsAndTheirOffsets) {
         broker.commitOffset("stale", -1, "", "events", 0, 1, {});
         // A group with live members cannot be deleted: the coordinator expects
         // the members to leave first.
-        const auto joined = broker.joinGroup("live", "m", "c", "127.0.0.1", 10000, 3000,
-                                             "consumer", "range", 10000, {});
+        const JoinGroupResult joined = joinAs(broker, "live", "c", {});
         ASSERT_EQ(joined.members.size(), 1U);
         const auto results = broker.deleteGroups({"stale", "live", "absent"}, {});
         EXPECT_EQ(results.at("stale"), Error::NONE);
@@ -931,7 +1064,7 @@ TEST(KafkaBrokerTest, DeletesGroupsAndTheirOffsets) {
         // The committed offsets went with the group.
         EXPECT_EQ(broker.fetchOffsets("stale", {{"events", 0}}, {}).at({"events", 0}).offset, -1);
         // Leaving makes it deletable, and the deletion is durable.
-        broker.leaveGroup("live", "m");
+        broker.leaveGroup("live", joined.memberID);
         EXPECT_EQ(broker.deleteGroups({"live"}, {}).at("live"), Error::NONE);
         ASSERT_TRUE(broker.flush());
     }
@@ -1003,8 +1136,7 @@ TEST(KafkaBrokerTest, DeletesGroupOffsets) {
     subscription.writeBytes({});
     broker.commitOffset("live", -1, "", "events", 0, 5, {});
     broker.commitOffset("live", -1, "", "other", 0, 7, {});
-    broker.joinGroup("live", "m", "c", "127.0.0.1", 10000, 3000, "consumer", "range", 10000,
-                     subscription.finish());
+    (void)joinAs(broker, "live", "c", subscription.finish());
     const Broker::OffsetDeleteResult guarded =
         broker.deleteGroupOffsets("live", {{"events", 0}, {"other", 0}}, {});
     EXPECT_EQ(guarded.error, Error::NONE);
@@ -1014,7 +1146,7 @@ TEST(KafkaBrokerTest, DeletesGroupOffsets) {
     EXPECT_EQ(broker.fetchOffsets("live", {{"other", 0}}, {}).at({"other", 0}).offset, -1);
 
     // A non-consumer group with members cannot lose offsets at all.
-    broker.joinGroup("worker", "w", "c", "127.0.0.1", 10000, 3000, "connect", "range", 10000, {});
+    (void)joinAs(broker, "worker", "c", {}, "connect", "range");
     EXPECT_EQ(broker.deleteGroupOffsets("worker", {{"events", 0}}, {}).error,
               Error::NON_EMPTY_GROUP);
 }

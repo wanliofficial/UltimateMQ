@@ -196,6 +196,14 @@ struct GroupMember {
     //! KIP-345 static membership: the durable instance id, empty for a dynamic
     //! member. Distinct members never share one.
     std::string groupInstanceId;
+    //! Every (protocol name, metadata) pair the member offered, in the member's
+    //! own preference order. The coordinator needs the whole list: the group's
+    //! protocol is the one every member supports, chosen by a vote over that
+    //! intersection (GroupMetadata.selectProtocol).
+    std::vector<std::pair<std::string, std::vector<uint8_t>>> protocols;
+    //! Metadata for the group's *selected* protocol. It is what a JoinGroup
+    //! response hands the leader and what DescribeGroups reports, exactly like
+    //! MemberMetadata.metadata(protocolName).
     std::vector<uint8_t> metadata;
     std::vector<std::string> subscriptions;
     int32_t sessionTimeout = 30000;
@@ -220,6 +228,13 @@ struct JoinGroupResult {
     std::string leaderID;
     std::string memberID;
     std::vector<GroupMember> members;
+    //! KIP-559 (v7+): the group's protocol type and the protocol the coordinator
+    //! selected, echoed back to the member.
+    std::string protocolType;
+    std::string protocol;
+    //! KIP-814 (v9+): the leader of a static member that rejoined a stable group
+    //! without changing the protocol may skip running its assignor.
+    bool skipAssignment = false;
 };
 
 //! One entry of the batched LeaveGroup (v3+) response. A member identified only
@@ -432,7 +447,10 @@ public:
                                   const std::string& username,
                                   std::chrono::milliseconds delayedJoin,
                                   const std::string& groupInstanceId = {},
-                                  bool requireKnownMemberId = false);
+                                  bool requireKnownMemberId = false,
+                                  const std::vector<std::pair<std::string, std::vector<uint8_t>>>&
+                                      protocols = {},
+                                  bool supportSkippingAssignment = false);
     void heartbeatGroup(const std::string& group, const std::string& memberID,
                         int32_t generation, const std::string& username = {},
                         const std::string& groupInstanceId = {});
@@ -650,6 +668,19 @@ private:
     //! FENCED_INSTANCE_ID); without one only the member id has to exist.
     int16_t validateCurrentMemberLocked(const Group& state, const std::string& memberID,
                                         const std::string& groupInstanceId) const;
+    //! GroupMetadata.supportsProtocols: an empty group only needs a non-empty
+    //! type and protocol list; otherwise the type has to match and at least one
+    //! offered protocol has to be supported by *every* current member.
+    bool supportsProtocolsLocked(
+        const Group& state, const std::string& protocolType,
+        const std::vector<std::pair<std::string, std::vector<uint8_t>>>& protocols) const;
+    //! Protocols every current member offers (GroupMetadata.candidateProtocols).
+    std::set<std::string> commonProtocolsLocked(const Group& state) const;
+    //! GroupMetadata.selectProtocol: each member votes for its most preferred
+    //! candidate and the majority wins. Apache's tie-break is arbitrary (the
+    //! iteration order of a hash map); this one prefers the lexicographically
+    //! smallest name so the choice is reproducible.
+    std::string selectProtocolLocked(const Group& state) const;
     void expireGroupsLocked();
     void expireTransactionsLocked();
     bool writeSnapshot(const std::string& path) const;

@@ -1497,57 +1497,56 @@ JoinGroupResult Broker::joinGroup(const std::string& group,
                          metadata, username, std::chrono::milliseconds(0));
 }
 
-JoinGroupResult Broker::joinGroupWith(const std::string& group,
-                                      const std::string& requestedMemberID,
-                                      const std::string& clientID,
-                                      const std::string& clientHost,
-                                      int32_t sessionTimeout,
-                                      int32_t heartbeatInterval,
-                                      const std::string& protocolType,
-                                      const std::string& protocol,
-                                      int32_t rebalanceTimeout,
-                                      const std::vector<uint8_t>& metadata,
-                                      const std::string& username,
-                                      std::chrono::milliseconds delayedJoin,
-                                      const std::string& groupInstanceId,
-                                      bool requireKnownMemberId) {
+JoinGroupResult Broker::joinGroupWith(
+    const std::string& group, const std::string& requestedMemberID,
+    const std::string& clientID, const std::string& clientHost, int32_t sessionTimeout,
+    int32_t heartbeatInterval, const std::string& protocolType, const std::string& protocol,
+    int32_t rebalanceTimeout, const std::vector<uint8_t>& metadata,
+    const std::string& username, std::chrono::milliseconds delayedJoin,
+    const std::string& groupInstanceId, bool requireKnownMemberId,
+    const std::vector<std::pair<std::string, std::vector<uint8_t>>>& protocols,
+    bool supportSkippingAssignment) {
     checkGroupPermission(group, username, MQTT::Auth::KafkaOperation::GROUP_WRITE);
     if (sessionTimeout < 6000 || sessionTimeout > 1800000 || heartbeatInterval < 1000 ||
         rebalanceTimeout < 0 || rebalanceTimeout > 2147483647) {
         throw BrokerError(Error::INVALID_SESSION_TIMEOUT, "invalid group timeout");
     }
+    // The single-protocol overload (and every pre-v6 caller) offers exactly one
+    // protocol; the coordinator itself always works on the whole list.
+    std::vector<std::pair<std::string, std::vector<uint8_t>>> offered = protocols;
+    if (offered.empty() && !protocol.empty()) offered.emplace_back(protocol, metadata);
     std::unique_lock<std::mutex> lock(mutex);
     expireGroupsLocked();
-    Group& state = groups[group];
-    if (!state.protocol.empty() &&
-        (state.protocol != protocol || state.protocolType != protocolType)) {
-        throw BrokerError(Error::INCONSISTENT_GROUP_PROTOCOL, "group protocol mismatch");
+    // A member may only create a group by joining it without a member id. A
+    // stale id pointing at a group that has since been deleted is rejected
+    // instead of resurrecting the group (getOrMaybeCreateGroup).
+    auto found = groups.find(group);
+    if (found == groups.end()) {
+        if (!requestedMemberID.empty()) {
+            throw BrokerError(Error::UNKNOWN_MEMBER_ID, "unknown group");
+        }
+        found = groups.emplace(group, Group{}).first;
     }
+    Group& state = found->second;
+    if (!supportsProtocolsLocked(state, protocolType, offered)) {
+        throw BrokerError(Error::INCONSISTENT_GROUP_PROTOCOL, "unsupported group protocol");
+    }
+
+    const auto now = std::chrono::steady_clock::now();
     std::string memberID = requestedMemberID;
     // KIP-345: a static member is identified across restarts by its instance id,
     // so it can rejoin without a member id and take over the previous mapping.
+    std::string replacedMemberID;
     if (!groupInstanceId.empty()) {
-        std::string existingInstanceMember;
         for (const auto& entry : state.members) {
-            if (entry.second.groupInstanceId == groupInstanceId)
-                existingInstanceMember = entry.first;
+            if (entry.second.groupInstanceId == groupInstanceId) replacedMemberID = entry.first;
         }
-        if (!existingInstanceMember.empty() && !memberID.empty() &&
-            memberID != existingInstanceMember) {
+        if (!replacedMemberID.empty() && !memberID.empty() && memberID != replacedMemberID) {
             // A different member id claims an instance id another live member
             // owns: reject the impostor rather than silently stealing it.
             throw BrokerError(Error::FENCED_INSTANCE_ID, "instance id is fenced");
         }
-        if (memberID.empty()) {
-            // New incarnation: a static member may reconnect without a member
-            // id. Replace (fence) the previous incarnation so a stale process
-            // still holding its old id is rejected on its next heartbeat.
-            if (!existingInstanceMember.empty()) {
-                state.members.erase(existingInstanceMember);
-                if (state.leader == existingInstanceMember) state.leader.clear();
-            }
-            memberID = clientID + "-" + randomSuffix();
-        }
+        if (memberID.empty()) memberID = clientID + "-" + randomSuffix();
     } else if (memberID.empty()) {
         memberID = clientID + "-" + randomSuffix();
         // KIP-394 (JoinGroup v4+): a dynamic member must first obtain a broker
@@ -1561,31 +1560,116 @@ JoinGroupResult Broker::joinGroupWith(const std::string& group,
             return pending;
         }
     }
+
+    // KIP-345/KIP-814: a known instance id presenting a fresh member id replaces
+    // the old incarnation. The new id inherits the old member's assignment, and
+    // while the group is stable an unchanged protocol means no rebalance at all
+    // - the leader may then skip running the assignor (SkipAssignment, v9).
+    if (!replacedMemberID.empty()) {
+        // The leader before the replacement: Apache hands this id back to a
+        // pre-v9 client so that the new incarnation does not assume it leads.
+        const std::string previousLeader = state.leader;
+        GroupMember replacement = state.members.at(replacedMemberID);
+        state.members.erase(replacedMemberID);
+        if (state.leader == replacedMemberID) state.leader = memberID;
+        if (state.assignments) {
+            for (auto& assignment : *state.assignments) {
+                if (assignment.first == replacedMemberID) assignment.first = memberID;
+            }
+        }
+        replacement.memberID = memberID;
+        replacement.clientID = clientID;
+        replacement.clientHost = clientHost;
+        replacement.groupInstanceId = groupInstanceId;
+        replacement.protocols = offered;
+        replacement.metadata = offered.empty() ? metadata : offered.front().second;
+        replacement.subscriptions.clear();
+        if (protocolType == "consumer") {
+            replacement.subscriptions = parseSubscriptionTopics(replacement.metadata);
+        }
+        replacement.sessionTimeout = sessionTimeout;
+        replacement.lastHeartbeat = now;
+        state.members.emplace(memberID, std::move(replacement));
+        if (state.state == Group::State::STABLE && selectProtocolLocked(state) == state.protocol) {
+            const bool leader = memberID == state.leader;
+            JoinGroupResult result;
+            result.generation = state.generation;
+            result.memberID = memberID;
+            result.protocolType = state.protocolType;
+            result.protocol = state.protocol;
+            if (supportSkippingAssignment) {
+                // KIP-814: the leader is told it still leads and may skip its
+                // assignor - the stored assignment already covers the group.
+                result.leaderID = state.leader;
+                result.skipAssignment = leader;
+                if (leader) {
+                    for (const auto& entry : state.members) result.members.push_back(entry.second);
+                }
+            } else {
+                // Before v9 the coordinator answered with the *previous* leader
+                // id, so a leader that just reconnected does not see its new
+                // member id and skips the assignor's trivial reassignment.
+                result.leaderID = previousLeader;
+            }
+            return result;
+        }
+    }
+
     auto existing = state.members.find(memberID);
-    const bool membershipChanged = existing == state.members.end() || state.state == Group::State::STABLE;
-    if (membershipChanged) {
+    if (existing != state.members.end() && state.state != Group::State::PREPARING_REBALANCE) {
+        // A rejoin that changes nothing is answered from the current generation
+        // (MemberMetadata.matches): CompletingRebalance means the member missed
+        // the previous response, and a stable follower only needs the group
+        // information. A stable leader always forces a rebalance, which is how
+        // a consumer asks for a reassignment after a metadata refresh.
+        const bool sameProtocols = existing->second.protocols == offered;
+        const bool leaderRejoin = memberID == state.leader;
+        if (sameProtocols &&
+            (state.state == Group::State::COMPLETING_REBALANCE ||
+             (state.state == Group::State::STABLE && !leaderRejoin))) {
+            existing->second.lastHeartbeat = now;
+            JoinGroupResult result;
+            result.generation = state.generation;
+            result.leaderID = state.leader;
+            result.memberID = memberID;
+            result.protocolType = state.protocolType;
+            result.protocol = state.protocol;
+            for (const auto& entry : state.members) result.members.push_back(entry.second);
+            return result;
+        }
+    }
+
+    // Entering a rebalance is what bumps the generation, exactly once: members
+    // that join while the group is already PreparingRebalance share it
+    // (maybePrepareRebalance -> initNextGeneration).
+    if (state.state != Group::State::PREPARING_REBALANCE) {
         ++state.generation;
-        state.state = Group::State::PREPARING_REBALANCE;
         state.assignments.reset();
-        state.rebalanceStartedAt = std::chrono::steady_clock::now();
+        state.state = Group::State::PREPARING_REBALANCE;
+        state.rebalanceStartedAt = now;
     }
     GroupMember member;
     member.memberID = memberID;
     member.clientID = clientID;
     member.clientHost = clientHost;
     member.groupInstanceId = groupInstanceId;
-    member.metadata = metadata;
+    member.protocols = offered;
+    member.metadata = offered.empty() ? metadata : offered.front().second;
     // OffsetDelete needs to know which topics the group is still consuming;
     // the subscription lives in the consumer protocol metadata.
-    if (protocolType == "consumer") member.subscriptions = parseSubscriptionTopics(metadata);
+    if (protocolType == "consumer") member.subscriptions = parseSubscriptionTopics(member.metadata);
     member.sessionTimeout = sessionTimeout;
-    member.lastHeartbeat = std::chrono::steady_clock::now();
+    member.lastHeartbeat = now;
+    if (state.members.empty()) {
+        state.protocolType = protocolType;
+        state.protocol.clear();
+    }
     state.members[memberID] = std::move(member);
-    state.protocolType = protocolType;
-    state.protocol = protocol;
     state.rebalanceTimeout = rebalanceTimeout;
-    if (state.leader.empty() || state.members.find(state.leader) == state.members.end() ||
-        memberID < state.leader) {
+    // The first member to join leads the group (GroupMetadata.newMemberAdded only
+    // sets the leader when there is none). A later member never displaces it -
+    // only the leader's departure does.
+    if (state.leader.empty() || state.members.find(state.leader) == state.members.end()) {
         state.leader = memberID;
     }
     // Delayed join (the Apache Kafka rebalance semantics): when this member
@@ -1596,7 +1680,7 @@ JoinGroupResult Broker::joinGroupWith(const std::string& group,
     // of an empty group and each follower triggers a fresh rebalance, a storm
     // under network jitter. The window is capped by the rebalance timeout so
     // an idle group does not sit in rebalancing forever.
-    if (membershipChanged && delayedJoin > std::chrono::milliseconds(0)) {
+    if (delayedJoin > std::chrono::milliseconds(0)) {
         const auto startedAt = state.rebalanceStartedAt;
         const auto deadline = startedAt + std::min(delayedJoin, std::chrono::milliseconds(rebalanceTimeout));
         while (std::chrono::steady_clock::now() < deadline) {
@@ -1611,10 +1695,24 @@ JoinGroupResult Broker::joinGroupWith(const std::string& group,
             if (state.rebalanceStartedAt != startedAt) break;
         }
     }
+    // The member list is frozen: select the protocol the group will run with and
+    // pin every member's metadata to that protocol, which is what the leader
+    // gets handed and what DescribeGroups reports.
+    state.protocol = selectProtocolLocked(state);
+    for (auto& entry : state.members) {
+        for (const auto& candidate : entry.second.protocols) {
+            if (candidate.first == state.protocol) {
+                entry.second.metadata = candidate.second;
+                break;
+            }
+        }
+    }
     JoinGroupResult result;
     result.generation = state.generation;
     result.leaderID = state.leader;
     result.memberID = memberID;
+    result.protocolType = state.protocolType;
+    result.protocol = state.protocol;
     for (const auto& entry : state.members) result.members.push_back(entry.second);
     state.state = Group::State::COMPLETING_REBALANCE;
     groupChanged.notify_all();
@@ -1625,21 +1723,42 @@ void Broker::expireGroupsLocked() {
     const auto now = std::chrono::steady_clock::now();
     for (auto& entry : groups) {
         Group& group = entry.second;
+        bool expired = false;
         for (auto member = group.members.begin(); member != group.members.end();) {
             if (now - member->second.lastHeartbeat > std::chrono::milliseconds(member->second.sessionTimeout)) {
                 member = group.members.erase(member);
-                group.state = Group::State::PREPARING_REBALANCE;
-                group.assignments.reset();
-                ++group.generation;
+                expired = true;
             } else {
                 ++member;
             }
         }
-        if (group.members.empty() && group.state != Group::State::EMPTY) {
-            group.state = Group::State::EMPTY;
-            ++group.generation;
-            group.leader.clear();
+        if (!expired) continue;
+        // Losing a member starts one rebalance: the generation moves exactly
+        // once, and a group that empties out keeps no protocol to run.
+        if (group.members.empty()) {
+            if (group.state != Group::State::EMPTY) {
+                group.state = Group::State::EMPTY;
+                ++group.generation;
+                group.leader.clear();
+                group.protocol.clear();
+                group.assignments.reset();
+            }
+            continue;
+        }
+        // GroupMetadata.remove hands leadership to whoever is left when the
+        // leader expires. Apache takes the head of its hash map; the smallest
+        // member id makes the same input always pick the same leader.
+        if (group.members.find(group.leader) == group.members.end()) {
+            group.leader = group.members.begin()->first;
+            for (const auto& entry : group.members) {
+                if (entry.first < group.leader) group.leader = entry.first;
+            }
+        }
+        if (group.state != Group::State::PREPARING_REBALANCE) {
+            group.state = Group::State::PREPARING_REBALANCE;
             group.assignments.reset();
+            group.rebalanceStartedAt = now;
+            ++group.generation;
         }
     }
 }
@@ -1659,6 +1778,67 @@ int16_t Broker::validateCurrentMemberLocked(const Group& state, const std::strin
         return Error::NONE;
     }
     return state.members.count(memberID) != 0 ? Error::NONE : Error::UNKNOWN_MEMBER_ID;
+}
+
+std::set<std::string> Broker::commonProtocolsLocked(const Group& state) const {
+    // Count how many members offer each protocol: a candidate is one every
+    // member offers (GroupMetadata.candidateProtocols).
+    std::map<std::string, size_t> counts;
+    for (const auto& entry : state.members) {
+        // MemberMetadata.plainProtocolSet collapses duplicates, so a member that
+        // lists a protocol twice still counts once.
+        std::set<std::string> seen;
+        for (const auto& protocol : entry.second.protocols) {
+            if (seen.insert(protocol.first).second) ++counts[protocol.first];
+        }
+    }
+    std::set<std::string> common;
+    for (const auto& entry : counts) {
+        if (entry.second == state.members.size()) common.insert(entry.first);
+    }
+    return common;
+}
+
+bool Broker::supportsProtocolsLocked(
+    const Group& state, const std::string& protocolType,
+    const std::vector<std::pair<std::string, std::vector<uint8_t>>>& protocols) const {
+    // An empty group has no protocol to intersect with yet, so any non-empty
+    // type and protocol list starts it.
+    if (state.members.empty()) return !protocolType.empty() && !protocols.empty();
+    if (state.protocolType != protocolType) return false;
+    const std::set<std::string> common = commonProtocolsLocked(state);
+    for (const auto& protocol : protocols) {
+        if (common.count(protocol.first) != 0) return true;
+    }
+    return false;
+}
+
+std::string Broker::selectProtocolLocked(const Group& state) const {
+    const std::set<std::string> candidates = commonProtocolsLocked(state);
+    if (candidates.empty()) {
+        throw BrokerError(Error::INCONSISTENT_GROUP_PROTOCOL,
+                          "no protocol is supported by every member");
+    }
+    // Each member votes for its most preferred candidate and the winner is the
+    // one with the most votes. Apache breaks ties by hash iteration order; a
+    // sorted map makes the same input always produce the same protocol.
+    std::map<std::string, size_t> votes;
+    for (const auto& entry : state.members) {
+        for (const auto& protocol : entry.second.protocols) {
+            if (candidates.count(protocol.first) == 0) continue;
+            ++votes[protocol.first];
+            break;
+        }
+    }
+    std::string selected;
+    size_t best = 0;
+    for (const auto& entry : votes) {
+        if (entry.second > best) {
+            selected = entry.first;
+            best = entry.second;
+        }
+    }
+    return selected;
 }
 
 void Broker::heartbeatGroup(const std::string& group, const std::string& memberID,

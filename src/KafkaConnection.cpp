@@ -89,7 +89,7 @@ const std::vector<APIRange>& apiRanges() {
         {METADATA, 0, 12},        {LIST_OFFSETS, 0, 8},
         {OFFSET_FOR_LEADER_EPOCH, 0, 3},
         {OFFSET_COMMIT, 0, 7},    {OFFSET_FETCH, 0, 8},
-        {FIND_COORDINATOR, 0, 4}, {JOIN_GROUP, 0, 5},
+        {FIND_COORDINATOR, 0, 4}, {JOIN_GROUP, 0, 9},
         {HEARTBEAT, 0, 4},        {LEAVE_GROUP, 0, 5},
         {SYNC_GROUP, 0, 5},       {DESCRIBE_GROUPS, 0, 4},
         {LIST_GROUPS, 0, 4},
@@ -185,6 +185,9 @@ bool isFlexible(int16_t apiKey, int16_t apiVersion) {
     case SYNC_GROUP:
         // KIP-482: SyncGroup became flexible in v4 (v5 only adds fields).
         return apiVersion >= 4;
+    case JOIN_GROUP:
+        // KIP-482: JoinGroup became flexible in v6.
+        return apiVersion >= 6;
     default:
         return false;
     }
@@ -1157,68 +1160,119 @@ void handleFindCoordinator(Writer& writer, Broker& broker, Reader& reader, int16
 void handleJoinGroup(Writer& writer, Broker& broker, Reader& reader,
                      int16_t version, int descriptor, const std::string& clientID,
                      const std::string& username) {
-    const std::string group = reader.readString();
+    // KIP-482: JoinGroup became flexible in v6, so every string, array and bytes
+    // field switches to its compact form and each struct gains a tag section.
+    const bool flexible = version >= 6;
+    const std::string group = flexible ? reader.readCompactString() : reader.readString();
     const int32_t sessionTimeout = reader.readInt32();
     const int32_t rebalanceTimeout = version >= 1 ? reader.readInt32() : sessionTimeout;
-    const std::string memberID = reader.readString();
+    const std::string memberID = flexible ? reader.readCompactString() : reader.readString();
     // KIP-345: v5 adds the durable instance id of a static member (null for a
     // dynamic one, which readNullableString reports as empty).
-    const std::string groupInstanceID = version >= 5 ? reader.readNullableString() : std::string();
-    const std::string protocolType = reader.readString();
-    std::string protocol;
-    std::vector<uint8_t> metadata;
-    const int32_t protocolCount = reader.readArrayLength();
-    for (int32_t i = 0; i < protocolCount; ++i) {
-        const std::string name = reader.readString();
-        const std::vector<uint8_t> bytes = reader.readNullableBytes();
-        if (protocol.empty()) {
-            protocol = name;
-            metadata = bytes;
-        }
+    std::string groupInstanceID;
+    if (version >= 5) {
+        groupInstanceID = flexible ? reader.readCompactNullableString()
+                                  : reader.readNullableString();
     }
+    const std::string protocolType = flexible ? reader.readCompactString() : reader.readString();
+    // KIP-559 does not drop the list: the coordinator needs every protocol each
+    // member supports to intersect them and run the vote.
+    const int32_t protocolCount =
+        flexible ? reader.readCompactArrayLength() : reader.readArrayLength();
+    std::vector<std::pair<std::string, std::vector<uint8_t>>> protocols;
+    protocols.reserve(static_cast<size_t>(std::max(0, protocolCount)));
+    for (int32_t i = 0; i < protocolCount; ++i) {
+        const std::string name = flexible ? reader.readCompactString() : reader.readString();
+        std::vector<uint8_t> bytes = flexible ? reader.readCompactNullableBytes()
+                                              : reader.readNullableBytes();
+        if (flexible) skipTags(reader, "join group protocol");
+        protocols.emplace_back(name, std::move(bytes));
+    }
+    // KIP-800 (v8+): the client's reason for (re)joining. The coordinator only
+    // logs it (maybePrepareRebalance takes it as the rebalance reason).
+    if (version >= 8) {
+        if (flexible) (void)reader.readCompactNullableString();
+        else (void)reader.readNullableString();
+    }
+    if (flexible) skipTags(reader, "join group request");
+
     const std::string clientHost = peerHost(descriptor);
     const int32_t heartbeatInterval = std::max(1000, sessionTimeout / 3);
-    // Writes the shared prefix (throttle, error, generation) plus the
-    // member-specific tail. MEMBER_ID_REQUIRED and every error share this path.
-    auto writeResponse = [&](int16_t error, int32_t generation, const std::string& proto,
-                             const std::string& leader, const std::string& member,
-                             const std::vector<GroupMember>& members) {
-        if (version >= 2) writer.writeInt32(0);
+    // Writes the shared prefix (throttle, error, generation, protocol echo,
+    // leader, skip-assignment, member id) plus the leader-only member list.
+    // MEMBER_ID_REQUIRED and every error share this path.
+    auto writeResponse = [&](int16_t error, const JoinGroupResult& result) {
+        const bool ok = error == Error::NONE;
+        if (version >= 2) writer.writeInt32(0);  // throttle_time_ms
         writer.writeInt16(error);
-        writer.writeInt32(generation);
-        // protocol_type is v7+; a v5 response omits it.
-        if (version >= 7) writer.writeString(proto.empty() && error != Error::NONE ? "" : proto);
-        // protocol_name is nullable only from v7; before that it is a plain string.
-        if (version >= 7) writer.writeNullableString(error == Error::NONE ? &proto : nullptr);
-        else writer.writeString(proto);
-        writer.writeString(leader);
-        // skip_assignment (v9+) is not advertised; no field is written.
-        writer.writeString(member);
-        writer.writeArrayLength(members.size());
-        for (const GroupMember& m : members) {
-            writer.writeString(m.memberID);
+        writer.writeInt32(ok ? result.generation : -1);
+        // v7+: the group protocol type, null when there is no group protocol to
+        // report (KIP-559).
+        if (version >= 7) {
+            if (ok) writer.writeCompactNullableString(&result.protocolType);
+            else writer.writeCompactNullableString(nullptr);
+        }
+        // protocol_name is a plain string until v7 and nullable from v7 on.
+        if (version >= 7) {
+            if (ok) writer.writeCompactNullableString(&result.protocol);
+            else writer.writeCompactNullableString(nullptr);
+        } else if (flexible) {
+            writer.writeCompactString(ok ? result.protocol : std::string());
+        } else {
+            writer.writeString(ok ? result.protocol : std::string());
+        }
+        const std::string leader = ok ? result.leaderID : std::string();
+        // MEMBER_ID_REQUIRED is an in-band error that must carry the freshly
+        // allocated id (KIP-394), so the member id is written on the error path
+        // too - every other error leaves it empty (getErrorResponse).
+        const std::string& member = result.memberID;
+        if (flexible) writer.writeCompactString(leader);
+        else writer.writeString(leader);
+        // KIP-814 (v9+): the leader may skip computing an assignment.
+        if (version >= 9) writer.writeBoolean(ok && result.skipAssignment);
+        if (flexible) writer.writeCompactString(member);
+        else writer.writeString(member);
+        // Only the leader receives the member metadata; a follower gets an
+        // empty list and never sees the assignor's input (KafkaApis does the
+        // same through JoinGroupResult.members).
+        const bool sendMembers = ok && result.memberID == result.leaderID;
+        const size_t count = sendMembers ? result.members.size() : 0;
+        if (flexible) writer.writeCompactArrayLength(count);
+        else writer.writeArrayLength(count);
+        if (!sendMembers) return;
+        for (const GroupMember& m : result.members) {
+            if (flexible) writer.writeCompactString(m.memberID);
+            else writer.writeString(m.memberID);
             if (version >= 5) {
-                if (m.groupInstanceId.empty()) writer.writeNullableString(nullptr);
-                else writer.writeNullableString(&m.groupInstanceId);
+                if (m.groupInstanceId.empty()) {
+                    if (flexible) writer.writeCompactNullableString(nullptr);
+                    else writer.writeNullableString(nullptr);
+                } else if (flexible) {
+                    writer.writeCompactNullableString(&m.groupInstanceId);
+                } else {
+                    writer.writeNullableString(&m.groupInstanceId);
+                }
             }
-            writer.writeNullableBytes(&m.metadata);
+            if (flexible) writer.writeCompactNullableBytes(&m.metadata);
+            else writer.writeNullableBytes(&m.metadata);
+            if (flexible) writer.writeUnsignedVarint(0);  // member tags
         }
     };
     try {
+        // The single-protocol arguments are placeholders: the full list is the
+        // only thing the coordinator reads.
         const JoinGroupResult groupResult = broker.joinGroupWith(
             group, memberID, clientID, clientHost, sessionTimeout, heartbeatInterval,
-            protocolType, protocol, rebalanceTimeout, metadata, username,
-            broker.delayedJoinWindowValue(), groupInstanceID, version >= 4);
-        if (groupResult.error != Error::NONE) {
-            // KIP-394: hand the client the id it must rejoin with.
-            writeResponse(groupResult.error, -1, "", "", groupResult.memberID, {});
-            return;
-        }
-        writeResponse(Error::NONE, groupResult.generation, protocol, groupResult.leaderID,
-                      groupResult.memberID, groupResult.members);
+            protocolType, std::string(), rebalanceTimeout, std::vector<uint8_t>(), username,
+            broker.delayedJoinWindowValue(), groupInstanceID, version >= 4, protocols,
+            version >= 9);
+        writeResponse(groupResult.error, groupResult);
     } catch (const BrokerError& error) {
-        writeResponse(error.code, -1, "", "", "", {});
+        JoinGroupResult failure;
+        failure.error = error.code;
+        writeResponse(error.code, failure);
     }
+    if (flexible) writer.writeUnsignedVarint(0);  // response tags
 }
 
 void handleHeartbeat(Writer& writer, Broker& broker, Reader& reader, int16_t version,
@@ -3237,6 +3291,29 @@ void writeUnsupported(Writer& writer, const RequestHeader& header) {
         if (header.apiVersion >= 1) writer.writeInt32(0);
         writer.writeInt16(Error::UNSUPPORTED_VERSION);
         if (header.apiVersion >= 4) writer.writeUnsignedVarint(0);
+        break;
+    case JOIN_GROUP:
+        // JoinGroupResponse: throttle (v2+), error, generation, the v7 protocol
+        // echo, leader, the v9 skip-assignment flag, member id, members.
+        if (header.apiVersion >= 2) writer.writeInt32(0);
+        writer.writeInt16(Error::UNSUPPORTED_VERSION);
+        writer.writeInt32(-1);
+        if (header.apiVersion >= 7) {
+            writer.writeCompactNullableString(nullptr);
+            writer.writeCompactNullableString(nullptr);
+        } else if (header.apiVersion >= 6) {
+            writer.writeCompactString(std::string());
+        } else {
+            writer.writeString(std::string());
+        }
+        if (header.apiVersion >= 6) writer.writeCompactString(std::string());
+        else writer.writeString(std::string());
+        if (header.apiVersion >= 9) writer.writeBoolean(false);
+        if (header.apiVersion >= 6) writer.writeCompactString(std::string());
+        else writer.writeString(std::string());
+        if (header.apiVersion >= 6) writer.writeCompactArrayLength(0);
+        else writer.writeArrayLength(0);
+        if (header.apiVersion >= 6) writer.writeUnsignedVarint(0);
         break;
     case SYNC_GROUP:
         // SyncGroupResponse: throttle (v1+), error, the v5 protocol echo (null
