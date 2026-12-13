@@ -85,7 +85,7 @@ void skipTags(Reader& reader, const char* location) {
 
 const std::vector<APIRange>& apiRanges() {
     static const std::vector<APIRange> ranges = {
-        {PRODUCE, 0, 11},         {FETCH, 0, 13},
+        {PRODUCE, 0, 11},         {FETCH, 0, 16},
         {METADATA, 0, 12},        {LIST_OFFSETS, 0, 8},
         {OFFSET_FOR_LEADER_EPOCH, 0, 4},
         {OFFSET_COMMIT, 0, 9},    {OFFSET_FETCH, 0, 9},
@@ -101,12 +101,12 @@ const std::vector<APIRange>& apiRanges() {
         {DESCRIBE_LOG_DIRS, 0, 4},
         {SASL_HANDSHAKE, 0, 1},
         {SASL_AUTHENTICATE, 0, 0},
-        {INIT_PRODUCER_ID, 0, 4},  {ADD_PARTITIONS_TO_TXN, 0, 2},
+        {INIT_PRODUCER_ID, 0, 5},  {ADD_PARTITIONS_TO_TXN, 0, 2},
         {ADD_OFFSETS_TO_TXN, 0, 2}, {END_TXN, 0, 2},
         {WRITE_TXN_MARKERS, 0, 0}, {TXN_OFFSET_COMMIT, 0, 2},
         {LIST_PARTITION_REASSIGNMENTS, 0, 0}, {DESCRIBE_CLUSTER, 0, 1},
         {DESCRIBE_TOPIC_PARTITIONS, 0, 0},
-        {DESCRIBE_ACLS, 1, 3}, {CREATE_ACLS, 1, 3}, {DELETE_ACLS, 1, 3},
+        {DESCRIBE_ACLS, 0, 3}, {CREATE_ACLS, 0, 3}, {DELETE_ACLS, 0, 3},
         {DESCRIBE_PRODUCERS, 0, 0},
         {ALTER_PARTITIONS, 0, 0}, {ELECT_LEADERS, 0, 2},
         {DELETE_GROUPS, 0, 2}, {OFFSET_DELETE, 0, 0},
@@ -586,11 +586,17 @@ void handleProduce(Writer& writer, Broker& broker, Reader& reader,
 void handleFetch(Writer& writer, Broker& broker, Reader& reader,
                  int16_t version, const std::string& username) {
     // KIP-482: Fetch became flexible in v12. v13 (KIP-516) addresses topics by
-    // UUID instead of name in both directions.
+    // UUID instead of name in both directions. v14 adds the
+    // OFFSET_MOVED_TO_TIERED_STORAGE error code without touching the wire, v15
+    // (KIP-903) moves the follower's identity into the tagged ReplicaState and
+    // v16 (KIP-951) adds the tagged NodeEndpoints hint.
     const bool flexible = version >= 12;
     const std::vector<uint8_t> zeroID(16, 0);
     (void)zeroID;
-    (void)reader.readInt32();                       // replica_id: this is a consumer
+    // v15 replaced the plain ReplicaId field with a tagged ReplicaState
+    // (ReplicaId + ReplicaEpoch). The trailing tagged-field section is skipped
+    // wholesale below, so a v15+ consumer's -1 replica id is never read inline.
+    if (version <= 14) (void)reader.readInt32();     // replica_id: this is a consumer
     const int32_t maxWait = reader.readInt32();
     const int32_t minBytes = reader.readInt32();
     const int32_t maxBytes = version >= 3 ? reader.readInt32() : std::numeric_limits<int32_t>::max();
@@ -808,6 +814,9 @@ void handleFetch(Writer& writer, Broker& broker, Reader& reader,
         }
         if (flexible) writer.writeUnsignedVarint(0);            // topic tags
     }
+    // v16 (KIP-951) puts NodeEndpoints in response tag 0; this single broker is
+    // always the leader the client just talked to, so an empty tag section
+    // (meaning "no endpoint changes") is the correct hint.
     if (flexible) writer.writeUnsignedVarint(0);                // response tags
 }
 
@@ -2165,16 +2174,20 @@ void handleDescribeTopicPartitions(Writer& writer, Broker& broker, Reader& reade
     writer.writeUnsignedVarint(0);                  // response tagged fields
 }
 
-//! DescribeAcls (API 29, valid 1-3, flexible from v2). Returns every stored
+//! DescribeAcls (API 29, valid 0-3, flexible from v2). Returns every stored
 //! binding matching the filter, grouped by resource pattern the way Apache
-//! nests `resources[].acls[]`.
+//! nests `resources[].acls[]`. v0 has no PatternType in either direction: it
+//! filters on LITERAL and omits the field from the response.
 void handleDescribeAcls(Writer& writer, Broker& broker, Reader& reader, int16_t version,
                         const std::string& username) {
     const bool flexible = version >= 2;
     MQTT::Auth::AclFilter filter;
     filter.resourceType = static_cast<int8_t>(reader.readInt8());
     filter.resourceName = flexible ? reader.readCompactNullableString() : reader.readNullableString();
+    // v0 had no PatternType: everything was a literal match, so the field's
+    // protocol default (LITERAL = 3) applies when it is absent.
     if (version >= 1) filter.patternType = static_cast<int8_t>(reader.readInt8());
+    else filter.patternType = MQTT::Auth::PATTERN_LITERAL;
     filter.principal = flexible ? reader.readCompactNullableString() : reader.readNullableString();
     filter.host = flexible ? reader.readCompactNullableString() : reader.readNullableString();
     filter.operation = static_cast<int8_t>(reader.readInt8());
@@ -2234,7 +2247,7 @@ void handleDescribeAcls(Writer& writer, Broker& broker, Reader& reader, int16_t 
         for (const ResourceGroup& group : groups) {
             writer.writeInt8(group.type);
             writer.writeCompactString(group.name);
-            writer.writeInt8(group.pattern);
+            writer.writeInt8(group.pattern);   // v2+ always carries PatternType
             writer.writeCompactArrayLength(group.acls.size());
             for (const MQTT::Auth::AclBinding& binding : group.acls) {
                 writer.writeCompactString(binding.principal);
@@ -2251,7 +2264,8 @@ void handleDescribeAcls(Writer& writer, Broker& broker, Reader& reader, int16_t 
         for (const ResourceGroup& group : groups) {
             writer.writeInt8(group.type);
             writer.writeString(group.name);
-            writer.writeInt8(group.pattern);
+            // PatternType only exists from v1; a v0 response has no such byte.
+            if (version >= 1) writer.writeInt8(group.pattern);
             writer.writeArrayLength(group.acls.size());
             for (const MQTT::Auth::AclBinding& binding : group.acls) {
                 writer.writeString(binding.principal);
@@ -2263,7 +2277,8 @@ void handleDescribeAcls(Writer& writer, Broker& broker, Reader& reader, int16_t 
     }
 }
 
-//! CreateAcls (API 30, valid 1-3, flexible from v2). Create is idempotent: a
+//! CreateAcls (API 30, valid 0-3, flexible from v2). v0 has no
+//! ResourcePatternType, so a v0 creation is always LITERAL. Create is idempotent: a
 //! duplicate binding is a per-creation success with no change, matching Kafka's
 //! AclAuthorizer. Each request is first gated on cluster ALTER, like Apache.
 void handleCreateAcls(Writer& writer, Broker& broker, Reader& reader, int16_t version,
@@ -2331,8 +2346,9 @@ void handleCreateAcls(Writer& writer, Broker& broker, Reader& reader, int16_t ve
     if (flexible) writer.writeUnsignedVarint(0);     // top-level tagged fields
 }
 
-//! DeleteAcls (API 31, valid 1-3, flexible from v2). Removes every binding
-//! matching each filter and echoes them back.
+//! DeleteAcls (API 31, valid 0-3, flexible from v2). v0 filters on LITERAL and
+//! omits PatternType from the echoed bindings. Removes every binding matching
+//! each filter and echoes them back.
 void handleDeleteAcls(Writer& writer, Broker& broker, Reader& reader, int16_t version,
                       const std::string& username) {
     const bool flexible = version >= 2;
@@ -2342,7 +2358,9 @@ void handleDeleteAcls(Writer& writer, Broker& broker, Reader& reader, int16_t ve
         MQTT::Auth::AclFilter filter;
         filter.resourceType = static_cast<int8_t>(reader.readInt8());
         filter.resourceName = flexible ? reader.readCompactNullableString() : reader.readNullableString();
+        // v0 had no PatternType: match LITERAL, its protocol default.
         if (version >= 1) filter.patternType = static_cast<int8_t>(reader.readInt8());
+        else filter.patternType = MQTT::Auth::PATTERN_LITERAL;
         filter.principal = flexible ? reader.readCompactNullableString() : reader.readNullableString();
         filter.host = flexible ? reader.readCompactNullableString() : reader.readNullableString();
         filter.operation = static_cast<int8_t>(reader.readInt8());
@@ -2392,7 +2410,8 @@ void handleDeleteAcls(Writer& writer, Broker& broker, Reader& reader, int16_t ve
                 writer.writeCompactString(binding.host);
             } else {
                 writer.writeString(binding.resourceName);
-                writer.writeInt8(binding.patternType);
+                // PatternType only exists from v1.
+                if (version >= 1) writer.writeInt8(binding.patternType);
                 writer.writeString(binding.principal);
                 writer.writeString(binding.host);
             }
@@ -3667,6 +3686,48 @@ void writeUnsupported(Writer& writer, const RequestHeader& header) {
         writer.writeCompactArrayLength(0);   // unknown state filters
         writer.writeCompactArrayLength(0);   // transaction states
         writer.writeUnsignedVarint(0);
+        break;
+    case INIT_PRODUCER_ID:
+        // InitProducerIdResponse: throttle, error, producer id/epoch; flexible
+        // from v2 (v5 only adds the TRANSACTION_ABORTABLE error code).
+        writer.writeInt32(0);
+        writer.writeInt16(Error::UNSUPPORTED_VERSION);
+        writer.writeInt64(-1);
+        writer.writeInt16(-1);
+        if (header.apiVersion >= 2) writer.writeUnsignedVarint(0);
+        break;
+    case DESCRIBE_ACLS:
+        // DescribeAclsResponse: throttle, error, nullable message, resources.
+        writer.writeInt32(0);
+        writer.writeInt16(Error::UNSUPPORTED_VERSION);
+        if (header.apiVersion >= 2) {
+            writer.writeCompactNullableString(nullptr);
+            writer.writeCompactArrayLength(0);
+            writer.writeUnsignedVarint(0);
+        } else {
+            writer.writeNullableString(nullptr);
+            writer.writeArrayLength(0);
+        }
+        break;
+    case CREATE_ACLS:
+        // CreateAclsResponse: throttle, then the per-creation results.
+        writer.writeInt32(0);
+        if (header.apiVersion >= 2) {
+            writer.writeCompactArrayLength(0);
+            writer.writeUnsignedVarint(0);
+        } else {
+            writer.writeArrayLength(0);
+        }
+        break;
+    case DELETE_ACLS:
+        // DeleteAclsResponse: throttle, then the per-filter results.
+        writer.writeInt32(0);
+        if (header.apiVersion >= 2) {
+            writer.writeCompactArrayLength(0);
+            writer.writeUnsignedVarint(0);
+        } else {
+            writer.writeArrayLength(0);
+        }
         break;
     default:
         // Unknown API key or an API whose supported range is version-gated
