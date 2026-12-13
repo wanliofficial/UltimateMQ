@@ -1356,20 +1356,49 @@ void Broker::commitOffset(const std::string& group, int32_t generation,
     }
     expireGroupsLocked();
     auto groupFound = groups.find(group);
-    if (generation >= 0) {
-        if (groupFound == groups.end()) throw BrokerError(Error::ILLEGAL_GENERATION, "unknown group");
-        Group& state = groupFound->second;
-        auto member = state.members.find(memberID);
-        if (member == state.members.end()) throw BrokerError(Error::UNKNOWN_MEMBER_ID, "unknown member");
-        // KIP-345: a static member's instance id must match the member it
-        // commits as; otherwise a stale incarnation is committing.
-        if (!groupInstanceId.empty() && member->second.groupInstanceId != groupInstanceId) {
-            throw BrokerError(Error::FENCED_INSTANCE_ID, "instance id is fenced");
+    if (groupFound == groups.end()) {
+        // GroupCoordinator.handleCommitOffsets: a group the coordinator has
+        // never seen may only be committed to by a caller that manages its own
+        // offset storage (assign() + commit, the admin client), i.e. with
+        // generation -1. A generation-tagged commit names a cohort this
+        // coordinator never handed a generation to.
+        if (generation >= 0) throw BrokerError(Error::ILLEGAL_GENERATION, "unknown group");
+        Group created;
+        created.state = Group::State::EMPTY;
+        groupFound = groups.emplace(group, std::move(created)).first;
+    }
+    Group& state = groupFound->second;
+    // GroupCoordinator.validateOffsetCommit, in its exact order: a dead group
+    // is unavailable, an offset-only commit needs an empty group, an identified
+    // caller has to be a current member at the current generation, and an
+    // anonymous commit to a non-empty group is rejected.
+    int16_t validation = Error::NONE;
+    if (state.state == Group::State::DEAD) {
+        validation = Error::COORDINATOR_NOT_AVAILABLE;
+    } else if (generation < 0 && state.members.empty()) {
+        validation = Error::NONE;
+    } else if (generation >= 0 || !memberID.empty() || !groupInstanceId.empty()) {
+        validation = validateCurrentMemberLocked(state, memberID, groupInstanceId);
+        if (validation == Error::NONE && state.generation != generation) {
+            validation = Error::ILLEGAL_GENERATION;
         }
-        if (state.generation != generation) throw BrokerError(Error::ILLEGAL_GENERATION, "illegal generation");
-        if (state.state != Group::State::STABLE) {
-            throw BrokerError(Error::REBALANCE_IN_PROGRESS, "group is rebalancing");
-        }
+    } else if (!state.members.empty()) {
+        // When the group is non-empty, only members may commit offsets.
+        validation = Error::UNKNOWN_MEMBER_ID;
+    }
+    if (validation != Error::NONE) {
+        throw BrokerError(validation, "offset commit rejected by the coordinator");
+    }
+    // doCommitOffsets: CompletingRebalance is the only live state that refuses
+    // a validated commit. PreparingRebalance still accepts one - the consumer
+    // learns about the rebalance from its heartbeat response - and the commit
+    // counts as a heartbeat, exactly like completeAndScheduleNextHeartbeatExpiration.
+    if (state.state == Group::State::COMPLETING_REBALANCE) {
+        throw BrokerError(Error::REBALANCE_IN_PROGRESS, "group is completing a rebalance");
+    }
+    auto committed = state.members.find(memberID);
+    if (committed != state.members.end()) {
+        committed->second.lastHeartbeat = std::chrono::steady_clock::now();
     }
     const auto originalGroup = groups.find(group);
     const std::optional<Group> originalState = originalGroup == groups.end()
@@ -1395,7 +1424,10 @@ Broker::fetchOffsets(const std::string& group,
         }
         return result;
     }
-    if (auth && auth->isKafkaForbidden(username, group, MQTT::Auth::KafkaOperation::GROUP_READ)) {
+    // KafkaApis.handleOffsetFetchRequestFromCoordinator authorizes DESCRIBE on
+    // the group - not READ: reading another consumer's progress is a
+    // description, not a consumption.
+    if (auth && auth->isKafkaForbidden(username, group, MQTT::Auth::KafkaOperation::GROUP_DESCRIBE)) {
         for (const auto& partition : partitions) {
             result[partition] = {-1, -1, Error::GROUP_AUTHORIZATION_FAILED};
         }
@@ -1403,21 +1435,30 @@ Broker::fetchOffsets(const std::string& group,
     }
     std::lock_guard<std::mutex> lock(mutex);
     auto groupFound = groups.find(group);
-    if (partitions.empty() && groupFound != groups.end()) {
+    if (partitions.empty()) {
+        // fetchAllOffsetsForGroup: when the client asks for "everything", the
+        // topics it may not DESCRIBE are silently dropped from the response
+        // instead of being reported as errors - a client must not even learn
+        // that a denied topic has committed offsets.
+        if (groupFound == groups.end()) return result;
         for (const auto& committed : groupFound->second.offsets) {
-            try {
-                checkReadPermission(committed.first.first, username);
-                result[committed.first] = {committed.second.offset, -1, Error::NONE,
-                                           committed.second.leaderEpoch};
-            } catch (const BrokerError& error) {
-                result[committed.first] = {-1, -1, error.code};
+            if (auth && auth->isKafkaTopicForbidden(username, committed.first.first,
+                                                    MQTT::Auth::KafkaTopicOperation::DESCRIBE)) {
+                continue;
             }
+            result[committed.first] = {committed.second.offset, -1, Error::NONE,
+                                       committed.second.leaderEpoch};
         }
         return result;
     }
     for (const auto& partition : partitions) {
         try {
-            checkReadPermission(partition.first, username);
+            // fetchOffsetsForGroup: the topic filter is DESCRIBE as well, and a
+            // named unauthorized topic is answered per partition.
+            if (auth && auth->isKafkaTopicForbidden(username, partition.first,
+                                                    MQTT::Auth::KafkaTopicOperation::DESCRIBE)) {
+                throw BrokerError(Error::TOPIC_AUTHORIZATION_FAILED, "topic describe denied");
+            }
             auto topic = topicMap.find(partition.first);
             if (topic == topicMap.end() || topic->second.partitions.find(partition.second) ==
                                               topic->second.partitions.end()) {
@@ -1448,7 +1489,7 @@ Broker::fetchOffsets(const std::string& group,
 
 int16_t Broker::groupFetchStatus(const std::string& group, const std::string& username) const {
     if (group.empty()) return Error::INVALID_GROUP_ID;
-    if (auth && auth->isKafkaForbidden(username, group, MQTT::Auth::KafkaOperation::GROUP_READ)) {
+    if (auth && auth->isKafkaForbidden(username, group, MQTT::Auth::KafkaOperation::GROUP_DESCRIBE)) {
         return Error::GROUP_AUTHORIZATION_FAILED;
     }
     return Error::NONE;
@@ -2193,8 +2234,10 @@ Broker::OffsetDeleteResult Broker::deleteGroupOffsets(
             result.partitions[partition] = Error::UNKNOWN_TOPIC_OR_PARTITION;
             continue;
         }
-        if (auth && auth->isKafkaForbidden(username, partition.first,
-                                           MQTT::Auth::KafkaOperation::GROUP_READ)) {
+        // KafkaApis.handleOffsetDeleteRequest filters the topics the caller may
+        // not READ - a topic filter, not a group one.
+        if (auth && auth->isKafkaTopicForbidden(username, partition.first,
+                                                MQTT::Auth::KafkaTopicOperation::READ)) {
             result.partitions[partition] = Error::TOPIC_AUTHORIZATION_FAILED;
             continue;
         }

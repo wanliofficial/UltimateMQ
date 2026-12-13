@@ -88,7 +88,7 @@ const std::vector<APIRange>& apiRanges() {
         {PRODUCE, 0, 11},         {FETCH, 0, 13},
         {METADATA, 0, 12},        {LIST_OFFSETS, 0, 8},
         {OFFSET_FOR_LEADER_EPOCH, 0, 3},
-        {OFFSET_COMMIT, 0, 7},    {OFFSET_FETCH, 0, 8},
+        {OFFSET_COMMIT, 0, 9},    {OFFSET_FETCH, 0, 9},
         {FIND_COORDINATOR, 0, 4}, {JOIN_GROUP, 0, 9},
         {HEARTBEAT, 0, 4},        {LEAVE_GROUP, 0, 5},
         {SYNC_GROUP, 0, 5},       {DESCRIBE_GROUPS, 0, 4},
@@ -164,6 +164,9 @@ bool isFlexible(int16_t apiKey, int16_t apiVersion) {
     case LIST_OFFSETS:
         // KIP-482: ListOffsets became flexible in v6.
         return apiVersion >= 6;
+    case OFFSET_COMMIT:
+        // KIP-482: OffsetCommit became flexible in v8.
+        return apiVersion >= 8;
     case OFFSET_FETCH:
         // KIP-482: OffsetFetch became flexible in v6.
         return apiVersion >= 6;
@@ -916,50 +919,104 @@ void handleOffsetForLeaderEpoch(Writer& writer, Broker& broker, Reader& reader,
 
 void handleOffsetCommit(Writer& writer, Broker& broker, Reader& reader,
                         int16_t version, const std::string& username) {
-    const std::string group = reader.readString();
+    // KIP-482: OffsetCommit became flexible in v8. v9 (KIP-848) is wire
+    // identical to v8: the same GenerationIdOrMemberEpoch field carries either
+    // the classic generation or the new protocol's member epoch, and this
+    // broker keeps the classic coordinator, so the value is validated as a
+    // generation either way.
+    const bool flexible = version >= 8;
+    const std::string group = flexible ? reader.readCompactString() : reader.readString();
     int32_t generation = -1;
     std::string memberID;
     if (version >= 1) {
         generation = reader.readInt32();
-        memberID = reader.readString();
+        memberID = flexible ? reader.readCompactString() : reader.readString();
     }
     // KIP-345 (v7+): the static member's durable instance id, ahead of the
     // (now removed) retention time.
-    const std::string groupInstanceID = version >= 7 ? reader.readNullableString() : std::string();
+    const std::string groupInstanceID =
+        version >= 7 ? (flexible ? reader.readCompactNullableString() : reader.readNullableString())
+                     : std::string();
     // v2-v4 carry a per-request retention time; v5 removed it (retention is a
     // broker configuration now).
     if (version >= 2 && version <= 4) (void)reader.readInt64();
+    struct CommitEntry {
+        int32_t partition = -1;
+        int64_t offset = -1;
+        int32_t leaderEpoch = -1;
+    };
     struct TopicCommits {
+        std::string topic;
+        std::vector<CommitEntry> entries;
+    };
+    std::vector<TopicCommits> topics;
+    // The whole request is parsed before anything is committed: a malformed
+    // partition row must not leave a half-applied commit behind, and Kafka
+    // stores all the offsets of one request in a single group metadata batch.
+    const int32_t topicCount = flexible ? reader.readCompactArrayLength() : reader.readArrayLength();
+    for (int32_t i = 0; i < topicCount; ++i) {
+        TopicCommits topic;
+        topic.topic = flexible ? reader.readCompactString() : reader.readString();
+        const int32_t partitionCount =
+            flexible ? reader.readCompactArrayLength() : reader.readArrayLength();
+        for (int32_t j = 0; j < partitionCount; ++j) {
+            CommitEntry entry;
+            entry.partition = reader.readInt32();
+            entry.offset = reader.readInt64();
+            // v6 (KIP-320) carries the leader epoch the offset was consumed at;
+            // it is stored so OffsetFetch v5+ can return it.
+            if (version >= 6) entry.leaderEpoch = reader.readInt32();
+            // v1 only: the client's commit timestamp. v2 replaced it with the
+            // retention time above.
+            if (version == 1) (void)reader.readInt64();
+            (void)(flexible ? reader.readCompactNullableString() : reader.readNullableString());
+            if (flexible) skipTags(reader, "offset commit partition");
+            topic.entries.push_back(entry);
+        }
+        if (flexible) skipTags(reader, "offset commit topic");
+        topics.push_back(std::move(topic));
+    }
+    if (flexible) skipTags(reader, "offset commit request");
+    struct TopicResults {
         std::string topic;
         std::vector<std::pair<int32_t, int16_t>> partitions;
     };
-    std::vector<TopicCommits> results;
-    const int32_t topicCount = reader.readArrayLength();
-    for (int32_t i = 0; i < topicCount; ++i) {
-        TopicCommits topic;
-        topic.topic = reader.readString();
-        const int32_t partitionCount = reader.readArrayLength();
-        for (int32_t j = 0; j < partitionCount; ++j) {
-            const int32_t partition = reader.readInt32();
-            const int64_t offset = reader.readInt64();
-            // v6 (KIP-320) carries the leader epoch the offset was consumed at;
-            // it is stored so OffsetFetch v5+ can return it.
-            const int32_t leaderEpoch = version >= 6 ? reader.readInt32() : -1;
-            if (version == 1) (void)reader.readInt64();
-            (void)reader.readNullableString();
+    std::vector<TopicResults> results;
+    results.reserve(topics.size());
+    for (const TopicCommits& topic : topics) {
+        TopicResults result;
+        result.topic = topic.topic;
+        for (const CommitEntry& entry : topic.entries) {
             try {
                 broker.commitOffset(group, generation, memberID, topic.topic,
-                                    partition, offset, username, leaderEpoch, groupInstanceID);
-                topic.partitions.push_back({partition, Error::NONE});
+                                    entry.partition, entry.offset, username,
+                                    entry.leaderEpoch, groupInstanceID);
+                result.partitions.push_back({entry.partition, Error::NONE});
             } catch (const BrokerError& error) {
-                topic.partitions.push_back({partition, error.code});
+                result.partitions.push_back({entry.partition, error.code});
             }
         }
-        results.push_back(std::move(topic));
+        results.push_back(std::move(result));
     }
+    // v3 added throttle time ahead of the topics array.
     if (version >= 3) writer.writeInt32(0);
+    if (flexible) {
+        writer.writeCompactArrayLength(results.size());
+        for (const TopicResults& topic : results) {
+            writer.writeCompactString(topic.topic);
+            writer.writeCompactArrayLength(topic.partitions.size());
+            for (const auto& partition : topic.partitions) {
+                writer.writeInt32(partition.first);
+                writer.writeInt16(partition.second);
+                writer.writeUnsignedVarint(0);              // partition tags
+            }
+            writer.writeUnsignedVarint(0);                  // topic tags
+        }
+        writer.writeUnsignedVarint(0);                      // response tags
+        return;
+    }
     writer.writeArrayLength(results.size());
-    for (const TopicCommits& topic : results) {
+    for (const TopicResults& topic : results) {
         writer.writeString(topic.topic);
         writer.writeArrayLength(topic.partitions.size());
         for (const auto& partition : topic.partitions) {
@@ -1006,6 +1063,15 @@ void handleOffsetFetch(Writer& writer, Broker& broker, Reader& reader,
         for (int32_t i = 0; i < groupCount; ++i) {
             GroupRequest group;
             group.group = reader.readCompactString();
+            if (version >= 9) {
+                // KIP-848: the new consumer protocol identifies the caller by
+                // member id and member epoch instead of a generation. This
+                // broker keeps the classic coordinator, so the pair is parsed
+                // for framing and then ignored - offsets are still returned
+                // for the named group.
+                (void)reader.readCompactNullableString();   // member_id
+                (void)reader.readInt32();                   // member_epoch
+            }
             group.requested = readTopics();
             if (flexible) skipTags(reader, "offset fetch group");
             groups.push_back(std::move(group));
@@ -3269,7 +3335,15 @@ void writeUnsupported(Writer& writer, const RequestHeader& header) {
         }
         break;
     case OFFSET_COMMIT:
-        writer.writeArrayLength(0);
+        // OffsetCommitResponse: throttle (v3+), then the topics array; v8+ is
+        // flexible and ends with tagged fields.
+        if (header.apiVersion >= 3) writer.writeInt32(0);
+        if (header.apiVersion >= 8) {
+            writer.writeCompactArrayLength(0);
+            writer.writeUnsignedVarint(0);
+        } else {
+            writer.writeArrayLength(0);
+        }
         break;
     case OFFSET_FETCH:
         if (header.apiVersion >= 3) writer.writeInt32(0);
