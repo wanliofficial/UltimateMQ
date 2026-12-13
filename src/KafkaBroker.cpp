@@ -1191,7 +1191,8 @@ FetchResult Broker::fetch(const std::string& topicName, int32_t partitionID, int
 }
 
 OffsetResult Broker::listOffsets(const std::string& topicName, int32_t partitionID,
-                                 int64_t timestamp, const std::string& username, bool readCommitted) {
+                                 int64_t timestamp, const std::string& username, bool readCommitted,
+                                 int32_t currentLeaderEpoch) {
     std::lock_guard<std::mutex> lock(mutex);
     expireTransactionsLocked();
     try {
@@ -1201,15 +1202,27 @@ OffsetResult Broker::listOffsets(const std::string& topicName, int32_t partition
             return {-1, -1, Error::UNKNOWN_TOPIC_OR_PARTITION, -1};
         }
         Partition& partition = found->second;
+        // KIP-320 fencing, same rule as fetch: an epoch newer than ours is
+        // UNKNOWN_LEADER_EPOCH, an older one FENCED_LEADER_EPOCH; -1 skips it.
+        if (currentLeaderEpoch >= 0 && currentLeaderEpoch != partition.leaderEpoch) {
+            return {-1, -1,
+                    currentLeaderEpoch > partition.leaderEpoch ? Error::UNKNOWN_LEADER_EPOCH
+                                                               : Error::FENCED_LEADER_EPOCH,
+                    -1};
+        }
         const int32_t epoch = partition.leaderEpoch;
         const int64_t logStart = partition.log.logStartOffset();
         const int64_t next = partition.log.nextOffset();
         const int64_t endOffset = readCommitted ? lastStableOffsetLocked(topic, partition) : next;
-        if (timestamp == -2) return {logStart, -1, Error::NONE, epoch};
+        // KIP-405 (-4) is the local log start offset. Without tiered storage
+        // the local log is the whole log, so Apache folds it into the earliest
+        // branch and both answer logStartOffset with an unknown timestamp.
+        if (timestamp == -2 || timestamp == -4) return {logStart, -1, Error::NONE, epoch};
         if (timestamp == -1) return {endOffset, partition.timestamp, Error::NONE, epoch};
         if (timestamp == -3) {
-            // MAX_TIMESTAMP: the offset/timestamp of the record carrying the
-            // largest timestamp, not merely the log end offset.
+            // MAX_TIMESTAMP (KIP-734): the offset/timestamp of the record
+            // carrying the largest timestamp. An empty log has no such record,
+            // so Apache returns the "unknown" pair (-1/-1) with error NONE.
             int64_t maxOffset = -1;
             int64_t maxTimestamp = -1;
             std::string maxError;
@@ -1217,7 +1230,7 @@ OffsetResult Broker::listOffsets(const std::string& topicName, int32_t partition
                 == PartitionLog::Status::OK && maxOffset >= 0) {
                 return {maxOffset, maxTimestamp, Error::NONE, epoch};
             }
-            return {endOffset, -1, Error::NONE, epoch};
+            return {-1, -1, Error::NONE, epoch};
         }
         int64_t foundOffset = -1;
         std::string error;
