@@ -231,6 +231,17 @@ struct LeaveMemberResult {
     int16_t error = 0;
 };
 
+//! One completed SyncGroup (KIP-559): the payload the calling member must
+//! apply, plus the group's protocol type and name. Apache's SyncGroupResult
+//! carries those as Options; `protocolKnown` is the same distinction, so an
+//! error response (and every version below v5) reports null rather than "".
+struct SyncGroupResult {
+    std::vector<uint8_t> assignment;
+    std::string protocolType;
+    std::string protocolName;
+    bool protocolKnown = false;
+};
+
 struct InitProducerResult {
     int16_t error = 0;
     int64_t producerID = -1;
@@ -439,11 +450,16 @@ public:
     //! WRITE, DELETE and DESCRIBE as AclOperation bit positions.
     int32_t groupAuthorizedOperations(const std::string& group,
                                       const std::string& username) const;
-    void syncGroup(const std::string& group, const std::string& memberID,
-                   int32_t generation,
-                   std::vector<std::pair<std::string, std::vector<uint8_t>>> assignments,
-                   const std::string& username = {},
-                   const std::string& groupInstanceId = {});
+    //! Complete one member's SyncGroup. Only the leader's body is honoured, and
+    //! only while the group is CompletingRebalance; a member that syncs a stable
+    //! group gets the stored assignment back unchanged (Apache's Stable branch).
+    //! \p protocolType/\p protocolName are the KIP-559 echoes a v5 request
+    //! carries; empty means "not sent" and skips the consistency check.
+    SyncGroupResult syncGroup(
+        const std::string& group, const std::string& memberID, int32_t generation,
+        std::vector<std::pair<std::string, std::vector<uint8_t>>> assignments,
+        const std::string& username = {}, const std::string& groupInstanceId = {},
+        const std::string& protocolType = {}, const std::string& protocolName = {});
     std::vector<uint8_t> memberAssignment(const std::string& group,
                                           const std::string& memberID,
                                           int32_t generation);
@@ -628,6 +644,12 @@ private:
     void finishTxnLocked(const std::string& transactionalID, ProducerState& producer, bool commit,
                          const std::set<std::pair<std::string, int32_t>>* selected = nullptr);
     bool flushLocked(bool forceCompaction = false);
+    //! GroupCoordinator.validateCurrentMember: the request's instance id, when
+    //! present, is resolved against the live static members first (unknown
+    //! instance -> UNKNOWN_MEMBER_ID, someone else's instance ->
+    //! FENCED_INSTANCE_ID); without one only the member id has to exist.
+    int16_t validateCurrentMemberLocked(const Group& state, const std::string& memberID,
+                                        const std::string& groupInstanceId) const;
     void expireGroupsLocked();
     void expireTransactionsLocked();
     bool writeSnapshot(const std::string& path) const;

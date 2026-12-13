@@ -91,7 +91,7 @@ const std::vector<APIRange>& apiRanges() {
         {OFFSET_COMMIT, 0, 7},    {OFFSET_FETCH, 0, 8},
         {FIND_COORDINATOR, 0, 4}, {JOIN_GROUP, 0, 5},
         {HEARTBEAT, 0, 4},        {LEAVE_GROUP, 0, 5},
-        {SYNC_GROUP, 0, 3},       {DESCRIBE_GROUPS, 0, 4},
+        {SYNC_GROUP, 0, 5},       {DESCRIBE_GROUPS, 0, 4},
         {LIST_GROUPS, 0, 4},
         {API_VERSIONS, 0, 3},     {CREATE_TOPICS, 0, 7},
         {DELETE_TOPICS, 0, 6},    {DELETE_RECORDS, 0, 2},
@@ -181,6 +181,9 @@ bool isFlexible(int16_t apiKey, int16_t apiVersion) {
         return apiVersion >= 4;
     case LEAVE_GROUP:
         // KIP-482: LeaveGroup became flexible in v4 (v5 only adds Reason).
+        return apiVersion >= 4;
+    case SYNC_GROUP:
+        // KIP-482: SyncGroup became flexible in v4 (v5 only adds fields).
         return apiVersion >= 4;
     default:
         return false;
@@ -1306,29 +1309,82 @@ void handleLeaveGroup(Writer& writer, Broker& broker, Reader& reader, int16_t ve
 
 void handleSyncGroup(Writer& writer, Broker& broker, Reader& reader, int16_t version,
                      const std::string& username) {
-    const std::string group = reader.readString();
+    // KIP-482: SyncGroup became flexible in v4 (compact strings/arrays/bytes,
+    // a tag section per assignment and one for the frame).
+    const bool flexible = version >= 4;
+    const std::string group = flexible ? reader.readCompactString() : reader.readString();
     const int32_t generation = reader.readInt32();
-    const std::string memberID = reader.readString();
+    const std::string memberID = flexible ? reader.readCompactString() : reader.readString();
     // KIP-345 (v3+): the static member's durable instance id (null when dynamic).
-    const std::string groupInstanceID = version >= 3 ? reader.readNullableString() : std::string();
-    const int32_t assignmentCount = reader.readArrayLength();
+    std::string groupInstanceID;
+    if (version >= 3) {
+        groupInstanceID = flexible ? reader.readCompactNullableString()
+                                   : reader.readNullableString();
+    }
+    // KIP-559 (v5+): the client echoes the group's protocol type and name so the
+    // coordinator can reject a member that disagrees about the selected
+    // protocol. Both are mandatory from v5 on.
+    std::string protocolType;
+    std::string protocolName;
+    bool protocolPresent = true;
+    if (version >= 5) {
+        std::string type;
+        std::string name;
+        const bool hasType = reader.readCompactNullableString(type);
+        const bool hasName = reader.readCompactNullableString(name);
+        if (hasType) protocolType = type;
+        if (hasName) protocolName = name;
+        protocolPresent = hasType && hasName;
+    }
+    const int32_t assignmentCount =
+        flexible ? reader.readCompactArrayLength() : reader.readArrayLength();
     std::vector<std::pair<std::string, std::vector<uint8_t>>> assignments;
+    assignments.reserve(static_cast<size_t>(std::max(0, assignmentCount)));
     for (int32_t i = 0; i < assignmentCount; ++i) {
-        std::string member = reader.readString();
-        std::vector<uint8_t> assignment = reader.readBytes();
+        std::string member =
+            flexible ? reader.readCompactString() : reader.readString();
+        std::vector<uint8_t> assignment = flexible ? reader.readCompactNullableBytes()
+                                                   : reader.readBytes();
+        if (flexible) skipTags(reader, "sync group assignment");
         assignments.emplace_back(std::move(member), std::move(assignment));
     }
-    if (version >= 1) writer.writeInt32(0);
+    if (flexible) skipTags(reader, "sync group request");
+    if (version >= 1) writer.writeInt32(0);  // throttle_time_ms
+    const std::vector<uint8_t> empty;
     try {
-        broker.syncGroup(group, memberID, generation, std::move(assignments), username,
-                         groupInstanceID);
-        const std::vector<uint8_t> result = broker.memberAssignment(group, memberID, generation);
+        // KafkaApis checks the mandatory protocol fields before authorizing, so
+        // a v5 request missing either one never reaches the coordinator.
+        if (!protocolPresent) {
+            throw BrokerError(Error::INCONSISTENT_GROUP_PROTOCOL,
+                              "protocol type and name are required from v5");
+        }
+        const SyncGroupResult result =
+            broker.syncGroup(group, memberID, generation, std::move(assignments), username,
+                             groupInstanceID, protocolType, protocolName);
         writer.writeInt16(Error::NONE);
-        writer.writeBytes(result);
+        if (version >= 5) {
+            if (result.protocolKnown) {
+                writer.writeCompactNullableString(&result.protocolType);
+                writer.writeCompactNullableString(&result.protocolName);
+            } else {
+                writer.writeCompactNullableString(nullptr);
+                writer.writeCompactNullableString(nullptr);
+            }
+        }
+        if (flexible) writer.writeCompactNullableBytes(&result.assignment);
+        else writer.writeBytes(result.assignment);
     } catch (const BrokerError& error) {
         writer.writeInt16(error.code);
-        writer.writeNullableBytes(nullptr);
+        if (version >= 5) {
+            writer.writeCompactNullableString(nullptr);
+            writer.writeCompactNullableString(nullptr);
+        }
+        // SyncGroupRequest.getErrorResponse keeps the default assignment, i.e.
+        // a present-but-empty byte array rather than null.
+        if (flexible) writer.writeCompactNullableBytes(&empty);
+        else writer.writeBytes(empty);
     }
+    if (flexible) writer.writeUnsignedVarint(0);  // response tags
 }
 
 void handleDescribeGroups(Writer& writer, Broker& broker, Reader& reader, int16_t version,
@@ -3180,6 +3236,24 @@ void writeUnsupported(Writer& writer, const RequestHeader& header) {
         // HeartbeatResponse: throttle (v1+), then the error code.
         if (header.apiVersion >= 1) writer.writeInt32(0);
         writer.writeInt16(Error::UNSUPPORTED_VERSION);
+        if (header.apiVersion >= 4) writer.writeUnsignedVarint(0);
+        break;
+    case SYNC_GROUP:
+        // SyncGroupResponse: throttle (v1+), error, the v5 protocol echo (null
+        // on an error), then the assignment bytes.
+        if (header.apiVersion >= 1) writer.writeInt32(0);
+        writer.writeInt16(Error::UNSUPPORTED_VERSION);
+        if (header.apiVersion >= 5) {
+            writer.writeCompactNullableString(nullptr);
+            writer.writeCompactNullableString(nullptr);
+        }
+        {
+            // getErrorResponse leaves Assignment at its default: present but
+            // zero length, not null.
+            const std::vector<uint8_t> empty;
+            if (header.apiVersion >= 4) writer.writeCompactNullableBytes(&empty);
+            else writer.writeBytes(empty);
+        }
         if (header.apiVersion >= 4) writer.writeUnsignedVarint(0);
         break;
     case LEAVE_GROUP:

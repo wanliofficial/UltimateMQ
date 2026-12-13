@@ -1644,6 +1644,23 @@ void Broker::expireGroupsLocked() {
     }
 }
 
+int16_t Broker::validateCurrentMemberLocked(const Group& state, const std::string& memberID,
+                                           const std::string& groupInstanceId) const {
+    if (!groupInstanceId.empty()) {
+        std::string mapped;
+        for (const auto& entry : state.members) {
+            if (entry.second.groupInstanceId == groupInstanceId) {
+                mapped = entry.first;
+                break;
+            }
+        }
+        if (mapped.empty()) return Error::UNKNOWN_MEMBER_ID;
+        if (mapped != memberID) return Error::FENCED_INSTANCE_ID;
+        return Error::NONE;
+    }
+    return state.members.count(memberID) != 0 ? Error::NONE : Error::UNKNOWN_MEMBER_ID;
+}
+
 void Broker::heartbeatGroup(const std::string& group, const std::string& memberID,
                             int32_t generation, const std::string& username,
                             const std::string& groupInstanceId) {
@@ -1653,28 +1670,19 @@ void Broker::heartbeatGroup(const std::string& group, const std::string& memberI
     auto found = groups.find(group);
     if (found == groups.end()) throw BrokerError(Error::UNKNOWN_MEMBER_ID, "unknown group");
     Group& state = found->second;
-    auto member = state.members.find(memberID);
-    if (member == state.members.end()) {
-        // KIP-345: an unknown member id whose instance id still maps to a live
-        // member means a stale static incarnation was replaced - fence it so it
-        // stops instead of rejoining forever.
-        if (!groupInstanceId.empty()) {
-            for (const auto& entry : state.members) {
-                if (entry.second.groupInstanceId == groupInstanceId) {
-                    throw BrokerError(Error::FENCED_INSTANCE_ID, "instance id is fenced");
-                }
-            }
-        }
-        throw BrokerError(Error::UNKNOWN_MEMBER_ID, "unknown member");
+    // KIP-345: the instance id is what identifies a static incarnation, so an
+    // unknown one is an unknown member and a live one that belongs to another
+    // member id fences this caller.
+    const int16_t memberError = validateCurrentMemberLocked(state, memberID, groupInstanceId);
+    if (memberError == Error::FENCED_INSTANCE_ID) {
+        throw BrokerError(memberError, "instance id is fenced");
     }
-    if (!groupInstanceId.empty() && member->second.groupInstanceId != groupInstanceId) {
-        throw BrokerError(Error::FENCED_INSTANCE_ID, "instance id is fenced");
-    }
+    if (memberError != Error::NONE) throw BrokerError(memberError, "unknown member");
     if (generation != state.generation) throw BrokerError(Error::ILLEGAL_GENERATION, "illegal generation");
     if (state.state == Group::State::PREPARING_REBALANCE) {
         throw BrokerError(Error::REBALANCE_IN_PROGRESS, "group is rebalancing");
     }
-    member->second.lastHeartbeat = std::chrono::steady_clock::now();
+    state.members.at(memberID).lastHeartbeat = std::chrono::steady_clock::now();
 }
 
 void Broker::leaveGroup(const std::string& group, const std::string& memberID,
@@ -1786,47 +1794,79 @@ void Broker::expireTransactionsLocked() {
     }
 }
 
-void Broker::syncGroup(
+SyncGroupResult Broker::syncGroup(
     const std::string& group, const std::string& memberID, int32_t generation,
     std::vector<std::pair<std::string, std::vector<uint8_t>>> groupAssignments,
-    const std::string& username, const std::string& groupInstanceId) {
+    const std::string& username, const std::string& groupInstanceId,
+    const std::string& protocolType, const std::string& protocolName) {
+    // KafkaApis authorizes SyncGroup as READ on the group, which is what the
+    // GROUP_WRITE alias maps to in the ACL store.
     checkGroupPermission(group, username, MQTT::Auth::KafkaOperation::GROUP_WRITE);
     std::unique_lock<std::mutex> lock(mutex);
+    expireGroupsLocked();
     auto found = groups.find(group);
     if (found == groups.end()) throw BrokerError(Error::UNKNOWN_MEMBER_ID, "unknown group");
     Group& state = found->second;
-    auto member = state.members.find(memberID);
-    if (member == state.members.end()) throw BrokerError(Error::UNKNOWN_MEMBER_ID, "unknown member");
-    // KIP-345: a static member's (member id, instance id) pair must still agree;
-    // a stale incarnation that lost the instance id is fenced.
-    if (!groupInstanceId.empty() && member->second.groupInstanceId != groupInstanceId) {
-        throw BrokerError(Error::FENCED_INSTANCE_ID, "instance id is fenced");
+    // GroupCoordinator.validateSyncGroup orders the checks exactly like this:
+    // membership first, then the generation, then the KIP-559 protocol echo.
+    const int16_t memberError = validateCurrentMemberLocked(state, memberID, groupInstanceId);
+    if (memberError == Error::FENCED_INSTANCE_ID) {
+        throw BrokerError(memberError, "instance id is fenced");
     }
+    if (memberError != Error::NONE) throw BrokerError(memberError, "unknown member");
     if (generation != state.generation) throw BrokerError(Error::ILLEGAL_GENERATION, "illegal generation");
+    if (!protocolType.empty() && protocolType != state.protocolType) {
+        throw BrokerError(Error::INCONSISTENT_GROUP_PROTOCOL, "protocol type does not match the group");
+    }
+    if (!protocolName.empty() && protocolName != state.protocol) {
+        throw BrokerError(Error::INCONSISTENT_GROUP_PROTOCOL, "protocol name does not match the group");
+    }
     if (state.state == Group::State::PREPARING_REBALANCE) {
         throw BrokerError(Error::REBALANCE_IN_PROGRESS, "group is rebalancing");
     }
-    if (memberID == state.leader) {
-        std::map<std::string, std::vector<uint8_t>> byMember;
-        for (auto& entry : groupAssignments) {
-            validateMemberAssignment(entry.second);
-            if (state.members.count(entry.first) == 0 ||
-                !byMember.emplace(entry.first, entry.second).second) {
-                throw BrokerError(Error::INCONSISTENT_GROUP_PROTOCOL,
-                                  "invalid member assignment list");
+    SyncGroupResult result;
+    result.protocolType = state.protocolType;
+    result.protocolName = state.protocol;
+    result.protocolKnown = true;
+    if (state.state == Group::State::STABLE) {
+        // Apache's Stable branch: a re-sync only hands the stored assignment
+        // back. The body of the request is ignored, so a leader that resends
+        // an assignment cannot rewrite a completed generation.
+        if (state.assignments) {
+            for (const auto& assignment : *state.assignments) {
+                if (assignment.first == memberID) result.assignment = assignment.second;
             }
         }
-        if (byMember.size() != state.members.size()) {
-            throw BrokerError(Error::INCONSISTENT_GROUP_PROTOCOL,
-                              "missing member assignment");
+        if (result.assignment.empty()) result.assignment = emptyAssignment();
+        return result;
+    }
+    if (memberID == state.leader) {
+        // Apache builds a Map from the request (last id wins) and then fills
+        // every member the leader forgot with an empty assignment, warning
+        // instead of failing the group. The stored bytes stay an opaque blob;
+        // only a payload this broker could never hand back (a malformed
+        // consumer assignment) is rejected.
+        std::map<std::string, std::vector<uint8_t>> byMember;
+        for (auto& entry : groupAssignments) {
+            if (state.members.count(entry.first) == 0) continue;
+            validateMemberAssignment(entry.second);
+            byMember[entry.first] = std::move(entry.second);
         }
-        state.assignments = std::move(groupAssignments);
+        for (const auto& member : state.members) {
+            if (byMember.emplace(member.first, emptyAssignment()).second) {
+                MQTT::logWarn("setting an empty assignment for member %s of group %s in generation %d",
+                              member.first.c_str(), group.c_str(), state.generation);
+            }
+        }
+        state.assignments.emplace();
+        state.assignments->assign(byMember.begin(), byMember.end());
         state.state = Group::State::STABLE;
         groupChanged.notify_all();
-        return;
+        result.assignment = byMember.at(memberID);
+        return result;
     }
     const auto deadline = std::chrono::steady_clock::now() +
-                          std::chrono::milliseconds(member->second.sessionTimeout);
+                          std::chrono::milliseconds(state.members.at(memberID).sessionTimeout);
     while (!state.assignments && std::chrono::steady_clock::now() < deadline) {
         groupChanged.wait_for(lock, std::chrono::milliseconds(100));
         expireGroupsLocked();
@@ -1837,6 +1877,11 @@ void Broker::syncGroup(
     }
     if (!state.assignments) throw BrokerError(Error::REBALANCE_IN_PROGRESS, "leader did not sync");
     state.state = Group::State::STABLE;
+    for (const auto& assignment : *state.assignments) {
+        if (assignment.first == memberID) result.assignment = assignment.second;
+    }
+    if (result.assignment.empty()) result.assignment = emptyAssignment();
+    return result;
 }
 
 std::vector<uint8_t> Broker::memberAssignment(const std::string& group,
