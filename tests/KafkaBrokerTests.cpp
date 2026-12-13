@@ -55,6 +55,27 @@ TEST(KafkaBrokerTest, ProducesAndFetchesOrderedRecords) {
     EXPECT_EQ(fetched.highWatermark, 2);
     EXPECT_EQ(broker.listOffsets("events", 0, -1, {}).offset, 2);
     EXPECT_EQ(broker.listOffsets("events", 0, -2, {}).offset, 0);
+    // KIP-734 (-3) is the record with the largest timestamp, and KIP-405 (-4)
+    // the local log start offset; without tiered storage -4 equals earliest.
+    const OffsetResult maxTimestamp = broker.listOffsets("events", 0, -3, {});
+    EXPECT_EQ(maxTimestamp.error, Error::NONE);
+    EXPECT_EQ(maxTimestamp.offset, 1);
+    EXPECT_EQ(maxTimestamp.timestamp, 1001);
+    const OffsetResult localStart = broker.listOffsets("events", 0, -4, {});
+    EXPECT_EQ(localStart.error, Error::NONE);
+    EXPECT_EQ(localStart.offset, 0);
+    EXPECT_EQ(localStart.timestamp, -1);
+    // Timestamp lookups that match nothing report the unknown pair, not an
+    // error: offsets_for_times relies on -1/-1.
+    const OffsetResult future = broker.listOffsets("events", 0, 5000, {});
+    EXPECT_EQ(future.error, Error::NONE);
+    EXPECT_EQ(future.offset, -1);
+    EXPECT_EQ(future.timestamp, -1);
+    EXPECT_EQ(broker.listOffsets("events", 0, -1, {}).error, Error::NONE);
+    // KIP-320: ListOffsets v4+ fences the caller's leader epoch like fetch.
+    EXPECT_EQ(broker.listOffsets("events", 0, -2, {}, false, 1).error,
+              Error::UNKNOWN_LEADER_EPOCH);
+    EXPECT_EQ(broker.listOffsets("events", 0, -2, {}, false, 0).error, Error::NONE);
     EXPECT_EQ(broker.fetch("events", 0, 3, 1024, {}).error, Error::OFFSET_OUT_OF_RANGE);
 
     // KIP-320 (Fetch v9+): a caller whose current leader epoch is ahead of ours

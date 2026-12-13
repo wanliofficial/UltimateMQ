@@ -85,7 +85,7 @@ void skipTags(Reader& reader, const char* location) {
 const std::vector<APIRange>& apiRanges() {
     static const std::vector<APIRange> ranges = {
         {PRODUCE, 0, 11},         {FETCH, 0, 13},
-        {METADATA, 0, 12},        {LIST_OFFSETS, 0, 4},
+        {METADATA, 0, 12},        {LIST_OFFSETS, 0, 8},
         {OFFSET_FOR_LEADER_EPOCH, 0, 3},
         {OFFSET_COMMIT, 0, 7},    {OFFSET_FETCH, 0, 5},
         {FIND_COORDINATOR, 0, 1}, {JOIN_GROUP, 0, 5},
@@ -160,6 +160,9 @@ bool isFlexible(int16_t apiKey, int16_t apiVersion) {
     case FETCH:
         // KIP-482: Fetch became flexible in v12.
         return apiVersion >= 12;
+    case LIST_OFFSETS:
+        // KIP-482: ListOffsets became flexible in v6.
+        return apiVersion >= 6;
     default:
         return false;
     }
@@ -733,35 +736,59 @@ void handleFetch(Writer& writer, Broker& broker, Reader& reader,
 
 void handleListOffsets(Writer& writer, Broker& broker, Reader& reader,
                        int16_t version, const std::string& username) {
-    (void)reader.readInt32();
+    // KIP-482: ListOffsets became flexible in v6. v7 (KIP-734) adds the
+    // MAX_TIMESTAMP sentinel (-3) and v8 (KIP-405) EARLIEST_LOCAL_TIMESTAMP
+    // (-4). Both are ordinary timestamp values on the wire, so the handler
+    // only has to pass them through to the broker.
+    const bool flexible = version >= 6;
+    (void)reader.readInt32();                                   // replica_id
     const bool readCommitted = version >= 2 && reader.readInt8() == 1;
-    const int32_t topicCount = reader.readArrayLength();
     struct TopicOffsets {
         std::string topic;
         std::vector<std::pair<int32_t, OffsetResult>> partitions;
     };
     std::vector<TopicOffsets> topics;
+    std::vector<std::pair<std::string, int32_t>> seen;
+    const int32_t topicCount = flexible ? reader.readCompactArrayLength() : reader.readArrayLength();
     for (int32_t topicIndex = 0; topicIndex < topicCount; ++topicIndex) {
         TopicOffsets topic;
-        topic.topic = reader.readString();
-        const int32_t partitionCount = reader.readArrayLength();
+        topic.topic = flexible ? reader.readCompactString() : reader.readString();
+        const int32_t partitionCount =
+            flexible ? reader.readCompactArrayLength() : reader.readArrayLength();
         for (int32_t partitionIndex = 0; partitionIndex < partitionCount; ++partitionIndex) {
             const int32_t partition = reader.readInt32();
             // v4 adds the caller's view of the leader epoch for fencing.
-            if (version >= 4) (void)reader.readInt32();
+            const int32_t currentLeaderEpoch = version >= 4 ? reader.readInt32() : -1;
             const int64_t timestamp = reader.readInt64();
-            if (version == 0) (void)reader.readInt32();
-            topic.partitions.push_back({partition, broker.listOffsets(topic.topic, partition,
-                                                                      timestamp, username,
-                                                                      readCommitted)});
+            if (version == 0) (void)reader.readInt32();         // max_num_offsets
+            if (flexible) skipTags(reader, "list offsets partition");
+            // Apache answers INVALID_REQUEST for a partition listed twice in one
+            // request rather than returning two contradictory answers.
+            const std::pair<std::string, int32_t> key{topic.topic, partition};
+            if (std::find(seen.begin(), seen.end(), key) != seen.end()) {
+                OffsetResult rejected;
+                rejected.error = Error::INVALID_REQUEST;
+                topic.partitions.push_back({partition, rejected});
+            } else {
+                seen.push_back(key);
+                topic.partitions.push_back({partition,
+                                            broker.listOffsets(topic.topic, partition, timestamp,
+                                                               username, readCommitted,
+                                                               currentLeaderEpoch)});
+            }
         }
+        if (flexible) skipTags(reader, "list offsets topic");
         topics.push_back(std::move(topic));
     }
-    if (version >= 2) writer.writeInt32(0);
-    writer.writeArrayLength(topics.size());
+    if (flexible) skipTags(reader, "list offsets request");
+    if (version >= 2) writer.writeInt32(0);                     // throttle_time_ms
+    if (flexible) writer.writeCompactArrayLength(topics.size());
+    else writer.writeArrayLength(topics.size());
     for (const TopicOffsets& topic : topics) {
-        writer.writeString(topic.topic);
-        writer.writeArrayLength(topic.partitions.size());
+        if (flexible) writer.writeCompactString(topic.topic);
+        else writer.writeString(topic.topic);
+        if (flexible) writer.writeCompactArrayLength(topic.partitions.size());
+        else writer.writeArrayLength(topic.partitions.size());
         for (const auto& partition : topic.partitions) {
             writer.writeInt32(partition.first);
             writer.writeInt16(partition.second.error);
@@ -778,8 +805,11 @@ void handleListOffsets(Writer& writer, Broker& broker, Reader& reader,
                 writer.writeInt64(-1);
                 if (version >= 4) writer.writeInt32(-1);
             }
+            if (flexible) writer.writeUnsignedVarint(0);        // partition tags
         }
+        if (flexible) writer.writeUnsignedVarint(0);            // topic tags
     }
+    if (flexible) writer.writeUnsignedVarint(0);                // response tags
 }
 
 void handleOffsetForLeaderEpoch(Writer& writer, Broker& broker, Reader& reader,
@@ -2850,7 +2880,12 @@ void writeUnsupported(Writer& writer, const RequestHeader& header) {
         break;
     case LIST_OFFSETS:
         if (header.apiVersion >= 2) writer.writeInt32(0);
-        writer.writeArrayLength(0);
+        if (header.apiVersion >= 6) {
+            writer.writeCompactArrayLength(0);
+            writer.writeUnsignedVarint(0);
+        } else {
+            writer.writeArrayLength(0);
+        }
         break;
     case OFFSET_COMMIT:
         writer.writeArrayLength(0);

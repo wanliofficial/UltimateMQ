@@ -274,7 +274,7 @@ public:
                       bool readCommitted = false, int32_t currentLeaderEpoch = -1);
     OffsetResult listOffsets(const std::string& topic, int32_t partition,
                              int64_t timestamp, const std::string& username,
-                             bool readCommitted = false);
+                             bool readCommitted = false, int32_t currentLeaderEpoch = -1);
     //! KIP-320 offset validation: the end offset of \p leaderEpoch. A
     //! \p currentLeaderEpoch newer than ours is UNKNOWN_LEADER_EPOCH, older is
     //! FENCED_LEADER_EPOCH; -1 skips the fence (legacy clients).
