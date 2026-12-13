@@ -669,6 +669,50 @@ TEST(KafkaBrokerTest, SingleNodeElectionRequiresClusterAdministration) {
     std::remove(aclPath.c_str());
 }
 
+TEST(KafkaBrokerTest, DeleteRecordsNeedsTopicDelete) {
+    // DeleteRecords is authorized on DELETE of the topic, which neither READ nor
+    // WRITE implies, and it must never auto-create the topic it is pointed at.
+    const std::string missing = temporaryStatePath() + ".missing.db";
+    {
+        MQTT::Auth auth;
+        Broker broker(&auth, 1, missing);
+        EXPECT_EQ(broker.deleteRecords("ghost", 0, -1, "anyone").error,
+                  Error::UNKNOWN_TOPIC_OR_PARTITION);
+        // A second attempt must fail the same way: the first one did not leave an
+        // auto-created topic behind.
+        EXPECT_EQ(broker.deleteRecords("ghost", 0, -1, "anyone").error,
+                  Error::UNKNOWN_TOPIC_OR_PARTITION);
+        broker.createTopic("events", 1, 1, {}, {});
+        const OffsetResult allowed = broker.deleteRecords("events", 0, -1, "anyone");
+        EXPECT_EQ(allowed.error, Error::NONE);
+        EXPECT_EQ(allowed.offset, 0);
+    }
+    // A legacy read+write grant does not carry DELETE.
+    const std::string aclPath = temporaryStatePath() + ".acl";
+    {
+        std::ofstream acl(aclPath);
+        acl << "consumer,read,events\n"
+               "consumer,write,events\n";
+    }
+    {
+        MQTT::Auth auth;
+        ASSERT_TRUE(auth.loadAcl(aclPath));
+        Broker broker(&auth, 1, missing);
+        broker.createTopic("events", 1, 1, {}, "consumer");
+        EXPECT_EQ(broker.deleteRecords("events", 0, -1, "consumer").error,
+                  Error::TOPIC_AUTHORIZATION_FAILED);
+        // An explicit DELETE binding is what Apache checks.
+        MQTT::Auth::AclBinding remove;
+        remove.resourceType = MQTT::Auth::RESOURCE_TOPIC;
+        remove.resourceName = "events";
+        remove.principal = "User:*";
+        remove.operation = MQTT::Auth::ACL_DELETE;
+        ASSERT_TRUE(auth.createAcls({remove}));
+        EXPECT_EQ(broker.deleteRecords("events", 0, -1, "consumer").error, Error::NONE);
+    }
+    std::remove(aclPath.c_str());
+}
+
 TEST(KafkaBrokerTest, FindCoordinatorKeyTypesAndDenials) {
     // FindCoordinator v1+ carries a KeyType: 0 is a group, 1 a transactional id,
     // and both are gated on DESCRIBE of their resource. CoordinatorType.forId
