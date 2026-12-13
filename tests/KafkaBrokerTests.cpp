@@ -1017,7 +1017,12 @@ TEST(KafkaBrokerTest, OffsetDeletionAndDedicatedGroupACL) {
     assignment.writeNullableBytes(nullptr);
     broker.syncGroup("workers", joined.memberID, joined.generation,
                      {{joined.memberID, assignment.finish()}}, "consumer");
-    broker.commitOffset("workers", -1, "", "events", 0, 1, "consumer");
+    // A commit to a group that has live members must come from a member at the
+    // current generation (validateOffsetCommit); generation -1 is reserved for
+    // callers that store their own offsets.
+    EXPECT_THROW(broker.commitOffset("workers", -1, "", "events", 0, 1, "consumer"),
+                 BrokerError);
+    broker.commitOffset("workers", joined.generation, joined.memberID, "events", 0, 1, "consumer");
     EXPECT_EQ(broker.fetchOffsets("workers", {{"events", 0}}, "consumer").at({"events", 0}).offset, 1);
     EXPECT_EQ(broker.fetchOffsets("workers", {{"events", 0}}, "intruder").at({"events", 0}).error,
               Error::GROUP_AUTHORIZATION_FAILED);
@@ -1034,7 +1039,7 @@ TEST(KafkaBrokerTest, OffsetDeletionAndDedicatedGroupACL) {
     EXPECT_EQ(broker.describeGroups({"workers"}, "consumer").at(0).error, Error::NONE);
     EXPECT_EQ(broker.describeGroups({"workers"}, "intruder").at(0).error,
               Error::GROUP_AUTHORIZATION_FAILED);
-    broker.commitOffset("workers", -1, "", "events", 0, -1, "consumer");
+    broker.commitOffset("workers", joined.generation, joined.memberID, "events", 0, -1, "consumer");
     // A tombstoned (or never-committed) partition reports offset = -1 with
     // error NONE so the consumer applies its own auto.offset.reset policy;
     // substituting logStartOffset would present "earliest" as a real commit.
@@ -1151,6 +1156,64 @@ TEST(KafkaBrokerTest, DeletesGroupOffsets) {
               Error::NON_EMPTY_GROUP);
 }
 
+TEST(KafkaBrokerTest, OffsetCommitValidatesMembersAndGenerations) {
+    Broker broker;
+    broker.createTopic("events", 1, 1, {}, {});
+    const auto commitError = [&](const std::string& group, int32_t generation,
+                                 const std::string& member, const std::string& instance = {}) {
+        try {
+            broker.commitOffset(group, generation, member, "events", 0, 5, {}, -1, instance);
+        } catch (const BrokerError& error) {
+            return error.code;
+        }
+        return Error::NONE;
+    };
+
+    // GroupCoordinator.handleCommitOffsets: an unknown group is created only for
+    // an offset-only commit; a generation-tagged commit names a cohort the
+    // coordinator never handed a generation to.
+    EXPECT_EQ(commitError("fresh", 0, ""), Error::ILLEGAL_GENERATION);
+    EXPECT_EQ(commitError("fresh", -1, ""), Error::NONE);
+    EXPECT_EQ(broker.fetchOffsets("fresh", {{"events", 0}}, {}).at({"events", 0}).offset, 5);
+
+    // A group with a live member admits only that member's commit at the
+    // current generation; generation -1 is not a wildcard.
+    const JoinGroupResult joined = joinAs(broker, "live", "c");
+    ASSERT_EQ(joined.members.size(), 1U);
+    EXPECT_EQ(commitError("live", -1, ""), Error::UNKNOWN_MEMBER_ID);
+    EXPECT_EQ(commitError("live", -1, "ghost"), Error::UNKNOWN_MEMBER_ID);
+    EXPECT_EQ(commitError("live", -1, joined.memberID), Error::ILLEGAL_GENERATION);
+    EXPECT_EQ(commitError("live", joined.generation + 1, joined.memberID),
+              Error::ILLEGAL_GENERATION);
+    // A join leaves the group in CompletingRebalance, the one live state that
+    // refuses a validated commit (the member has the assignment but has not
+    // synced yet).
+    EXPECT_EQ(commitError("live", joined.generation, joined.memberID),
+              Error::REBALANCE_IN_PROGRESS);
+    broker.syncGroup("live", joined.memberID, joined.generation, groupAssignment({joined.memberID}));
+    EXPECT_EQ(commitError("live", joined.generation, joined.memberID), Error::NONE);
+
+    // Once the only member leaves, the group is empty again and an offset-only
+    // commit is allowed even when it echoes a member id.
+    broker.leaveGroup("live", joined.memberID);
+    EXPECT_EQ(commitError("live", -1, joined.memberID), Error::NONE);
+
+    // A member leaving a two-member group starts a rebalance without dropping
+    // the survivor: its commit at the new generation is still accepted, since
+    // only CompletingRebalance refuses one (Kafka's doCommitOffsets keeps
+    // PreparingRebalance open and treats the commit as a heartbeat).
+    const JoinGroupResult first = joinAs(broker, "leaving", "a");
+    const JoinGroupResult second = joinAs(broker, "leaving", "b");
+    ASSERT_EQ(second.generation, first.generation + 1);
+    broker.syncGroup("leaving", first.memberID, second.generation,
+                     groupAssignment({first.memberID, second.memberID}));
+    broker.syncGroup("leaving", second.memberID, second.generation, {});
+    ASSERT_EQ(broker.describeGroups({"leaving"}, {}).at(0).state, "Stable");
+    broker.leaveGroup("leaving", first.memberID);
+    ASSERT_EQ(broker.describeGroups({"leaving"}, {}).at(0).state, "PreparingRebalance");
+    EXPECT_EQ(commitError("leaving", second.generation + 1, second.memberID), Error::NONE);
+}
+
 TEST(KafkaBrokerTest, TopicAutoCreateKnob) {
     // Default: auto-create on, the historical behaviour of this broker and
     // Apache Kafka's classic auto.create.topics.enable default.
@@ -1178,7 +1241,7 @@ TEST(KafkaBrokerTest, TopicAutoCreateKnob) {
     EXPECT_EQ(explicitBroker.produce("managed", 0, records, 1, "").error, Error::NONE);
 }
 
-TEST(KafkaBrokerTest, EmptyOffsetFetchChecksTopicACL) {
+TEST(KafkaBrokerTest, OffsetFetchAuthorizesDescribeAndHidesDeniedTopics) {
     const std::string aclPath = temporaryStatePath() + ".offset-fetch-acl";
     {
         std::ofstream acl(aclPath);
@@ -1186,16 +1249,37 @@ TEST(KafkaBrokerTest, EmptyOffsetFetchChecksTopicACL) {
                "admin,write,events\n"
                "admin,group-read,workers\n"
                "admin,cluster-admin,cluster\n"
-               "consumer,group-read,workers\n";
+               // OffsetFetch gates the group on DESCRIBE, not READ.
+               "consumer,group-describe,workers\n";
     }
     MQTT::Auth auth;
     ASSERT_TRUE(auth.loadAcl(aclPath));
     Broker broker(&auth);
     broker.createTopic("events", 1, 1, {}, "admin");
     broker.commitOffset("workers", -1, "", "events", 0, 1, "admin");
-    const auto result = broker.fetchOffsets("workers", {}, "consumer");
+    // A null topics array must not leak offsets of a topic the caller cannot
+    // DESCRIBE: the topic disappears from the answer instead of being reported
+    // as an error (KafkaApis.fetchAllOffsetsForGroup).
+    EXPECT_TRUE(broker.fetchOffsets("workers", {}, "consumer").empty());
+    // Naming the topic still gets the per-partition error.
+    const auto result = broker.fetchOffsets("workers", {{"events", 0}}, "consumer");
     EXPECT_EQ(result.at({"events", 0}).error, Error::TOPIC_AUTHORIZATION_FAILED);
+    // Group READ alone is not enough to describe a group's offsets.
+    const std::string readOnlyAcl = temporaryStatePath() + ".offset-fetch-read-acl";
+    {
+        std::ofstream acl(readOnlyAcl);
+        acl << "consumer,group-read,workers\n"
+               "admin,cluster-admin,cluster\n";
+    }
+    MQTT::Auth readOnlyAuth;
+    ASSERT_TRUE(readOnlyAuth.loadAcl(readOnlyAcl));
+    Broker readOnlyBroker(&readOnlyAuth);
+    readOnlyBroker.createTopic("events", 1, 1, {}, "admin");
+    readOnlyBroker.commitOffset("workers", -1, "", "events", 0, 1, "consumer");
+    EXPECT_EQ(readOnlyBroker.groupFetchStatus("workers", "consumer"),
+              Error::GROUP_AUTHORIZATION_FAILED);
     std::remove(aclPath.c_str());
+    std::remove(readOnlyAcl.c_str());
 }
 
 TEST(KafkaBrokerTest, OffsetForLeaderEpochReportsLogEndAndFences) {

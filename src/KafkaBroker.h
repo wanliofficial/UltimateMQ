@@ -404,17 +404,24 @@ public:
         const std::vector<std::pair<std::string, std::vector<int32_t>>>& partitions,
         const std::string& username);
 
+    //! GroupCoordinator.handleCommitOffsets + validateOffsetCommit: commits are
+    //! keyed by group, checked against the group's current membership and
+    //! generation, and only CompletingRebalance refuses a validated commit.
     void commitOffset(const std::string& group, int32_t generation,
                       const std::string& memberID, const std::string& topic,
                       int32_t partition, int64_t offset, const std::string& username,
                       int32_t leaderEpoch = -1, const std::string& groupInstanceId = {});
+    //! KafkaApis.handleOffsetFetchRequest(FromCoordinator): an empty partition
+    //! list means "every offset of this group", and topics the caller may not
+    //! DESCRIBE are then dropped from the answer entirely. A named topic that
+    //! is not authorized comes back as TOPIC_AUTHORIZATION_FAILED instead.
     std::map<std::pair<std::string, int32_t>, OffsetResult>
     fetchOffsets(const std::string& group,
                  const std::vector<std::pair<std::string, int32_t>>& partitions,
                  const std::string& username) const;
     //! Group-level status for OffsetFetch v8+, which reports a bad group id or
     //! a denied DESCRIBE once per group instead of on every partition. Returns
-    //! Error::NONE when the group may be read.
+    //! Error::NONE when the group may be described.
     int16_t groupFetchStatus(const std::string& group, const std::string& username) const;
 
     std::string findCoordinator() const;
