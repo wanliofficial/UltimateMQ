@@ -698,6 +698,16 @@ TEST(KafkaBrokerTest, OffsetDeletionAndDedicatedGroupACL) {
     EXPECT_EQ(broker.fetchOffsets("workers", {{"events", 0}}, "consumer").at({"events", 0}).offset, 1);
     EXPECT_EQ(broker.fetchOffsets("workers", {{"events", 0}}, "intruder").at({"events", 0}).error,
               Error::GROUP_AUTHORIZATION_FAILED);
+    // OffsetFetch v8 reports group-level failures once per group; the helper
+    // behind it must agree with the per-partition path above.
+    EXPECT_EQ(broker.groupFetchStatus("workers", "consumer"), Error::NONE);
+    EXPECT_EQ(broker.groupFetchStatus("workers", "intruder"),
+              Error::GROUP_AUTHORIZATION_FAILED);
+    EXPECT_EQ(broker.groupFetchStatus("", "consumer"), Error::INVALID_GROUP_ID);
+    // A store with bindings denies by default, so an unrelated group is refused
+    // for a user who only has a grant on "workers".
+    EXPECT_EQ(broker.groupFetchStatus("never-seen", "consumer"),
+              Error::GROUP_AUTHORIZATION_FAILED);
     EXPECT_EQ(broker.describeGroups({"workers"}, "consumer").at(0).error, Error::NONE);
     EXPECT_EQ(broker.describeGroups({"workers"}, "intruder").at(0).error,
               Error::GROUP_AUTHORIZATION_FAILED);

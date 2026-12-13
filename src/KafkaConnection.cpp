@@ -87,7 +87,7 @@ const std::vector<APIRange>& apiRanges() {
         {PRODUCE, 0, 11},         {FETCH, 0, 13},
         {METADATA, 0, 12},        {LIST_OFFSETS, 0, 8},
         {OFFSET_FOR_LEADER_EPOCH, 0, 3},
-        {OFFSET_COMMIT, 0, 7},    {OFFSET_FETCH, 0, 5},
+        {OFFSET_COMMIT, 0, 7},    {OFFSET_FETCH, 0, 8},
         {FIND_COORDINATOR, 0, 1}, {JOIN_GROUP, 0, 5},
         {HEARTBEAT, 0, 3},        {LEAVE_GROUP, 0, 3},
         {SYNC_GROUP, 0, 3},       {DESCRIBE_GROUPS, 0, 4},
@@ -162,6 +162,9 @@ bool isFlexible(int16_t apiKey, int16_t apiVersion) {
         return apiVersion >= 12;
     case LIST_OFFSETS:
         // KIP-482: ListOffsets became flexible in v6.
+        return apiVersion >= 6;
+    case OFFSET_FETCH:
+        // KIP-482: OffsetFetch became flexible in v6.
         return apiVersion >= 6;
     default:
         return false;
@@ -909,52 +912,136 @@ void handleOffsetCommit(Writer& writer, Broker& broker, Reader& reader,
 
 void handleOffsetFetch(Writer& writer, Broker& broker, Reader& reader,
                        int16_t version, const std::string& username) {
-    const std::string group = reader.readString();
-    std::vector<std::pair<std::string, int32_t>> requested;
-    if (version >= 1) {
-        const int32_t topicCount = reader.readNullableArrayLength();
-        if (topicCount >= 0) {
-            for (int32_t i = 0; i < topicCount; ++i) {
-                const std::string topic = reader.readString();
-                const int32_t partitions = reader.readArrayLength();
-                for (int32_t j = 0; j < partitions; ++j) {
-                    requested.push_back({topic, reader.readInt32()});
-                }
-            }
-        }
-    } else {
-        const int32_t topicCount = reader.readArrayLength();
+    // KIP-482: OffsetFetch became flexible in v6. v7 adds RequireStable, and v8
+    // replaces the single GroupId/Topics pair with a Groups array - which also
+    // moves the error code from the top level into each group.
+    const bool flexible = version >= 6;
+    using RequestedPartitions = std::vector<std::pair<std::string, int32_t>>;
+    struct GroupRequest {
+        std::string group;
+        // A null topics array means "every topic this group has committed".
+        std::optional<RequestedPartitions> requested;
+    };
+    // v2 made the topics array nullable; before that an absent array was
+    // encoded as an empty one.
+    auto readTopics = [&]() -> std::optional<RequestedPartitions> {
+        const int32_t topicCount = flexible ? reader.readCompactNullableArrayLength()
+                                   : version >= 2 ? reader.readNullableArrayLength()
+                                                  : reader.readArrayLength();
+        if (topicCount < 0) return std::nullopt;
+        RequestedPartitions requested;
         for (int32_t i = 0; i < topicCount; ++i) {
-            const std::string topic = reader.readString();
-            const int32_t partitions = reader.readArrayLength();
+            const std::string topic = flexible ? reader.readCompactString() : reader.readString();
+            const int32_t partitions =
+                flexible ? reader.readCompactArrayLength() : reader.readArrayLength();
             for (int32_t j = 0; j < partitions; ++j) {
                 requested.push_back({topic, reader.readInt32()});
             }
+            if (flexible) skipTags(reader, "offset fetch topic");
         }
+        return requested;
+    };
+    std::vector<GroupRequest> groups;
+    if (version >= 8) {
+        const int32_t groupCount = reader.readCompactArrayLength();
+        for (int32_t i = 0; i < groupCount; ++i) {
+            GroupRequest group;
+            group.group = reader.readCompactString();
+            group.requested = readTopics();
+            if (flexible) skipTags(reader, "offset fetch group");
+            groups.push_back(std::move(group));
+        }
+    } else {
+        GroupRequest group;
+        group.group = flexible ? reader.readCompactString() : reader.readString();
+        group.requested = readTopics();
+        groups.push_back(std::move(group));
     }
-    const auto offsets = broker.fetchOffsets(group, requested, username);
-    std::map<std::string, std::vector<std::pair<int32_t, OffsetResult>>> topics;
-    for (const auto& entry : offsets) topics[entry.first.first].push_back({entry.first.second, entry.second});
+    // KIP-1022 (v7+): hold back offsets from offsets that are not stable yet.
+    // Every offset this broker stores is already final (transactional offsets
+    // are applied when the transaction commits), so there is nothing to hold
+    // back and the flag is parsed for framing only.
+    if (version >= 7) (void)reader.readInt8();                  // require_stable
+    if (flexible) skipTags(reader, "offset fetch request");
+    struct GroupResult {
+        std::string group;
+        std::map<std::string, std::vector<std::pair<int32_t, OffsetResult>>> topics;
+        int16_t error = Error::NONE;
+    };
+    std::vector<GroupResult> results;
+    results.reserve(groups.size());
+    for (const GroupRequest& group : groups) {
+        GroupResult result;
+        result.group = group.group;
+        // v8 reports group-level failures (bad id, denied DESCRIBE) once per
+        // group with no topics at all; earlier versions push them down onto the
+        // partitions they were asked about.
+        const int16_t status = version >= 8 ? broker.groupFetchStatus(group.group, username)
+                                            : Error::NONE;
+        result.error = status;
+        if (status == Error::NONE) {
+            const auto offsets = broker.fetchOffsets(group.group, group.requested.value_or(
+                                                                      RequestedPartitions{}),
+                                                     username);
+            for (const auto& entry : offsets) {
+                result.topics[entry.first.first].push_back({entry.first.second, entry.second});
+            }
+        }
+        results.push_back(std::move(result));
+    }
     // v3 (KIP-437) adds throttle time; v2 adds a top-level error for group- and
     // coordinator-level failures, emitted after the topics array.
     if (version >= 3) writer.writeInt32(0);
-    if (version >= 1 && topics.empty() && version < 2) writer.writeInt32(-1);
-    else writer.writeArrayLength(topics.size());
-    for (const auto& topic : topics) {
-        writer.writeString(topic.first);
-        writer.writeArrayLength(topic.second.size());
+    if (version >= 8) {
+        writer.writeCompactArrayLength(results.size());
+        for (const GroupResult& group : results) {
+            writer.writeCompactString(group.group);
+            writer.writeCompactArrayLength(group.topics.size());
+            for (const auto& topic : group.topics) {
+                writer.writeCompactString(topic.first);
+                writer.writeCompactArrayLength(topic.second.size());
+                for (const auto& partition : topic.second) {
+                    writer.writeInt32(partition.first);
+                    writer.writeInt64(partition.second.offset);
+                    // v5 (KIP-320) returns the epoch the offset belongs to.
+                    writer.writeInt32(partition.second.leaderEpoch);
+                    writer.writeCompactNullableString(nullptr);
+                    writer.writeInt16(partition.second.error);
+                    writer.writeUnsignedVarint(0);              // partition tags
+                }
+                writer.writeUnsignedVarint(0);                  // topic tags
+            }
+            writer.writeInt16(group.error);
+            writer.writeUnsignedVarint(0);                      // group tags
+        }
+        writer.writeUnsignedVarint(0);                          // response tags
+        return;
+    }
+    const GroupResult& group = results.front();
+    if (version >= 1 && group.topics.empty() && version < 2) writer.writeInt32(-1);
+    else if (flexible) writer.writeCompactArrayLength(group.topics.size());
+    else writer.writeArrayLength(group.topics.size());
+    for (const auto& topic : group.topics) {
+        if (flexible) writer.writeCompactString(topic.first);
+        else writer.writeString(topic.first);
+        if (flexible) writer.writeCompactArrayLength(topic.second.size());
+        else writer.writeArrayLength(topic.second.size());
         for (const auto& partition : topic.second) {
             writer.writeInt32(partition.first);
             writer.writeInt64(partition.second.offset);
             // v5 (KIP-320) returns the epoch the committed offset belongs to.
             if (version >= 5) writer.writeInt32(partition.second.leaderEpoch);
-            writer.writeNullableString(nullptr);
+            if (flexible) writer.writeCompactNullableString(nullptr);
+            else writer.writeNullableString(nullptr);
             writer.writeInt16(partition.second.error);
+            if (flexible) writer.writeUnsignedVarint(0);        // partition tags
         }
+        if (flexible) writer.writeUnsignedVarint(0);            // topic tags
     }
     // An empty group id is the only request-level failure this broker reports
     // at the top level; per-partition errors carry everything else.
-    if (version >= 2) writer.writeInt16(group.empty() ? Error::INVALID_GROUP_ID : Error::NONE);
+    if (version >= 2) writer.writeInt16(group.group.empty() ? Error::INVALID_GROUP_ID : Error::NONE);
+    if (flexible) writer.writeUnsignedVarint(0);                // response tags
 }
 
 void handleFindCoordinator(Writer& writer, Broker& broker, Reader& reader, int16_t version) {
@@ -2891,8 +2978,19 @@ void writeUnsupported(Writer& writer, const RequestHeader& header) {
         writer.writeArrayLength(0);
         break;
     case OFFSET_FETCH:
-        if (header.apiVersion >= 1) writer.writeInt32(0);
-        writer.writeArrayLength(0);
+        if (header.apiVersion >= 3) writer.writeInt32(0);
+        if (header.apiVersion >= 8) {
+            writer.writeCompactArrayLength(0);
+            writer.writeUnsignedVarint(0);
+        } else if (header.apiVersion >= 6) {
+            writer.writeCompactArrayLength(0);
+            // v2-v7 also carry a top-level error code after the topics array.
+            writer.writeInt16(Error::NONE);
+            writer.writeUnsignedVarint(0);
+        } else {
+            writer.writeArrayLength(0);
+            if (header.apiVersion >= 2) writer.writeInt16(Error::NONE);
+        }
         break;
     case CREATE_TOPICS:
         if (header.apiVersion >= 2) writer.writeInt32(0);
