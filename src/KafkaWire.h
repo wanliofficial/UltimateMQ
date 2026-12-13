@@ -42,6 +42,9 @@ public:
     bool readCompactNullableString(std::string& value);
     std::vector<uint8_t> readBytes();
     std::vector<uint8_t> readNullableBytes();
+    //! KIP-482 COMPACT_RECORDS / COMPACT_BYTES: unsigned-varint length + 1,
+    //! with 0 meaning null.
+    std::vector<uint8_t> readCompactNullableBytes();
     std::vector<uint8_t> readRaw(size_t length);
     std::vector<std::string> readStringArray();
     std::vector<std::string> readNullableStringArray();
@@ -76,6 +79,7 @@ public:
     void writeNullableString(const std::string* value);
     void writeBytes(const std::vector<uint8_t>& value);
     void writeNullableBytes(const std::vector<uint8_t>* value);
+    void writeCompactNullableBytes(const std::vector<uint8_t>* value);
     void writeRaw(const uint8_t* data, size_t length);
     void writeRaw(const std::vector<uint8_t>& value);
     void writeArrayLength(size_t length);

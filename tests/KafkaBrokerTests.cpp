@@ -496,6 +496,28 @@ TEST(KafkaBrokerTest, TransactionCompletionRequiresTransactionalIDAuthorization)
     std::remove(aclPath.c_str());
 }
 
+TEST(KafkaBrokerTest, ProduceToPartitionOutsideTransactionIsAbortable) {
+    // KIP-890 part 1: an ongoing transaction that never added the partition is
+    // a *different* failure from an inactive transaction; Produce v11 reports
+    // TRANSACTION_ABORTABLE for the former and INVALID_TXN_STATE for the latter.
+    Broker broker;
+    broker.createTopic("events", 2, 1, {}, {});
+    const auto producer = broker.initProducerID("txn", 30000, "client");
+    ASSERT_EQ(producer.error, Error::NONE);
+    ASSERT_EQ(broker.addPartitionsToTxn("txn", producer.producerID, producer.producerEpoch,
+                                        {{"events", {0}}}, {}).at({"events", 0}), Error::NONE);
+    std::vector<ProducedRecord> records;
+    records.push_back({std::nullopt, std::vector<uint8_t>{'v'}, 0, {},
+                       producer.producerID, producer.producerEpoch, 0});
+    const ProduceResult outside = broker.produce("events", 1, records, 1, {}, "txn");
+    EXPECT_EQ(outside.error, Error::TRANSACTION_ABORTABLE);
+    EXPECT_EQ(broker.produce("events", 0, records, 1, {}, "txn").error, Error::NONE);
+    broker.endTxn("txn", producer.producerID, producer.producerEpoch, true, {});
+    // The transaction is over, so the same partition is now merely inactive.
+    const ProduceResult inactive = broker.produce("events", 1, records, 1, {}, "txn");
+    EXPECT_EQ(inactive.error, Error::INVALID_TXN_STATE);
+}
+
 TEST(KafkaBrokerTest, TransactionTimeoutAbortsAndReleasesLSO) {
     Broker broker;
     broker.createTopic("events", 1, 1, {}, {});

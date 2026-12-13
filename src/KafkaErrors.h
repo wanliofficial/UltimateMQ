@@ -76,6 +76,10 @@ constexpr int16_t INVALID_TIMESTAMP_RECORD = 89;
 constexpr int16_t TRANSACTIONAL_ID_AUTHORIZATION_FAILED = 53;
 //! KIP-516: a Metadata v12 lookup by topic id found no topic with that id.
 constexpr int16_t UNKNOWN_TOPIC_ID = 100;
+//! KIP-890 part 1: the partition was never added to the producer's ongoing
+//! transaction. Produce v11 surfaces this code directly; older versions fold it
+//! into INVALID_TXN_STATE so pre-3.8 clients keep their retry behaviour.
+constexpr int16_t TRANSACTION_ABORTABLE = 120;
 } // namespace Error
 
 } // namespace Kafka

@@ -140,6 +140,12 @@ std::vector<uint8_t> Reader::readNullableBytes() {
     return readRaw(static_cast<size_t>(length));
 }
 
+std::vector<uint8_t> Reader::readCompactNullableBytes() {
+    const uint32_t length = readUnsignedVarint();
+    if (length == 0) return {};
+    return readRaw(length - 1);
+}
+
 std::vector<uint8_t> Reader::readRaw(size_t length) {
     require(length);
     std::vector<uint8_t> result(data + offset, data + offset + length);
@@ -289,6 +295,15 @@ void Writer::writeNullableBytes(const std::vector<uint8_t>* value) {
         return;
     }
     writeBytes(*value);
+}
+
+void Writer::writeCompactNullableBytes(const std::vector<uint8_t>* value) {
+    if (!value) {
+        writeUnsignedVarint(0);
+        return;
+    }
+    writeUnsignedVarint(static_cast<uint32_t>(value->size() + 1));
+    writeRaw(*value);
 }
 
 void Writer::writeRaw(const uint8_t* data, size_t length) {
