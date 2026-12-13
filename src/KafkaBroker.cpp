@@ -2457,6 +2457,7 @@ EpochEndOffset Broker::lastOffsetForLeaderEpoch(const std::string& topicName, in
 std::vector<TransactionSummary> Broker::listTransactions(
     const std::vector<std::string>& stateFilters,
     const std::vector<int64_t>& producerIDFilters,
+    int64_t durationFilterMs,
     std::vector<std::string>& unknownStateFilters,
     const std::string& username) const {
     std::lock_guard<std::mutex> lock(mutex);
@@ -2464,7 +2465,8 @@ std::vector<TransactionSummary> Broker::listTransactions(
     for (const std::string& filter : stateFilters) {
         if (!isKnownTransactionState(filter)) unknownStateFilters.push_back(filter);
     }
-    auto matches = [&](const TransactionSummary& summary) {
+    const int64_t now = nowMillis();
+    auto matches = [&](const TransactionSummary& summary, int64_t startedAt) {
         if (!stateFilters.empty() &&
             std::find(stateFilters.begin(), stateFilters.end(), summary.state) == stateFilters.end()) {
             return false;
@@ -2474,6 +2476,12 @@ std::vector<TransactionSummary> Broker::listTransactions(
                 producerIDFilters.end()) {
             return false;
         }
+        // Kafka's shouldInclude drops a transaction whose start is at most
+        // durationFilterMs in the past, i.e. it keeps only transactions that
+        // have been open for longer than the filter. An ongoing transaction in
+        // a completed state carries startedAt == 0, so `now - 0` is always
+        // larger and those entries stay regardless of the filter.
+        if (durationFilterMs >= 0 && (now - startedAt) <= durationFilterMs) return false;
         return true;
     };
     // producerStates is keyed by transactional id, so the output is sorted by
@@ -2489,7 +2497,11 @@ std::vector<TransactionSummary> Broker::listTransactions(
         summary.transactionalID = entry.first;
         summary.producerID = producer.producerID;
         summary.state = producer.stage == ProducerState::Stage::ONGOING ? "Ongoing" : "Empty";
-        if (matches(summary)) result.push_back(std::move(summary));
+        if (matches(summary, producer.stage == ProducerState::Stage::ONGOING
+                                 ? producer.transactionStartedAt
+                                 : 0)) {
+            result.push_back(std::move(summary));
+        }
     }
     return result;
 }
