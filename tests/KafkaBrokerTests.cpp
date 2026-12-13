@@ -1390,7 +1390,7 @@ TEST(KafkaBrokerTest, TransactionIntrospectionReportsOngoingAndEmpty) {
     EXPECT_TRUE(idle.topics.empty());
 
     std::vector<std::string> unknown;
-    auto summaries = broker.listTransactions({}, {}, unknown, {});
+    auto summaries = broker.listTransactions({}, {}, -1, unknown, {});
     ASSERT_EQ(summaries.size(), 1U);
     EXPECT_EQ(summaries[0].transactionalID, "orders-tx");
     EXPECT_EQ(summaries[0].state, "Empty");
@@ -1416,18 +1416,34 @@ TEST(KafkaBrokerTest, TransactionIntrospectionReportsOngoingAndEmpty) {
     ASSERT_EQ(ongoing.topics.size(), 1U);
     EXPECT_EQ(ongoing.topics.at("txn"), (std::vector<int32_t>{0, 1}));
 
-    summaries = broker.listTransactions({"Ongoing"}, {}, unknown, {});
+    summaries = broker.listTransactions({"Ongoing"}, {}, -1, unknown, {});
     ASSERT_EQ(summaries.size(), 1U);
     EXPECT_EQ(summaries[0].state, "Ongoing");
-    EXPECT_TRUE(broker.listTransactions({"Empty"}, {}, unknown, {}).empty());
-    EXPECT_TRUE(broker.listTransactions({}, {init.producerID + 1}, unknown, {}).empty());
-    EXPECT_EQ(broker.listTransactions({}, {init.producerID}, unknown, {}).size(), 1U);
+    EXPECT_TRUE(broker.listTransactions({"Empty"}, {}, -1, unknown, {}).empty());
+    EXPECT_TRUE(broker.listTransactions({}, {init.producerID + 1}, -1, unknown, {}).empty());
+    EXPECT_EQ(broker.listTransactions({}, {init.producerID}, -1, unknown, {}).size(), 1U);
 
-    summaries = broker.listTransactions({"Bogus", "PrepareCommit"}, {}, unknown, {});
+    summaries = broker.listTransactions({"Bogus", "PrepareCommit"}, {}, -1, unknown, {});
     ASSERT_EQ(unknown.size(), 1U);
     EXPECT_EQ(unknown[0], "Bogus");
     // PrepareCommit is a valid filter, so it simply matches nothing.
     EXPECT_TRUE(summaries.empty());
+
+    // KIP-994: a non-negative duration filter drops transactions that started
+    // that recently. The transaction above was opened milliseconds ago, so a
+    // one-hour filter hides it even though the state matches.
+    unknown.clear();
+    EXPECT_TRUE(broker.listTransactions({}, {}, 3600000, unknown, {}).empty());
+    EXPECT_TRUE(unknown.empty());
+
+    // Completing the transaction resets its start timestamp to 0, and Kafka
+    // filters on `now - start <= filter`, so the long-finished transaction is
+    // reported again under the same filter while `-1` keeps everything.
+    broker.endTxn("orders-tx", init.producerID, init.producerEpoch, true, {});
+    summaries = broker.listTransactions({}, {}, 3600000, unknown, {});
+    ASSERT_EQ(summaries.size(), 1U);
+    EXPECT_EQ(summaries[0].state, "Empty");
+    EXPECT_EQ(broker.listTransactions({}, {}, -1, unknown, {}).size(), 1U);
 }
 
 TEST(KafkaBrokerTest, DescribeTransactionRejectsUnknownIDs) {
@@ -1441,9 +1457,9 @@ TEST(KafkaBrokerTest, DescribeTransactionRejectsUnknownIDs) {
     EXPECT_EQ(missing.transactionalID, "never-seen");
 
     std::vector<std::string> unknown;
-    EXPECT_TRUE(broker.listTransactions({}, {}, unknown, {}).empty());
+    EXPECT_TRUE(broker.listTransactions({}, {}, -1, unknown, {}).empty());
     std::vector<std::string> stateFilters;
-    EXPECT_TRUE(broker.listTransactions({}, {idempotent.producerID}, unknown, {}).empty());
+    EXPECT_TRUE(broker.listTransactions({}, {idempotent.producerID}, -1, unknown, {}).empty());
 }
 
 TEST(KafkaBrokerTest, TransactionIntrospectionSurvivesRestart) {
@@ -1472,7 +1488,7 @@ TEST(KafkaBrokerTest, TransactionIntrospectionSurvivesRestart) {
         ASSERT_EQ(description.topics.size(), 1U);
         EXPECT_EQ(description.topics.at("txn"), (std::vector<int32_t>{0}));
         std::vector<std::string> unknown;
-        ASSERT_EQ(reader.listTransactions({}, {}, unknown, {}).size(), 1U);
+        ASSERT_EQ(reader.listTransactions({}, {}, -1, unknown, {}).size(), 1U);
     }
     std::filesystem::remove(path);
     std::filesystem::remove(path + ".offset");

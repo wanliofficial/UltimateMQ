@@ -87,12 +87,12 @@ const std::vector<APIRange>& apiRanges() {
     static const std::vector<APIRange> ranges = {
         {PRODUCE, 0, 11},         {FETCH, 0, 13},
         {METADATA, 0, 12},        {LIST_OFFSETS, 0, 8},
-        {OFFSET_FOR_LEADER_EPOCH, 0, 3},
+        {OFFSET_FOR_LEADER_EPOCH, 0, 4},
         {OFFSET_COMMIT, 0, 9},    {OFFSET_FETCH, 0, 9},
         {FIND_COORDINATOR, 0, 4}, {JOIN_GROUP, 0, 9},
         {HEARTBEAT, 0, 4},        {LEAVE_GROUP, 0, 5},
-        {SYNC_GROUP, 0, 5},       {DESCRIBE_GROUPS, 0, 4},
-        {LIST_GROUPS, 0, 4},
+        {SYNC_GROUP, 0, 5},       {DESCRIBE_GROUPS, 0, 5},
+        {LIST_GROUPS, 0, 5},
         {API_VERSIONS, 0, 3},     {CREATE_TOPICS, 0, 7},
         {DELETE_TOPICS, 0, 6},    {DELETE_RECORDS, 0, 2},
         {DESCRIBE_CONFIGS, 0, 4}, {ALTER_CONFIGS, 0, 2},
@@ -108,9 +108,9 @@ const std::vector<APIRange>& apiRanges() {
         {DESCRIBE_TOPIC_PARTITIONS, 0, 0},
         {DESCRIBE_ACLS, 1, 3}, {CREATE_ACLS, 1, 3}, {DELETE_ACLS, 1, 3},
         {DESCRIBE_PRODUCERS, 0, 0},
-        {ALTER_PARTITIONS, 0, 0}, {ELECT_LEADERS, 0, 1},
-        {DELETE_GROUPS, 0, 1}, {OFFSET_DELETE, 0, 0},
-        {DESCRIBE_TRANSACTIONS, 0, 0}, {LIST_TRANSACTIONS, 0, 0},
+        {ALTER_PARTITIONS, 0, 0}, {ELECT_LEADERS, 0, 2},
+        {DELETE_GROUPS, 0, 2}, {OFFSET_DELETE, 0, 0},
+        {DESCRIBE_TRANSACTIONS, 0, 0}, {LIST_TRANSACTIONS, 0, 1},
     };
     return ranges;
 }
@@ -191,6 +191,18 @@ bool isFlexible(int16_t apiKey, int16_t apiVersion) {
     case JOIN_GROUP:
         // KIP-482: JoinGroup became flexible in v6.
         return apiVersion >= 6;
+    case OFFSET_FOR_LEADER_EPOCH:
+        // KIP-482: OffsetForLeaderEpoch became flexible in v4.
+        return apiVersion >= 4;
+    case DESCRIBE_GROUPS:
+        // KIP-482: DescribeGroups became flexible in v5.
+        return apiVersion >= 5;
+    case DELETE_GROUPS:
+        // KIP-482: DeleteGroups became flexible in v2.
+        return apiVersion >= 2;
+    case ELECT_LEADERS:
+        // KIP-482: ElectLeaders became flexible in v2.
+        return apiVersion >= 2;
     default:
         return false;
     }
@@ -879,6 +891,9 @@ void handleListOffsets(Writer& writer, Broker& broker, Reader& reader,
 
 void handleOffsetForLeaderEpoch(Writer& writer, Broker& broker, Reader& reader,
                                 int16_t version, const std::string& username) {
+    // KIP-482: v4 is the first flexible version, so the whole frame switches to
+    // the compact encoding and every struct gains a tagged-fields section.
+    const bool flexible = version >= 4;
     // v3 adds replica_id; a consumer sends -1, a follower its broker id (this
     // broker is never a follower, so the value is only read to keep the frame
     // aligned).
@@ -888,33 +903,43 @@ void handleOffsetForLeaderEpoch(Writer& writer, Broker& broker, Reader& reader,
         std::vector<std::pair<int32_t, EpochEndOffset>> partitions;
     };
     std::vector<TopicEpochs> topics;
-    const int32_t topicCount = reader.readArrayLength();
+    const int32_t topicCount = flexible ? reader.readCompactArrayLength() : reader.readArrayLength();
     for (int32_t topicIndex = 0; topicIndex < topicCount; ++topicIndex) {
         TopicEpochs topic;
-        topic.topic = reader.readString();
-        const int32_t partitionCount = reader.readArrayLength();
+        topic.topic = flexible ? reader.readCompactString() : reader.readString();
+        const int32_t partitionCount =
+            flexible ? reader.readCompactArrayLength() : reader.readArrayLength();
         for (int32_t partitionIndex = 0; partitionIndex < partitionCount; ++partitionIndex) {
             const int32_t partition = reader.readInt32();
             // v2 adds the current leader epoch used for fencing.
             const int32_t currentLeaderEpoch = version >= 2 ? reader.readInt32() : -1;
             const int32_t leaderEpoch = reader.readInt32();
+            if (flexible) skipTags(reader, "offset for leader epoch partition");
             topic.partitions.push_back({partition, broker.lastOffsetForLeaderEpoch(
                 topic.topic, partition, currentLeaderEpoch, leaderEpoch, username)});
         }
+        if (flexible) skipTags(reader, "offset for leader epoch topic");
         topics.push_back(std::move(topic));
     }
+    if (flexible) skipTags(reader, "offset for leader epoch request");
     if (version >= 2) writer.writeInt32(0);
-    writer.writeArrayLength(topics.size());
+    if (flexible) writer.writeCompactArrayLength(topics.size());
+    else writer.writeArrayLength(topics.size());
     for (const TopicEpochs& topic : topics) {
-        writer.writeString(topic.topic);
-        writer.writeArrayLength(topic.partitions.size());
+        if (flexible) writer.writeCompactString(topic.topic);
+        else writer.writeString(topic.topic);
+        if (flexible) writer.writeCompactArrayLength(topic.partitions.size());
+        else writer.writeArrayLength(topic.partitions.size());
         for (const auto& entry : topic.partitions) {
             writer.writeInt16(entry.second.error);
             writer.writeInt32(entry.first);
             if (version >= 1) writer.writeInt32(entry.second.leaderEpoch);
             writer.writeInt64(entry.second.endOffset);
+            if (flexible) writer.writeUnsignedVarint(0);   // partition tagged fields
         }
+        if (flexible) writer.writeUnsignedVarint(0);       // topic tagged fields
     }
+    if (flexible) writer.writeUnsignedVarint(0);           // response tagged fields
 }
 
 void handleOffsetCommit(Writer& writer, Broker& broker, Reader& reader,
@@ -1509,30 +1534,59 @@ void handleSyncGroup(Writer& writer, Broker& broker, Reader& reader, int16_t ver
 
 void handleDescribeGroups(Writer& writer, Broker& broker, Reader& reader, int16_t version,
                           const std::string& username) {
-    const std::vector<std::string> groups = reader.readStringArray();
+    // KIP-482: v5 is the first flexible version. The field set is unchanged
+    // from v4, so only the encoding differs.
+    const bool flexible = version >= 5;
+    std::vector<std::string> groups;
+    const int32_t groupCount = flexible ? reader.readCompactArrayLength() : reader.readArrayLength();
+    groups.reserve(static_cast<size_t>(std::max(groupCount, 0)));
+    for (int32_t i = 0; i < groupCount; ++i) {
+        groups.push_back(flexible ? reader.readCompactString() : reader.readString());
+    }
     // v3+: the request optionally asks for the authorized-operations bitmask.
     const bool includeAuthorizedOps = version >= 3 ? reader.readBoolean() : false;
+    if (flexible) skipTags(reader, "describe groups request");
     const std::vector<GroupDescription> descriptions = broker.describeGroups(groups, username);
     if (version >= 1) writer.writeInt32(0);
-    writer.writeArrayLength(descriptions.size());
+    if (flexible) writer.writeCompactArrayLength(descriptions.size());
+    else writer.writeArrayLength(descriptions.size());
     for (const GroupDescription& group : descriptions) {
         writer.writeInt16(group.error);
-        writer.writeString(group.groupID);
-        writer.writeString(group.state);
-        writer.writeString(group.protocolType);
-        writer.writeString(group.protocol);
-        writer.writeArrayLength(group.members.size());
+        if (flexible) writer.writeCompactString(group.groupID);
+        else writer.writeString(group.groupID);
+        if (flexible) writer.writeCompactString(group.state);
+        else writer.writeString(group.state);
+        if (flexible) writer.writeCompactString(group.protocolType);
+        else writer.writeString(group.protocolType);
+        if (flexible) writer.writeCompactString(group.protocol);
+        else writer.writeString(group.protocol);
+        if (flexible) writer.writeCompactArrayLength(group.members.size());
+        else writer.writeArrayLength(group.members.size());
         for (const GroupMember& member : group.members) {
-            writer.writeString(member.memberID);
+            if (flexible) writer.writeCompactString(member.memberID);
+            else writer.writeString(member.memberID);
             // v4+: the durable instance id of a static member (null if dynamic).
             if (version >= 4) {
-                if (member.groupInstanceId.empty()) writer.writeNullableString(nullptr);
-                else writer.writeNullableString(&member.groupInstanceId);
+                if (member.groupInstanceId.empty()) {
+                    if (flexible) writer.writeCompactNullableString(nullptr);
+                    else writer.writeNullableString(nullptr);
+                } else if (flexible) {
+                    writer.writeCompactNullableString(&member.groupInstanceId);
+                } else {
+                    writer.writeNullableString(&member.groupInstanceId);
+                }
             }
-            writer.writeString(member.clientID);
-            writer.writeString(member.clientHost);
-            writer.writeNullableBytes(&member.metadata);
-            writer.writeNullableBytes(nullptr);
+            if (flexible) writer.writeCompactString(member.clientID);
+            else writer.writeString(member.clientID);
+            if (flexible) writer.writeCompactString(member.clientHost);
+            else writer.writeString(member.clientHost);
+            // Kafka's `bytes` type is length-prefixed with -1 for null in both
+            // encodings; flexible only shrinks the length prefix to a varint.
+            if (flexible) writer.writeCompactNullableBytes(&member.metadata);
+            else writer.writeNullableBytes(&member.metadata);
+            if (flexible) writer.writeCompactNullableBytes(nullptr);
+            else writer.writeNullableBytes(nullptr);
+            if (flexible) writer.writeUnsignedVarint(0);   // member tagged fields
         }
         // v3+: -2147483648 means "not requested", matching Kafka's default.
         if (version >= 3) {
@@ -1540,7 +1594,9 @@ void handleDescribeGroups(Writer& writer, Broker& broker, Reader& reader, int16_
                                   ? broker.groupAuthorizedOperations(group.groupID, username)
                                   : std::numeric_limits<int32_t>::min());
         }
+        if (flexible) writer.writeUnsignedVarint(0);       // group tagged fields
     }
+    if (flexible) writer.writeUnsignedVarint(0);           // response tagged fields
 }
 
 void handleOffsetDelete(Writer& writer, Broker& broker, Reader& reader,
@@ -1582,28 +1638,38 @@ void handleOffsetDelete(Writer& writer, Broker& broker, Reader& reader,
     }
 }
 
-void handleDeleteGroups(Writer& writer, Broker& broker, Reader& reader,
+void handleDeleteGroups(Writer& writer, Broker& broker, Reader& reader, int16_t version,
                         const std::string& username) {
-    const int32_t count = reader.readArrayLength();
+    // KIP-482: v2 is the first flexible version.
+    const bool flexible = version >= 2;
+    const int32_t count = flexible ? reader.readCompactArrayLength() : reader.readArrayLength();
     std::vector<std::string> names;
     names.reserve(static_cast<size_t>(std::max(count, 0)));
-    for (int32_t i = 0; i < count; ++i) names.push_back(reader.readString());
+    for (int32_t i = 0; i < count; ++i) {
+        names.push_back(flexible ? reader.readCompactString() : reader.readString());
+    }
+    if (flexible) skipTags(reader, "delete groups request");
     const std::map<std::string, int16_t> results = broker.deleteGroups(names, username);
-    // DeleteGroupsResponse carries throttle_time_ms in every version (v0-v1 are
-    // non-flexible), then one result per requested group.
+    // DeleteGroupsResponse carries throttle_time_ms in every version, then one
+    // result per requested group.
     writer.writeInt32(0);
-    writer.writeArrayLength(names.size());
+    if (flexible) writer.writeCompactArrayLength(names.size());
+    else writer.writeArrayLength(names.size());
     for (const std::string& name : names) {
-        writer.writeString(name);
+        if (flexible) writer.writeCompactString(name);
+        else writer.writeString(name);
         auto found = results.find(name);
         writer.writeInt16(found == results.end() ? Error::UNKNOWN_SERVER_ERROR : found->second);
+        if (flexible) writer.writeUnsignedVarint(0);   // result tagged fields
     }
+    if (flexible) writer.writeUnsignedVarint(0);       // response tagged fields
 }
 
 void handleListGroups(Writer& writer, Broker& broker, Reader& reader, int16_t version,
                       const std::string& username) {
     const bool flexible = version >= 3;
     std::vector<std::string> statesFilter;
+    std::vector<std::string> typesFilter;
     if (version >= 4) {
         // KIP-518: an optional case-insensitive state filter. An unknown state
         // simply matches nothing (Kafka does not reject it).
@@ -1611,15 +1677,15 @@ void handleListGroups(Writer& writer, Broker& broker, Reader& reader, int16_t ve
         for (int32_t i = 0; i < count; ++i) {
             statesFilter.push_back(flexible ? reader.readCompactString() : reader.readString());
         }
-        // GroupType filter (v5+, KIP-848) is not advertised; nothing to read.
+        // KIP-848 (v5+): a case-insensitive group type filter.
         if (version >= 5) {
             const int32_t types = flexible ? reader.readCompactArrayLength() : reader.readArrayLength();
             for (int32_t i = 0; i < types; ++i) {
-                (void)(flexible ? reader.readCompactString() : reader.readString());
+                typesFilter.push_back(flexible ? reader.readCompactString() : reader.readString());
             }
         }
-        if (flexible) skipTags(reader, "list groups request");
     }
+    if (flexible) skipTags(reader, "list groups request");
     auto lowercase = [](std::string value) {
         for (char& c : value) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
         return value;
@@ -1627,9 +1693,21 @@ void handleListGroups(Writer& writer, Broker& broker, Reader& reader, int16_t ve
     std::vector<std::string> wanted;
     wanted.reserve(statesFilter.size());
     for (const std::string& state : statesFilter) wanted.push_back(lowercase(state));
+    // Kafka parses the type filter into Group.GroupType (unknown names map to
+    // UNKNOWN) and then keeps a group only when the parsed set contains the
+    // type it reports. Every group this broker serves is a classic group, so
+    // the filter is satisfied iff it is empty or lists "classic" in any case.
+    bool typesMatch = typesFilter.empty();
+    for (const std::string& type : typesFilter) {
+        if (lowercase(type) == "classic") {
+            typesMatch = true;
+            break;
+        }
+    }
     const std::vector<GroupDescription> groups = broker.describeGroups({}, username);
     std::vector<const GroupDescription*> listed;
     for (const GroupDescription& group : groups) {
+        if (!typesMatch) continue;
         if (!wanted.empty()) {
             const std::string state = lowercase(group.state);
             bool match = false;
@@ -1649,6 +1727,8 @@ void handleListGroups(Writer& writer, Broker& broker, Reader& reader, int16_t ve
             writer.writeCompactString(group->groupID);
             writer.writeCompactString(group->protocolType);
             if (version >= 4) writer.writeCompactString(group->state);
+            // KIP-848 (v5+): the classic coordinator only knows classic groups.
+            if (version >= 5) writer.writeCompactString("classic");
             writer.writeUnsignedVarint(0);   // group tagged fields
         } else {
             writer.writeString(group->groupID);
@@ -2642,6 +2722,8 @@ void handleDeleteTopics(Writer& writer, Broker& broker, Reader& reader,
 
 void handleElectLeaders(Writer& writer, Broker& broker, Reader& reader,
                        int16_t version, const std::string& username) {
+    // KIP-482: v2 is the first flexible version.
+    const bool flexible = version >= 2;
     int8_t electionType = 0;
     if (version >= 1) electionType = reader.readInt8();
     struct TopicResult {
@@ -2649,11 +2731,14 @@ void handleElectLeaders(Writer& writer, Broker& broker, Reader& reader,
         std::vector<std::pair<int32_t, int16_t>> partitions;
     };
     std::vector<TopicResult> results;
-    const int32_t topicCount = reader.readArrayLength();
+    // TopicPartitions is nullable: a null array means "elect every partition".
+    const int32_t topicCount =
+        flexible ? reader.readCompactNullableArrayLength() : reader.readNullableArrayLength();
     for (int32_t i = 0; i < topicCount; ++i) {
         TopicResult topic;
-        topic.topic = reader.readString();
-        const int32_t partitionCount = reader.readArrayLength();
+        topic.topic = flexible ? reader.readCompactString() : reader.readString();
+        const int32_t partitionCount =
+            flexible ? reader.readCompactArrayLength() : reader.readArrayLength();
         for (int32_t j = 0; j < partitionCount; ++j) {
             const int32_t partition = reader.readInt32();
             int16_t error = Error::NONE;
@@ -2666,21 +2751,30 @@ void handleElectLeaders(Writer& writer, Broker& broker, Reader& reader,
             }
             topic.partitions.emplace_back(partition, error);
         }
+        if (flexible) skipTags(reader, "elect leaders topic");
         results.push_back(std::move(topic));
     }
-    (void)reader.readInt32();
+    (void)reader.readInt32();   // timeout_ms
+    if (flexible) skipTags(reader, "elect leaders request");
     writer.writeInt32(0);
     if (version >= 1) writer.writeInt16(Error::NONE);
-    writer.writeArrayLength(results.size());
+    if (flexible) writer.writeCompactArrayLength(results.size());
+    else writer.writeArrayLength(results.size());
     for (const TopicResult& topic : results) {
-        writer.writeString(topic.topic);
-        writer.writeArrayLength(topic.partitions.size());
+        if (flexible) writer.writeCompactString(topic.topic);
+        else writer.writeString(topic.topic);
+        if (flexible) writer.writeCompactArrayLength(topic.partitions.size());
+        else writer.writeArrayLength(topic.partitions.size());
         for (const auto& partition : topic.partitions) {
             writer.writeInt32(partition.first);
             writer.writeInt16(partition.second);
-            writer.writeNullableString(nullptr);
+            if (flexible) writer.writeCompactNullableString(nullptr);
+            else writer.writeNullableString(nullptr);
+            if (flexible) writer.writeUnsignedVarint(0);   // partition tagged fields
         }
+        if (flexible) writer.writeUnsignedVarint(0);       // topic tagged fields
     }
+    if (flexible) writer.writeUnsignedVarint(0);           // response tagged fields
 }
 
 void handleAlterPartitions(Writer& writer, Broker& broker, Reader& reader,
@@ -3214,17 +3308,21 @@ void handleDescribeTransactions(Writer& writer, Broker& broker, Reader& reader,
 //! back in unknown_state_filters and make the call INVALID_REQUEST, which is
 //! what Apache Kafka does too.
 void handleListTransactions(Writer& writer, Broker& broker, Reader& reader,
-                            const std::string& username) {
+                            int16_t version, const std::string& username) {
     std::vector<std::string> stateFilters;
     const int32_t stateCount = reader.readCompactArrayLength();
     for (int32_t i = 0; i < stateCount; ++i) stateFilters.push_back(reader.readCompactString());
     std::vector<int64_t> producerIDFilters;
     const int32_t producerCount = reader.readCompactArrayLength();
     for (int32_t i = 0; i < producerCount; ++i) producerIDFilters.push_back(reader.readInt64());
+    // KIP-994 (v1): keep only transactions that have been running for at least
+    // this many milliseconds; -1 disables the filter.
+    const int64_t durationFilterMs = version >= 1 ? reader.readInt64() : -1;
     skipTags(reader, "list transactions request");
     std::vector<std::string> unknownStateFilters;
     const std::vector<TransactionSummary> summaries =
-        broker.listTransactions(stateFilters, producerIDFilters, unknownStateFilters, username);
+        broker.listTransactions(stateFilters, producerIDFilters, durationFilterMs,
+                                unknownStateFilters, username);
     writer.writeInt32(0); // throttle_time_ms
     writer.writeInt16(unknownStateFilters.empty() ? Error::NONE : Error::INVALID_REQUEST);
     writer.writeCompactArrayLength(unknownStateFilters.size());
@@ -3508,6 +3606,68 @@ void writeUnsupported(Writer& writer, const RequestHeader& header) {
         }
         break;
     }
+    case OFFSET_FOR_LEADER_EPOCH:
+        // OffsetForLeaderEpochResponse: throttle (v2+), then the topics array.
+        if (header.apiVersion >= 2) writer.writeInt32(0);
+        if (header.apiVersion >= 4) {
+            writer.writeCompactArrayLength(0);
+            writer.writeUnsignedVarint(0);
+        } else {
+            writer.writeArrayLength(0);
+        }
+        break;
+    case DESCRIBE_GROUPS:
+        // DescribeGroupsResponse: throttle (v1+), then the groups array.
+        if (header.apiVersion >= 1) writer.writeInt32(0);
+        if (header.apiVersion >= 5) {
+            writer.writeCompactArrayLength(0);
+            writer.writeUnsignedVarint(0);
+        } else {
+            writer.writeArrayLength(0);
+        }
+        break;
+    case LIST_GROUPS:
+        // ListGroupsResponse: throttle (v1+), the top-level error, then groups.
+        if (header.apiVersion >= 1) writer.writeInt32(0);
+        writer.writeInt16(Error::UNSUPPORTED_VERSION);
+        if (header.apiVersion >= 3) {
+            writer.writeCompactArrayLength(0);
+            writer.writeUnsignedVarint(0);
+        } else {
+            writer.writeArrayLength(0);
+        }
+        break;
+    case DELETE_GROUPS:
+        // DeleteGroupsResponse: throttle, then the per-group results array.
+        writer.writeInt32(0);
+        if (header.apiVersion >= 2) {
+            writer.writeCompactArrayLength(0);
+            writer.writeUnsignedVarint(0);
+        } else {
+            writer.writeArrayLength(0);
+        }
+        break;
+    case ELECT_LEADERS:
+        // ElectLeadersResponse: throttle, optional top-level error (v1+), then
+        // the per-topic results.
+        writer.writeInt32(0);
+        if (header.apiVersion >= 1) writer.writeInt16(Error::UNSUPPORTED_VERSION);
+        if (header.apiVersion >= 2) {
+            writer.writeCompactArrayLength(0);
+            writer.writeUnsignedVarint(0);
+        } else {
+            writer.writeArrayLength(0);
+        }
+        break;
+    case LIST_TRANSACTIONS:
+        // ListTransactionsResponse: throttle, top-level error, unknown state
+        // filters, transaction states; flexible from v0.
+        writer.writeInt32(0);
+        writer.writeInt16(Error::UNSUPPORTED_VERSION);
+        writer.writeCompactArrayLength(0);   // unknown state filters
+        writer.writeCompactArrayLength(0);   // transaction states
+        writer.writeUnsignedVarint(0);
+        break;
     default:
         // Unknown API key or an API whose supported range is version-gated
         // elsewhere: there is no response schema to fill, so the error code
@@ -3726,7 +3886,7 @@ std::vector<uint8_t> handleRequest(Broker& broker, MQTT::Auth* auth, Session& se
         handleListGroups(writer, broker, reader, header.apiVersion, session.user);
         break;
     case DELETE_GROUPS:
-        handleDeleteGroups(writer, broker, reader, session.user);
+        handleDeleteGroups(writer, broker, reader, header.apiVersion, session.user);
         break;
     case OFFSET_DELETE:
         handleOffsetDelete(writer, broker, reader, session.user);
@@ -3759,7 +3919,7 @@ std::vector<uint8_t> handleRequest(Broker& broker, MQTT::Auth* auth, Session& se
         handleDescribeTransactions(writer, broker, reader, session.user);
         break;
     case LIST_TRANSACTIONS:
-        handleListTransactions(writer, broker, reader, session.user);
+        handleListTransactions(writer, broker, reader, header.apiVersion, session.user);
         break;
     case CREATE_PARTITIONS:
         handleCreatePartitions(writer, broker, reader, header.apiVersion, session.user);

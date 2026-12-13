@@ -321,10 +321,12 @@ public:
     //! Transaction summaries for ListTransactions (API 66). \\p stateFilters
     //! holds wire state names; unknown names are reported back through
     //! \\p unknownStateFilters and filter nothing. An empty filter list means
-    //! "every state".
+    //! "every state". \\p durationFilterMs >= 0 keeps only transactions that
+    //! started at least that many milliseconds ago (KIP-994); -1 disables it.
     std::vector<TransactionSummary> listTransactions(
         const std::vector<std::string>& stateFilters,
         const std::vector<int64_t>& producerIDFilters,
+        int64_t durationFilterMs,
         std::vector<std::string>& unknownStateFilters,
         const std::string& username) const;
     //! DescribeTransactions (API 65) for one transactional id. Unknown ids
