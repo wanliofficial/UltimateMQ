@@ -40,8 +40,9 @@ private:
         std::shared_ptr<std::atomic<bool>> finished;
     };
 
-    //! Plaintext: one epoll thread multiplexing every connection, handlers on a
-    //! worker pool. Returns when stop() or a signal asks the server to stop.
+    //! Plaintext: one event-loop thread (epoll on Linux, kqueue on macOS)
+    //! multiplexing every connection, handlers on a worker pool. Returns when
+    //! stop() or a signal asks the server to stop.
     void runReactor();
     //! TLS: the historical blocking thread-per-connection model, which keeps
     //! OpenSSL's WANT_READ/WANT_WRITE handling out of the reactor.
