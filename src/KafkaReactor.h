@@ -16,8 +16,8 @@
 namespace Kafka {
 
 /*!
- * A single epoll thread multiplexing every plaintext Kafka connection, with
- * request handlers on a worker pool.
+ * A single event-loop thread multiplexing every plaintext Kafka connection,
+ * with request handlers on a worker pool.
  *
  * The previous model gave every accepted socket its own thread, so an idle
  * connection cost a thread (stack, scheduler entry, kernel task) and the
@@ -27,10 +27,15 @@ namespace Kafka {
  *
  * Why the handlers still need threads: Kafka's own request handlers block by
  * design. Fetch long-polls for up to fetch.max.wait.ms and JoinGroup waits out
- * a rebalance window, so running them on the epoll thread would freeze every
+ * a rebalance window, so running them on the loop thread would freeze every
  * other connection for the duration. The split mirrors Apache Kafka's
  * processors + request-handler pool: the loop parses framing and owns the
  * socket, the workers run handlers and hand back response bytes.
+ *
+ * The readiness API is the only platform-specific part: Linux uses epoll with
+ * an eventfd for cross-thread wake-ups, macOS and the BSDs use kqueue with a
+ * self-pipe. Both are level-triggered here, so the same interest bookkeeping
+ * (read while idle, write while output is pending) drives either backend.
  *
  * Pipelining: Kafka allows several in-flight requests per connection
  * (max.in.flight.requests.per.connection) and responses must stay in request
@@ -56,6 +61,9 @@ public:
     //! never so small that one long-polling fetch starves the others.
     static size_t defaultWorkers();
 
+    //! Name of the readiness backend in use ("epoll" or "kqueue"), for logging.
+    static const char* backendName();
+
     //! Bind and listen on \p port, then start the loop and worker threads.
     //! Throws std::runtime_error when the socket cannot be set up.
     void start(int port);
@@ -72,6 +80,9 @@ private:
     //! so a request that is already executing cannot outlive its connection.
     struct Peer : public std::enable_shared_from_this<Peer> {
         int descriptor = -1;
+        //! Monotonic and never reused: kqueue reports raw descriptors, so a
+        //! queued event can outlive its socket and refer to a recycled fd.
+        //! Matching the id carried in the event's udata rejects that case.
         uint64_t id = 0;
         Session session;
         std::vector<uint8_t> input;
@@ -84,8 +95,10 @@ private:
         bool readClosed = false;
         //! The handler failed: flush the pending response, then close.
         bool closeAfterFlush = false;
-        //! The epoll interest mask currently registered.
-        uint32_t mask = 0;
+        //! Read interest currently registered with the loop.
+        bool wantRead = false;
+        //! Write interest currently registered with the loop.
+        bool wantWrite = false;
     };
 
     //! A framed request waiting for a worker.
@@ -106,12 +119,16 @@ private:
     void readPeer(Peer& peer);
     void submitNextRequest(Peer& peer);
     void writePeer(Peer& peer);
+    //! Register the interest the peer's current state implies, if it changed.
     void updateInterest(Peer& peer);
     void closePeer(Peer& peer);
     void drainCompletions();
     void worker();
     void postCompletion(Completion completion);
     void wakeLoop();
+    void drainWake();
+    //! Non-blocking close-on-exec helper shared by the listener and accept path.
+    static bool makeNonBlocking(int descriptor);
 
     Broker& broker;
     MQTT::Auth* auth = nullptr;
@@ -120,8 +137,12 @@ private:
     size_t workerCount = 0;
 
     int listenDescriptor = -1;
-    int epollDescriptor = -1;
+    //! epoll instance (Linux) or kqueue descriptor (BSD/macOS).
+    int loopDescriptor = -1;
+    //! eventfd (Linux) or the read end of the wake pipe (BSD/macOS).
     int wakeDescriptor = -1;
+    //! Write end of the wake pipe; -1 on Linux, where eventfd is bidirectional.
+    int wakeWriteDescriptor = -1;
 
     std::atomic<bool> active{false};
     std::atomic<bool> stopping{false};

@@ -50,7 +50,7 @@ void Server::run() {
     // A TLS listener keeps the blocking transport: OpenSSL on a non-blocking
     // descriptor needs WANT_READ/WANT_WRITE handled on every call, which the
     // reactor does not do. Everything else - the default deployment - is
-    // multiplexed by one epoll thread with handlers on a worker pool.
+    // multiplexed by one event-loop thread with handlers on a worker pool.
     if (TLS && TLS->enabled()) {
         runBlocking();
     } else {
@@ -63,8 +63,8 @@ void Server::runReactor() {
     reactor = std::make_unique<Reactor>(*broker, auth.get(), maxRequestBytes, maxConnections,
                                         workerThreads);
     reactor->start(port);
-    MQTT::logInfo("Kafka broker %d listening on port %d (epoll reactor, %zu request workers)",
-                  broker->brokerID(), port, reactor->workers());
+    MQTT::logInfo("Kafka broker %d listening on port %d (%s reactor, %zu request workers)",
+                  broker->brokerID(), port, Reactor::backendName(), reactor->workers());
     while (running && !stopRequested) {
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
     }
