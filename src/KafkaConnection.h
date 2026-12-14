@@ -34,6 +34,9 @@ struct Session {
     //! Set by a failed SASL_AUTHENTICATE: the response still goes out, then the
     //! connection is closed.
     bool authenticationFailed = false;
+    //! SaslHandshake accepted a mechanism. A token that arrives before the
+    //! handshake is ILLEGAL_SASL_STATE, like SaslServerAuthenticator.
+    bool saslHandshakeComplete = false;
     //! Produce with acks=0: the request is applied but no response is sent.
     bool suppressResponse = false;
 };
