@@ -567,14 +567,13 @@ void Broker::routeLocked(const Message& input, std::shared_ptr<Message>& message
         }
     } else {
         for (const auto& binding : bindings) {
-            if (binding.exchange == input.exchange &&
-                matches(exchangeIt->second, binding, *message) &&
-                queues.count(binding.queue)) {
-                auto& queue = queues.at(binding.queue);
-                queue.messages.push_back(message);
-                routed.insert(binding.queue);
-                durableRouted = durableRouted || queue.durable;
-            }
+            if (binding.exchange != input.exchange || !matches(exchangeIt->second, binding, *message)) continue;
+            auto queue = queues.find(binding.queue);
+            // AMQP 0-9-1 queue.bind.unique: enqueue once per target queue even
+            // when several distinct bindings match this publication.
+            if (queue == queues.end() || !routed.insert(binding.queue).second) continue;
+            queue->second.messages.push_back(message);
+            durableRouted = durableRouted || queue->second.durable;
         }
     }
     if (!routed.empty()) markDirtyLocked();
@@ -721,7 +720,7 @@ PublishResult Broker::publish(const Message& input, const std::string& username,
 }
 
 bool Broker::commitTransaction(const std::vector<TransactionPublish>& publishes,
-                               const std::vector<TransactionAcknowledgement>& acknowledgements,
+                               const TransactionAcknowledgements* settled,
                                const std::string& username,
                                std::vector<PublishResult>& results) {
     std::unique_lock<std::mutex> dispatch(dispatchMutex);
@@ -731,7 +730,6 @@ bool Broker::commitTransaction(const std::vector<TransactionPublish>& publishes,
     results.reserve(publishes.size());
     std::vector<std::shared_ptr<Message>> messages;
     std::vector<std::set<std::string>> routedQueues;
-    std::set<const Message*> excludedUnacked;
     try {
         for (const TransactionPublish& publish : publishes) {
             if (publish.message.body.size() > maxMessageBytes) {
@@ -755,18 +753,27 @@ bool Broker::commitTransaction(const std::vector<TransactionPublish>& publishes,
             routedQueues.push_back(std::move(routed));
             results.push_back(PublishResult{!routedQueues.back().empty(), 0});
         }
-        for (const TransactionAcknowledgement& acknowledgement : acknowledgements) {
-            excludedUnacked.insert(acknowledgement.delivery.message.get());
-            if (acknowledgement.requeue) requeueLocked(acknowledgement.delivery);
+        if (settled && !settled->byTag.empty()) {
+            for (const auto& entry : settled->byTag) {
+                const auto& acknowledgement = entry.second;
+                if (acknowledgement.requeue) requeueLocked(acknowledgement.delivery);
+            }
+            markDirtyLocked();
         }
-        if (!acknowledgements.empty()) markDirtyLocked();
-        if (!flushLocked(&excludedUnacked)) {
+        if (!flushLocked(settled)) {
             queues = originalQueues;
             return false;
         }
     } catch (const BrokerError&) {
         queues = originalQueues;
         throw;
+    }
+    // Only after a successful flush, remove exactly those deliveries from memory
+    // before unlocking: a later checkpoint must not resurrect an acknowledged copy.
+    if (settled) {
+        for (const auto& entry : settled->byTag) {
+            (void)settled->connection.discardDelivery(settled->channel, entry.first);
+        }
     }
     auto tasks = dispatchLocked();
     for (size_t index = 0; index < messages.size(); ++index) {
@@ -904,13 +911,13 @@ bool Broker::flush() {
     return flushLocked();
 }
 
-bool Broker::flushLocked(const std::set<const Message*>* excludedUnacked) {
+bool Broker::flushLocked(const TransactionAcknowledgements* settled) {
     if (failNextFlush) {
         failNextFlush = false;
         return false;
     }
-    return !store || store->flushNow([this, excludedUnacked]() {
-        return snapshotStateLocked(excludedUnacked);
+    return !store || store->flushNow([this, settled]() {
+        return snapshotStateLocked(settled);
     });
 }
 
@@ -919,7 +926,7 @@ PersistedState Broker::snapshotState() const {
     return snapshotStateLocked();
 }
 
-PersistedState Broker::snapshotStateLocked(const std::set<const Message*>* excludedUnacked) const {
+PersistedState Broker::snapshotStateLocked(const TransactionAcknowledgements* settled) const {
     PersistedState state;
     state.nextQueueID = nextQueueID.load();
     for (const auto& [name, exchange] : exchanges) {
@@ -933,8 +940,7 @@ PersistedState Broker::snapshotStateLocked(const std::set<const Message*>* exclu
         (void)connectionID;
         auto connection = weak.lock();
         if (!connection) continue;
-        for (const Delivery& delivery : connection->snapshotUnacked()) {
-            if (excludedUnacked && excludedUnacked->count(delivery.message.get())) continue;
+        for (const Delivery& delivery : connection->snapshotUnacked(settled)) {
             unacked[delivery.queue].push_back(delivery);
         }
     }

@@ -56,7 +56,7 @@ public:
                       uint16_t methodID);
     void discardQueue(const std::string& queue);
     std::optional<Delivery> discardDelivery(uint16_t channel, uint64_t deliveryTag);
-    std::vector<Delivery> snapshotUnacked() const;
+    std::vector<Delivery> snapshotUnacked(const TransactionAcknowledgements* settled = nullptr) const;
     void openChannelForTest(uint16_t channel, const std::string& consumerTag = "",
                             const std::string& queue = "");
 
@@ -66,10 +66,6 @@ private:
         Message message;
         bool mandatory = false;
         bool immediate = false;
-    };
-    struct TransactionAck {
-        Delivery delivery;
-        bool requeue = false;
     };
     struct Channel {
         std::string lastDeclaredQueue;
@@ -89,7 +85,7 @@ private:
         bool transactional = false;
         uint64_t nextPublishSequence = 1;
         std::vector<StagedPublish> transactionPublishes;
-        std::map<uint64_t, TransactionAck> transactionAcks;
+        std::map<uint64_t, TransactionAcknowledgement> transactionAcks;
     };
     struct PendingPublish {
         uint16_t channel = 0;
