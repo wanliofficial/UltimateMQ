@@ -1596,7 +1596,7 @@ void Broker::commitOffset(const std::string& group, int32_t generation,
 std::map<std::pair<std::string, int32_t>, OffsetResult>
 Broker::fetchOffsets(const std::string& group,
                      const std::vector<std::pair<std::string, int32_t>>& partitions,
-                     const std::string& username) const {
+                     const std::string& username, bool requireStable) {
     std::map<std::pair<std::string, int32_t>, OffsetResult> result;
     if (group.empty()) {
         for (const auto& partition : partitions) {
@@ -1614,6 +1614,22 @@ Broker::fetchOffsets(const std::string& group,
         return result;
     }
     std::lock_guard<std::mutex> lock(mutex);
+    // KIP-447: test pending and committed offsets under the same lock as EndTxn.
+    // A normal OffsetCommit is synchronous here; only transactional writes can
+    // be pending. Use their source of truth, including after recovery or rollback.
+    std::set<std::pair<std::string, int32_t>> unstable;
+    if (requireStable) {
+        expireTransactionsLocked(); // a retry must make progress after the producer times out
+        for (const auto& entry : producerStates) {
+            const auto& producer = entry.second;
+            if (!producer.pendingGroups.count(group)) continue;
+            auto it = producer.pendingOffsets.lower_bound({group, std::string{}, 0});
+            for (; it != producer.pendingOffsets.end() && std::get<0>(it->first) == group; ++it) {
+                unstable.emplace(std::get<1>(it->first), std::get<2>(it->first));
+            }
+        }
+    }
+    const OffsetResult pending{-1, -1, Error::UNSTABLE_OFFSET_COMMIT, -1};
     auto groupFound = groups.find(group);
     if (partitions.empty()) {
         // fetchAllOffsetsForGroup: when the client asks for "everything", the
@@ -1626,8 +1642,8 @@ Broker::fetchOffsets(const std::string& group,
                                                     MQTT::Auth::KafkaTopicOperation::DESCRIBE)) {
                 continue;
             }
-            result[committed.first] = {committed.second.offset, -1, Error::NONE,
-                                       committed.second.leaderEpoch};
+            result[committed.first] = unstable.count(committed.first) ? pending :
+                OffsetResult{committed.second.offset, -1, Error::NONE, committed.second.leaderEpoch};
         }
         return result;
     }
@@ -1643,6 +1659,10 @@ Broker::fetchOffsets(const std::string& group,
             if (topic == topicMap.end() || topic->second.partitions.find(partition.second) ==
                                               topic->second.partitions.end()) {
                 result[partition] = {-1, -1, Error::UNKNOWN_TOPIC_OR_PARTITION};
+                continue;
+            }
+            if (unstable.count(partition)) {
+                result[partition] = pending;
                 continue;
             }
             int64_t offset = -1;

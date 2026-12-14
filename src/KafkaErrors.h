@@ -86,6 +86,7 @@ constexpr int16_t MEMBER_ID_REQUIRED = 79;
 //! KIP-345: a static member's instance id maps to a different live member.
 constexpr int16_t FENCED_INSTANCE_ID = 82;
 constexpr int16_t INVALID_RECORD = 87;
+constexpr int16_t UNSTABLE_OFFSET_COMMIT = 88;
 constexpr int16_t INVALID_TIMESTAMP_RECORD = 89;
 constexpr int16_t TRANSACTIONAL_ID_AUTHORIZATION_FAILED = 53;
 //! KIP-516: a Metadata v12 lookup by topic id found no topic with that id.

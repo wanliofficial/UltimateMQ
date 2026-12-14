@@ -17,6 +17,57 @@ import tempfile
 import time
 import zlib
 
+# The ApiVersions table the broker advertises, as (minimum, maximum) per API
+# key. It must stay identical to apiRanges() in src/KafkaConnection.cpp: clients
+# choose their request version from this response, so drift is a compatibility
+# break rather than a cosmetic difference.
+EXPECTED_API_RANGES = {
+    0: (0, 11),   # Produce
+    1: (0, 16),   # Fetch
+    2: (0, 8),    # ListOffsets
+    3: (0, 12),   # Metadata
+    8: (0, 9),    # OffsetCommit
+    9: (0, 9),    # OffsetFetch
+    10: (0, 4),   # FindCoordinator
+    11: (0, 9),   # JoinGroup
+    12: (0, 4),   # Heartbeat
+    13: (0, 5),   # LeaveGroup
+    14: (0, 5),   # SyncGroup
+    15: (0, 5),   # DescribeGroups
+    16: (0, 5),   # ListGroups
+    17: (0, 1),   # SaslHandshake
+    18: (0, 3),   # ApiVersions
+    19: (0, 7),   # CreateTopics
+    20: (0, 6),   # DeleteTopics
+    21: (0, 2),   # DeleteRecords
+    22: (0, 5),   # InitProducerId
+    23: (0, 4),   # OffsetForLeaderEpoch
+    24: (0, 5),   # AddPartitionsToTxn
+    25: (0, 4),   # AddOffsetsToTxn
+    26: (0, 4),   # EndTxn
+    27: (0, 1),   # WriteTxnMarkers
+    28: (0, 4),   # TxnOffsetCommit
+    29: (0, 3),   # DescribeAcls
+    30: (0, 3),   # CreateAcls
+    31: (0, 3),   # DeleteAcls
+    32: (0, 4),   # DescribeConfigs
+    33: (0, 2),   # AlterConfigs
+    35: (0, 4),   # DescribeLogDirs
+    36: (0, 2),   # SaslAuthenticate
+    37: (0, 3),   # CreatePartitions
+    42: (0, 2),   # DeleteGroups
+    43: (0, 2),   # ElectLeaders
+    44: (0, 1),   # IncrementalAlterConfigs
+    46: (0, 0),   # ListPartitionReassignments
+    47: (0, 0),   # OffsetDelete
+    56: (0, 3),   # AlterPartitions
+    60: (0, 1),   # DescribeCluster
+    61: (0, 0),   # DescribeProducers
+    65: (0, 0),   # DescribeTransactions
+    66: (0, 1),   # ListTransactions
+    75: (0, 0),   # DescribeTopicPartitions
+}
+
 
 class Reader:
     def __init__(self, data):
@@ -282,6 +333,63 @@ def run_autocreate_off(binary):
             assert process.returncode == 0
 
 
+def check_stable_offsets(client):
+    # KIP-447: exercise the complete transaction over real sockets, including
+    # the require_stable bit and partition error in the flexible v7 response.
+    topic, group, txn = "offset-stability", "workers-stability", "tx-stability"
+    partition = i32(1) + string(topic) + i32(1) + i32(0)
+    created = client.request(19, 0, i32(1) + string(topic) + i32(1) + i16(1) +
+                             i32(0) + i32(0) + i32(3000))
+    assert (created.array(), created.string(), created.i16()) == (1, topic, 0)
+    created.done()
+
+    def partition_ok(response):
+        assert (response.array(), response.string(), response.array(), response.i32(),
+                response.i16()) == (1, topic, 1, 0, 0)
+        response.done()
+
+    def fetch(stable):
+        body = (compact_string(group) + uvarint(2) + compact_string(topic) + uvarint(2) +
+                i32(0) + uvarint(0) + i8(stable) + uvarint(0))
+        r = client.request(9, 7, body, flexible=True)
+        assert (r.i32(), r.compact_array(), r.compact_string(), r.compact_array(), r.i32()) == (
+            0, 1, topic, 1, 0)
+        offset = r.i64()
+        assert r.i32() == -1
+        r.compact_string(nullable=True)
+        error = r.i16()
+        r.tags()  # partition
+        r.tags()  # topic
+        assert r.i16() == 0  # group error
+        r.tags()
+        r.done()
+        return offset, error
+
+    partition_ok(client.request(8, 0, string(group) + partition + i64(7) + i16(-1)))
+    init = client.request(22, 0, string(txn) + i32(60000))
+    assert (init.i32(), init.i16()) == (0, 0)
+    identity = i64(init.i64()) + i16(init.i16())
+    init.done()
+    for commit in (False, True):
+        added = client.request(25, 0, string(txn) + identity + string(group))
+        assert (added.i32(), added.i16()) == (0, 0)
+        added.done()
+        staged = client.request(28, 0, string(txn) + string(group) + identity + partition +
+                                i64(12) + i16(-1))
+        assert staged.i32() == 0
+        partition_ok(staged)
+        assert fetch(False) == (7, 0)
+        assert fetch(True) == (-1, 88), "pending offset must report UNSTABLE_OFFSET_COMMIT"
+        ended = client.request(26, 0, string(txn) + identity + i8(commit))
+        assert (ended.i32(), ended.i16()) == (0, 0)
+        ended.done()
+        assert fetch(True) == (12 if commit else 7, 0)
+    deleted = client.request(20, 0, i32(1) + string(topic) + i32(3000))
+    assert (deleted.array(), deleted.string(), deleted.i16()) == (1, topic, 0)
+    deleted.done()
+    print("PASS Kafka OffsetFetch require_stable: pending, aborted and committed", flush=True)
+
+
 def run(binary, port):
     connect_port = free_port()
     with tempfile.TemporaryDirectory(prefix="umq-kafka-wire-") as directory:
@@ -289,21 +397,33 @@ def run(binary, port):
         process = launch(binary, port, connect_port, state)
         try:
             client = Kafka(port)
+            check_stable_offsets(client)
             versions = client.request(18, 0)
             assert versions.i16() == 0
             ranges = {}
             for _ in range(versions.array()):
                 key, minimum, maximum = versions.i16(), versions.i16(), versions.i16()
                 ranges[key] = (minimum, maximum)
-            assert ranges[56] == (0, 0) and ranges[43] == (0, 1)
-            assert ranges[3] == (0, 1) and ranges[18] == (0, 2) and 32 not in ranges
+            # Pinned against apiRanges() in src/KafkaConnection.cpp. A client
+            # picks its request version from this table, so a silent change here
+            # is a compatibility break: update both sides together.
+            assert ranges == EXPECTED_API_RANGES, (
+                "advertised API ranges drifted: "
+                f"added={sorted(set(ranges) - set(EXPECTED_API_RANGES))} "
+                f"dropped={sorted(set(EXPECTED_API_RANGES) - set(ranges))} "
+                f"changed={ {k: (EXPECTED_API_RANGES[k], v) for k, v in ranges.items() if k in EXPECTED_API_RANGES and EXPECTED_API_RANGES[k] != v} }")
+            assert all(minimum == 0 for minimum, _ in ranges.values())
             versions.done()
 
             configs = client.request(32, 0, i32(2) + i8(2) + string("events") + i32(-1) +
                                      i8(4) + string("1") + i32(1) + string("log.dirs"))
             assert configs.i32() == 0 and configs.array() == 2
-            for resource_type, resource_name in [(2, "events"), (4, "1")]:
-                assert configs.i16() == 35 and configs.string(nullable=True) is None
+            # Only topic configs are served: an unknown topic is
+            # UNKNOWN_TOPIC_OR_PARTITION and a broker resource is INVALID_REQUEST,
+            # both with a null message and no config entries.
+            for resource_type, resource_name, error in [(2, "events", 3), (4, "1", 42)]:
+                assert configs.i16() == error, (resource_type, configs.pos)
+                assert configs.string(nullable=True) is None
                 assert configs.i8() == resource_type and configs.string() == resource_name
                 assert configs.array() == 0
             configs.done()
@@ -315,7 +435,11 @@ def run(binary, port):
             for _ in range(versions_v4.array()):
                 key, minimum, maximum = versions_v4.i16(), versions_v4.i16(), versions_v4.i16()
                 ranges_v4[key] = (minimum, maximum)
-            assert ranges_v4[18] == (0, 2)
+            # An unsupported ApiVersions version is answered in the v0 body shape
+            # with UNSUPPORTED_VERSION and only the ApiVersions key, so a client
+            # learns which version to retry with instead of guessing
+            # (ApiVersionsResponse.fromError in Apache Kafka).
+            assert ranges_v4 == {18: (0, 3)}, ranges_v4
             versions_v4.done()
 
             metadata = client.request(3, 0, i32(-1))
@@ -485,21 +609,49 @@ def run(binary, port):
             assert fetch_offsets.i16() == 0
             fetch_offsets.done()
 
-            alter_body = (uvarint(2) + compact_string("events") + uvarint(2) +
-                          i32(0) + i32(1) + uvarint(2) + i32(1) +
-                          uvarint(0) + uvarint(0) + i32(5000) + uvarint(0))
+            # AlterPartitions v0 (flexible from v0, KIP-482). The request starts
+            # with the requesting broker's identity, then the topics; the
+            # response is throttle, top-level error, then per-partition
+            # (index, error, leader, leader epoch, ISR, partition epoch).
+            # Re-sending the current ISR is the idempotent case
+            # (equalsAllowStalePartitionEpoch) and must succeed without bumping
+            # the partition epoch.
+            alter_body = (i32(1) + i64(0) +              # broker_id, broker_epoch
+                          uvarint(2) + compact_string("events") +
+                          uvarint(2) +                   # one partition
+                          i32(0) + i32(0) +              # partition_index, leader_epoch
+                          uvarint(2) + i32(1) +          # new_isr = [1]
+                          i32(0) +                       # partition_epoch
+                          uvarint(0) +                   # partition tagged fields
+                          uvarint(0) +                   # topic tagged fields
+                          uvarint(0))                    # request tagged fields
             alter = client.request(56, 0, alter_body, flexible=True)
-            assert alter.i32() == 0 and alter.i16() == 0
+            assert alter.i32() == 0, "throttle"
+            assert alter.i16() == 0, "top-level error"
             assert alter.compact_array() == 1 and alter.compact_string() == "events"
             assert alter.compact_array() == 1
-            assert alter.i32() == 0 and alter.i32() == 1 and alter.i32() == 0
-            assert alter.compact_array() == 1 and alter.i32() == 1
-            assert alter.compact_array() == 1 and alter.i32() == 1
-            assert alter.i16() == 0 and alter.compact_string(nullable=True) is None
-            alter.tags()
-            alter.tags()
-            alter.tags()
+            assert alter.i32() == 0, "partition index"
+            assert alter.i16() == 0, "partition error"
+            assert alter.i32() == 1, "leader id"
+            assert alter.i32() == 0, "leader epoch"
+            assert alter.compact_array() == 1 and alter.i32() == 1, "isr"
+            assert alter.i32() == 0, "partition epoch"
+            alter.tags()  # partition
+            alter.tags()  # topic
+            alter.tags()  # response
             alter.done()
+
+            # A broker id this node is not must be refused for the whole request
+            # (KafkaApis answers STALE_BROKER_EPOCH with no topic results).
+            stale = client.request(56, 0, i32(2) + i64(0) + uvarint(2) +
+                                   compact_string("events") + uvarint(2) + i32(0) + i32(0) +
+                                   uvarint(2) + i32(1) + i32(0) + uvarint(0) + uvarint(0) +
+                                   uvarint(0),
+                                   flexible=True)
+            assert stale.i32() == 0 and stale.i16() == 77, "STALE_BROKER_EPOCH"
+            assert stale.compact_array() == 0
+            stale.tags()
+            stale.done()
 
             elect = client.request(43, 1, i8(0) + i32(1) + string("events") +
                                    i32(1) + i32(0) + i32(5000))
