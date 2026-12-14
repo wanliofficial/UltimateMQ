@@ -203,6 +203,16 @@ public:
     static std::string pbkdf2Password(const std::string& salt, const std::string& password,
                                       uint32_t iterations);
 
+    //! The ingredients SASL/SCRAM (RFC 5802) needs for \p username: the
+    //! SaltedPassword together with the salt and iteration count it was derived
+    //! with. False for an unknown user, for the legacy $sha256$ scheme (a single
+    //! digest cannot yield a SaltedPassword), and for \p sha512 when the stored
+    //! digest is PBKDF2-HMAC-SHA256 — one digest cannot serve both mechanisms.
+    //! A plaintext entry gets a stable per-user salt, so repeated logins see the
+    //! same parameters and a restart changes nothing.
+    bool scramIngredients(const std::string& username, bool sha512, std::string* salt,
+                          uint32_t* iterations, std::string* saltedPassword) const;
+
 private:
     struct User {
         enum class Kind { PLAINTEXT, SHA256, PBKDF2 };

@@ -3,6 +3,7 @@
 
 #include "KafkaBroker.h"
 #include "KafkaWire.h"
+#include "Scram.h"
 #include "TLS.h"
 #include <atomic>
 #include <cstdint>
@@ -37,6 +38,12 @@ struct Session {
     //! SaslHandshake accepted a mechanism. A token that arrives before the
     //! handshake is ILLEGAL_SASL_STATE, like SaslServerAuthenticator.
     bool saslHandshakeComplete = false;
+    //! The mechanism the handshake settled on ("PLAIN", "SCRAM-SHA-256", ...).
+    //! Empty until a handshake succeeds.
+    std::string saslMechanism;
+    //! SCRAM state for this connection, created on the first token and reset by
+    //! every SaslHandshake.
+    std::unique_ptr<ScramServer> scram;
     //! Produce with acks=0: the request is applied but no response is sent.
     bool suppressResponse = false;
 };

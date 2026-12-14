@@ -66,6 +66,7 @@ add_library(umq_lib STATIC
     src/KafkaProtocol.cpp
     src/KafkaCodec.cpp
     src/KafkaConnection.cpp
+    src/Scram.cpp
     src/KafkaServer.cpp
     src/KafkaReactor.cpp
     src/KafkaConnect.cpp

@@ -156,6 +156,21 @@ std::string pbkdf2Sha256(const std::string& password, const std::string& salt,
     }
     return hex;
 }
+
+//! PBKDF2 with the selected digest, returning the raw digest bytes. SCRAM needs
+//! the derived key itself (SaltedPassword), not its hex form.
+std::string pbkdf2Raw(const std::string& password, const std::string& salt, uint32_t iterations,
+                      bool sha512) {
+    unsigned char out[64];
+    const int length = sha512 ? 64 : 32;
+    if (PKCS5_PBKDF2_HMAC(password.data(), static_cast<int>(password.size()),
+                          reinterpret_cast<const unsigned char*>(salt.data()),
+                          static_cast<int>(salt.size()), static_cast<int>(iterations),
+                          sha512 ? EVP_sha512() : EVP_sha256(), length, out) != 1) {
+        return std::string();
+    }
+    return std::string(reinterpret_cast<const char*>(out), static_cast<size_t>(length));
+}
 } // namespace
 
 std::string Auth::sha256(const std::string& data) {
@@ -195,6 +210,50 @@ std::string Auth::hashPassword(const std::string& salt, const std::string& passw
 std::string Auth::pbkdf2Password(const std::string& salt, const std::string& password,
                                  uint32_t iterations) {
     return pbkdf2Sha256(password, salt, iterations);
+}
+
+bool Auth::scramIngredients(const std::string& username, bool sha512, std::string* salt,
+                            uint32_t* iterations, std::string* saltedPassword) const {
+    // No user database: nobody has a credential, and SCRAM (unlike PLAIN) cannot
+    // succeed without one, so an open broker simply does not offer it.
+    if (!authRequired_) return false;
+    auto it = users_.find(username);
+    if (it == users_.end()) {
+        // Pay the same derivation cost as a real account so that an unknown user
+        // is not distinguishable by timing; the caller still reports the generic
+        // "invalid credentials" answer.
+        const std::string scratch = pbkdf2Raw("", "umq-unknown-user", dummyIterations_, sha512);
+        (void)scratch;
+        return false;
+    }
+    const User& user = it->second;
+    if (user.kind == User::Kind::SHA256) {
+        // A single salted SHA-256 is a digest of salt+password, not a PBKDF2
+        // SaltedPassword, so no SCRAM transcript can be derived from it.
+        return false;
+    }
+    if (user.kind == User::Kind::PBKDF2) {
+        // The stored digest *is* PBKDF2-HMAC-SHA256(password, salt, iterations),
+        // i.e. exactly SaltedPassword for the SHA-256 variant. The file keeps it
+        // as hex text; SCRAM needs the raw bytes, and the salt stays the hex
+        // text so it matches the bytes pbkdf2Password() was given.
+        if (sha512) return false;
+        const std::vector<uint8_t> digest = Auth::fromHex(user.hash);
+        if (digest.size() != 32) return false;
+        *salt = user.salt;
+        *iterations = user.iterations;
+        *saltedPassword = std::string(digest.begin(), digest.end());
+        return true;
+    }
+    // Plaintext: derive the credential with a salt that depends only on the
+    // user name, so it is stable across restarts and identical on every broker
+    // that shares the file. 4096 is Kafka's minimum SCRAM iteration count.
+    const std::string digest = Auth::sha256("umq-scram:" + username);
+    const std::vector<uint8_t> raw = Auth::fromHex(digest);
+    *salt = std::string(raw.begin(), raw.end());
+    *iterations = 4096;
+    *saltedPassword = pbkdf2Raw(user.hash, *salt, *iterations, sha512);
+    return true;
 }
 
 bool Auth::loadUsers(const std::string& path, std::string* error) {

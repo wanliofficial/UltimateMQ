@@ -2,6 +2,7 @@
 #include "KafkaConnection.h"
 #include "KafkaErrors.h"
 #include "KafkaProtocol.h"
+#include "Scram.h"
 #include "Log.h"
 #include <algorithm>
 #include <chrono>
@@ -3594,7 +3595,15 @@ void handleListTransactions(Writer& writer, Broker& broker, Reader& reader,
 
 //! The mechanisms this listener can authenticate with. Kafka answers a
 //! SaslHandshake with the enabled list on both the success and failure path.
-std::vector<std::string> enabledSaslMechanisms() { return {"PLAIN"}; }
+//! SCRAM needs a stored password to derive a credential from, so it is only
+//! offered when a user database exists - unlike PLAIN, which treats a broker
+//! without one as open.
+std::vector<std::string> enabledSaslMechanisms(const MQTT::Auth* auth) {
+    if (auth != nullptr && auth->authRequired()) {
+        return {"PLAIN", "SCRAM-SHA-256", "SCRAM-SHA-512"};
+    }
+    return {"PLAIN"};
+}
 
 //! One SaslAuthenticate response body. v0 ends after AuthBytes, v1 appends
 //! SessionLifetimeMs (KIP-368) and v2 makes every field compact and adds the
@@ -3633,20 +3642,69 @@ std::vector<std::string> splitPlainTokens(const std::vector<uint8_t>& token) {
     return tokens;
 }
 
-void handleSASLHandshake(Writer& writer, Reader& reader, Session& session) {
+void handleSASLHandshake(Writer& writer, Reader& reader, Session& session, MQTT::Auth* auth) {
     const std::string mechanism = reader.readString();
+    const std::vector<std::string> enabled = enabledSaslMechanisms(auth);
     // SaslHandshake declares flexibleVersions "none", so v0 and v1 share one
     // schema and never carry tagged fields.
-    if (mechanism == "PLAIN") {
+    if (std::find(enabled.begin(), enabled.end(), mechanism) != enabled.end()) {
         session.saslHandshakeComplete = true;
+        session.saslMechanism = mechanism;
+        session.scram.reset();
         writer.writeInt16(Error::NONE);
     } else {
         // Kafka answers with the enabled mechanisms and then closes the
         // connection: the client has no way to recover on this connection.
+        session.saslHandshakeComplete = false;
+        session.saslMechanism.clear();
+        session.scram.reset();
         session.authenticationFailed = true;
         writer.writeInt16(Error::UNSUPPORTED_SASL_MECHANISM);
     }
-    writer.writeStringArray(enabledSaslMechanisms());
+    writer.writeStringArray(enabled);
+}
+
+//! One SASL/SCRAM round trip (RFC 5802). The exchange needs two of them, so the
+//! server object lives on the session; a failure ends the connection like any
+//! other authentication failure.
+void handleScramStep(Writer& writer, Session& session, MQTT::Auth& auth,
+                     const std::vector<uint8_t>& token, int16_t version) {
+    if (!session.scram) {
+        session.scram = std::make_unique<ScramServer>(
+            session.saslMechanism, [&auth](const std::string& username, bool sha512,
+                                           ScramCredential* credential) {
+                return auth.scramIngredients(username, sha512, &credential->salt,
+                                             &credential->iterations,
+                                             &credential->saltedPassword);
+            });
+    }
+    std::string reply;
+    try {
+        reply = session.scram->step(std::string(token.begin(), token.end()));
+    } catch (const ScramClientError& error) {
+        // Kafka forwards SaslAuthenticationException text (an authzid mismatch).
+        const std::string message = error.what();
+        session.authenticationFailed = true;
+        writeSaslAuthenticate(writer, version, Error::SASL_AUTHENTICATION_FAILED, &message,
+                              nullptr);
+        return;
+    } catch (const ScramError&) {
+        // Everything else is a SaslException, whose detail SaslServerAuthenticator
+        // replaces with one generic sentence so a probe learns nothing.
+        const std::string message =
+            "Authentication failed during authentication due to invalid credentials with SASL "
+            "mechanism " + session.saslMechanism;
+        session.authenticationFailed = true;
+        writeSaslAuthenticate(writer, version, Error::SASL_AUTHENTICATION_FAILED, &message,
+                              nullptr);
+        return;
+    }
+    if (session.scram->complete()) {
+        session.authenticated = true;
+        session.user = session.scram->username();
+    }
+    const std::vector<uint8_t> replyBytes(reply.begin(), reply.end());
+    writeSaslAuthenticate(writer, version, Error::NONE, nullptr, &replyBytes);
 }
 
 void handleSASLAuthenticate(Writer& writer, Reader& reader, MQTT::Auth* auth, Session& session,
@@ -3663,6 +3721,18 @@ void handleSASLAuthenticate(Writer& writer, Reader& reader, MQTT::Auth* auth, Se
         const std::string message = "Unexpected SASL_AUTHENTICATE before SASL_HANDSHAKE";
         session.authenticationFailed = true;
         writeSaslAuthenticate(writer, version, Error::ILLEGAL_SASL_STATE, &message, nullptr);
+        return;
+    }
+    if (session.saslMechanism != "PLAIN") {
+        if (auth != nullptr) {
+            handleScramStep(writer, session, *auth, token, version);
+            return;
+        }
+        // Unreachable in practice: SCRAM is only advertised with a user database.
+        const std::string message = "Authentication failed: Invalid user credentials";
+        session.authenticationFailed = true;
+        writeSaslAuthenticate(writer, version, Error::SASL_AUTHENTICATION_FAILED, &message,
+                              nullptr);
         return;
     }
 
@@ -4348,7 +4418,7 @@ std::vector<uint8_t> handleRequest(Broker& broker, MQTT::Auth* auth, Session& se
         handleCreatePartitions(writer, broker, reader, header.apiVersion, session.user);
         break;
     case SASL_HANDSHAKE:
-        handleSASLHandshake(writer, reader, session);
+        handleSASLHandshake(writer, reader, session, auth);
         break;
     case SASL_AUTHENTICATE:
         handleSASLAuthenticate(writer, reader, auth, session, header.apiVersion);
