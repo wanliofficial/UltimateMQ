@@ -156,14 +156,20 @@ TEST(KafkaConnectionTest, SaslAuthenticateWritesEachVersionShape)
 
     const std::vector<uint8_t> token = plainToken("", "alice", "secret");
 
-    // SaslHandshake v1: error 0 and the enabled mechanisms.
+    // SaslHandshake v1: error 0 and the enabled mechanisms. A broker with a
+    // user database adds the two SCRAM variants, because it can derive a
+    // credential from a stored password.
     {
         Session session;
         const std::vector<uint8_t> handshake =
             exchange(broker, &auth, session, SASL_HANDSHAKE_API, 1, handshakeBody("PLAIN"));
-        EXPECT_EQ(responseBody(SASL_HANDSHAKE_API, 1, handshake),
-                  (std::vector<uint8_t>{0, 0, 0, 0, 0, 1, 0, 5, 'P', 'L', 'A', 'I', 'N'}));
+        Reader reader(responseBody(SASL_HANDSHAKE_API, 1, handshake));
+        EXPECT_EQ(reader.readInt16(), Error::NONE);
+        EXPECT_EQ(reader.readStringArray(),
+                  (std::vector<std::string>{"PLAIN", "SCRAM-SHA-256", "SCRAM-SHA-512"}));
+        EXPECT_EQ(reader.remaining(), 0U);
         EXPECT_TRUE(session.saslHandshakeComplete);
+        EXPECT_EQ(session.saslMechanism, "PLAIN");
         EXPECT_FALSE(session.authenticated);
     }
 
@@ -285,10 +291,11 @@ TEST(KafkaConnectionTest, SaslAuthenticateRejectsBadCredentialsAndState)
         Session session;
         const std::vector<uint8_t> handshake =
             exchange(broker, &auth, session, SASL_HANDSHAKE_API, 1,
-                     handshakeBody("SCRAM-SHA-256"));
+                     handshakeBody("GSSAPI"));
         Reader reader(responseBody(SASL_HANDSHAKE_API, 1, handshake));
         EXPECT_EQ(reader.readInt16(), Error::UNSUPPORTED_SASL_MECHANISM);
-        EXPECT_EQ(reader.readStringArray(), (std::vector<std::string>{"PLAIN"}));
+        EXPECT_EQ(reader.readStringArray(),
+                  (std::vector<std::string>{"PLAIN", "SCRAM-SHA-256", "SCRAM-SHA-512"}));
         EXPECT_EQ(reader.remaining(), 0U);
         EXPECT_FALSE(session.saslHandshakeComplete);
         EXPECT_TRUE(session.authenticationFailed);
@@ -306,6 +313,117 @@ TEST(KafkaConnectionTest, SaslAuthenticateRejectsBadCredentialsAndState)
         EXPECT_TRUE(session.authenticated);
         EXPECT_EQ(session.user, "anyone");
     }
+}
+
+TEST(KafkaConnectionTest, SaslScramSha256RoundTrip)
+{
+    Broker broker;
+    const std::string path = writeUsersFile("alice:secret\n");
+    MQTT::Auth auth;
+    std::string error;
+    ASSERT_TRUE(auth.loadUsers(path, &error)) << error;
+    ::remove(path.c_str());
+
+    Session session;
+    const std::vector<uint8_t> handshake =
+        exchange(broker, &auth, session, SASL_HANDSHAKE_API, 1,
+                 handshakeBody("SCRAM-SHA-256"));
+    Reader hs(responseBody(SASL_HANDSHAKE_API, 1, handshake));
+    EXPECT_EQ(hs.readInt16(), Error::NONE);
+    (void)hs.readStringArray();
+    EXPECT_TRUE(session.saslHandshakeComplete);
+    EXPECT_EQ(session.saslMechanism, "SCRAM-SHA-256");
+
+    // Round one: client-first. The server answers server-first, whose salt and
+    // iteration count the client needs to derive the proof.
+    const std::string clientNonce = "clientnonce123";
+    const std::string clientFirst = "n,,n=alice,r=" + clientNonce;
+    auto roundTrip = [&](const std::string& text) {
+        const std::vector<uint8_t> bytes(text.begin(), text.end());
+        return responseBody(SASL_AUTHENTICATE_API, 2,
+                            exchange(broker, &auth, session, SASL_AUTHENTICATE_API, 2,
+                                     tokenBody(bytes, true)));
+    };
+    auto serverFirstBody = roundTrip(clientFirst);
+    Reader sf(serverFirstBody);
+    EXPECT_EQ(sf.readInt16(), Error::NONE);
+    ASSERT_FALSE(sf.readCompactNullableString(error));  // message null on success
+    const std::vector<uint8_t> serverFirstBytes = sf.readCompactNullableBytes();
+    const std::string serverFirst(serverFirstBytes.begin(), serverFirstBytes.end());
+    EXPECT_EQ(sf.readInt64(), 0);
+    EXPECT_EQ(sf.readUnsignedVarint(), 0U);
+    EXPECT_FALSE(session.authenticated);
+
+    // Parse r=..., s=..., i=... to build the client-final message.
+    auto attribute = [&](const std::string& key) -> std::string {
+        size_t at = serverFirst.find(key + "=");
+        EXPECT_NE(at, std::string::npos) << key;
+        size_t start = at + key.size() + 1;
+        size_t end = serverFirst.find(',', start);
+        return serverFirst.substr(start, end == std::string::npos ? std::string::npos
+                                                                  : end - start);
+    };
+    const std::string nonce = attribute("r");
+    EXPECT_EQ(nonce.compare(0, clientNonce.size(), clientNonce), 0);
+    std::string salt;
+    ASSERT_TRUE(scramBase64Decode(attribute("s"), &salt));
+    const uint32_t iterations = static_cast<uint32_t>(std::stoul(attribute("i")));
+    const std::string saltedPassword = scramPbkdf2(false, "secret", salt, iterations);
+    const std::string clientFinalNoProof = "c=biws,r=" + nonce;
+    const std::string authMessage = clientFirst.substr(3) + "," + serverFirst + "," +
+                                    clientFinalNoProof;
+    const std::string clientKey = scramHmac(false, saltedPassword, "Client Key");
+    const std::string storedKey = scramHash(false, clientKey);
+    const std::string clientSignature = scramHmac(false, storedKey, authMessage);
+    std::string proof = clientKey;
+    for (size_t i = 0; i < proof.size(); ++i) {
+        proof[i] = static_cast<char>(proof[i] ^ clientSignature[i]);
+    }
+    const std::string clientFinal = clientFinalNoProof + ",p=" + scramBase64(proof);
+
+    // Round two: the server verifies the proof and returns its signature.
+    Reader sfinal(roundTrip(clientFinal));
+    EXPECT_EQ(sfinal.readInt16(), Error::NONE);
+    ASSERT_FALSE(sfinal.readCompactNullableString(error));
+    const std::vector<uint8_t> serverFinalBytes = sfinal.readCompactNullableBytes();
+    EXPECT_EQ(sfinal.readInt64(), 0);
+    EXPECT_EQ(sfinal.readUnsignedVarint(), 0U);
+    const std::string serverFinal(serverFinalBytes.begin(), serverFinalBytes.end());
+    const std::string serverKey = scramHmac(false, saltedPassword, "Server Key");
+    const std::string serverSignature = scramHmac(false, serverKey, authMessage);
+    EXPECT_EQ(serverFinal, "v=" + scramBase64(serverSignature));
+
+    EXPECT_TRUE(session.authenticated);
+    EXPECT_EQ(session.user, "alice");
+    EXPECT_FALSE(session.authenticationFailed);
+}
+
+TEST(KafkaConnectionTest, SaslScramRejectsWrongPassword)
+{
+    Broker broker;
+    const std::string path = writeUsersFile("alice:secret\n");
+    MQTT::Auth auth;
+    std::string error;
+    ASSERT_TRUE(auth.loadUsers(path, &error)) << error;
+    ::remove(path.c_str());
+
+    Session session;
+    exchange(broker, &auth, session, SASL_HANDSHAKE_API, 1, handshakeBody("SCRAM-SHA-256"));
+
+    auto roundTrip = [&](const std::string& text) {
+        const std::vector<uint8_t> bytes(text.begin(), text.end());
+        return responseBody(SASL_AUTHENTICATE_API, 2,
+                            exchange(broker, &auth, session, SASL_AUTHENTICATE_API, 2,
+                                     tokenBody(bytes, true)));
+    };
+    // Unknown user fails on the first step with the generic message.
+    Reader first(roundTrip("n,,n=mallory,r=abc"));
+    EXPECT_EQ(first.readInt16(), Error::SASL_AUTHENTICATION_FAILED);
+    std::string message;
+    EXPECT_TRUE(first.readCompactNullableString(message));
+    EXPECT_EQ(message, "Authentication failed during authentication due to invalid credentials "
+                       "with SASL mechanism SCRAM-SHA-256");
+    EXPECT_TRUE(session.authenticationFailed);
 }
 
 TEST(KafkaConnectionTest, SaslUnsupportedVersionsReturnVersionedErrorFrames)

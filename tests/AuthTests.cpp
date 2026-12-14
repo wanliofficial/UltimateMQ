@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 #include "../src/Auth.h"
+#include "../src/Scram.h"
 #include "../src/Broker.h"
 #include "../src/Session.h"
 #include "../src/Message.h"
@@ -514,6 +515,88 @@ TEST(AuthAclTest, ValidateRejectsTheShapesKafkaRejects)
     EXPECT_FALSE(Auth::validateAclBinding(aclBinding(Auth::RESOURCE_TOPIC, "orders",
                                                     Auth::ACL_READ, Auth::PERMISSION_ANY))
                      .empty());
+}
+
+TEST(AuthTest, ScramIngredientsForPlaintextUser) {
+    // A plaintext account yields a stable per-user salt and 4096 iterations
+    // (Kafka's minimum), and SaltedPassword must equal PBKDF2 of the password
+    // with exactly that salt and count, or a real SCRAM client can never log in.
+    auto path = writeTemp("users_scram_plain", "erin:s3cret\n");
+    Auth auth;
+    std::string error;
+    ASSERT_TRUE(auth.loadUsers(path, &error)) << error;
+    ::remove(path.c_str());
+
+    std::string salt, saltedPassword;
+    uint32_t iterations = 0;
+    ASSERT_TRUE(auth.scramIngredients("erin", false, &salt, &iterations, &saltedPassword));
+    EXPECT_EQ(iterations, 4096U);
+    EXPECT_EQ(saltedPassword, Kafka::scramPbkdf2(false, "s3cret", salt, iterations));
+
+    // The salt is stable, so a second query and a restart agree.
+    std::string salt2, salted2;
+    uint32_t iterations2 = 0;
+    ASSERT_TRUE(auth.scramIngredients("erin", false, &salt2, &iterations2, &salted2));
+    EXPECT_EQ(salt, salt2);
+    EXPECT_EQ(saltedPassword, salted2);
+
+    // Unknown users get nothing.
+    std::string s3, p3;
+    uint32_t i3 = 0;
+    EXPECT_FALSE(auth.scramIngredients("nobody", false, &s3, &i3, &p3));
+}
+
+TEST(AuthTest, ScramIngredientsForPbkdf2User) {
+    // A $pbkdf2-sha256$ account can answer SCRAM-SHA-256 (the stored digest is
+    // SaltedPassword) but never SCRAM-SHA-512 (a SHA-256 digest cannot be
+    // reinterpreted as a SHA-512 one).
+    const std::string saltText = "0102030405060708";
+    const uint32_t iterations = 4096;
+    const std::string hash = Auth::pbkdf2Password(saltText, "s3cret", iterations);
+    auto path = writeTemp("users_scram_pbkdf2",
+                          "frank:$pbkdf2-sha256$" + std::to_string(iterations) + "$" + saltText +
+                              "$" + hash + "\n");
+    Auth auth;
+    std::string error;
+    ASSERT_TRUE(auth.loadUsers(path, &error)) << error;
+    ::remove(path.c_str());
+
+    std::string salt, saltedPassword;
+    uint32_t got = 0;
+    ASSERT_TRUE(auth.scramIngredients("frank", false, &salt, &got, &saltedPassword));
+    EXPECT_EQ(salt, saltText);  // the hex text is the salt PBKDF2 was keyed with
+    EXPECT_EQ(got, iterations);
+    // SaltedPassword is the raw digest, so a SHA-256 SCRAM proof verifies.
+    EXPECT_EQ(saltedPassword, Kafka::scramPbkdf2(false, "s3cret", saltText, iterations));
+    EXPECT_EQ(saltedPassword.size(), 32U);
+
+    std::string s, p;
+    uint32_t i = 0;
+    EXPECT_FALSE(auth.scramIngredients("frank", true, &s, &i, &p));
+}
+
+TEST(AuthTest, ScramIngredientsForLegacySha256User) {
+    // The legacy single-digest scheme cannot produce a SaltedPassword, so SCRAM
+    // is simply unavailable for such a user.
+    const std::string salt = "abcd1234";
+    const std::string hash = Auth::hashPassword(salt, "s3cret");
+    auto path = writeTemp("users_scram_sha256", "gina:$sha256$" + salt + ":" + hash + "\n");
+    Auth auth;
+    std::string error;
+    ASSERT_TRUE(auth.loadUsers(path, &error)) << error;
+    ::remove(path.c_str());
+
+    std::string s, p;
+    uint32_t i = 0;
+    EXPECT_FALSE(auth.scramIngredients("gina", false, &s, &i, &p));
+    EXPECT_FALSE(auth.scramIngredients("gina", true, &s, &i, &p));
+}
+
+TEST(AuthTest, ScramIngredientsWithoutUserDatabase) {
+    Auth auth;  // no users loaded: authRequired() is false
+    std::string s, p;
+    uint32_t i = 0;
+    EXPECT_FALSE(auth.scramIngredients("anyone", false, &s, &i, &p));
 }
 
 } // namespace MQTT
