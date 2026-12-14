@@ -3605,11 +3605,12 @@ std::vector<std::string> enabledSaslMechanisms(const MQTT::Auth* auth) {
 
 //! One SaslAuthenticate response body. v0 ends after AuthBytes, v1 appends
 //! SessionLifetimeMs (KIP-368) and v2 makes every field compact and adds the
-//! KIP-482 tagged fields. A failed exchange carries no token, and a session
-//! lifetime of 0 means "no expiry", which is what this broker reports because
-//! it does not implement re-authentication.
+//! KIP-482 tagged fields. A failed exchange - and an intermediate SCRAM round -
+//! carries no token and a session lifetime of 0; the final successful round
+//! carries the lifetime the broker computed for this session.
 void writeSaslAuthenticate(Writer& writer, int16_t version, int16_t error,
-                           const std::string* message, const std::vector<uint8_t>* token) {
+                           const std::string* message, const std::vector<uint8_t>* token,
+                           int64_t sessionLifetimeMs = 0) {
     writer.writeInt16(error);
     if (version >= 2) {
         writer.writeCompactNullableString(message);
@@ -3618,8 +3619,30 @@ void writeSaslAuthenticate(Writer& writer, int16_t version, int16_t error,
         writer.writeNullableString(message);
         writer.writeNullableBytes(token);
     }
-    if (version >= 1) writer.writeInt64(0);
+    if (version >= 1) writer.writeInt64(sessionLifetimeMs);
     if (version >= 2) writer.writeUnsignedVarint(0);
+}
+
+//! KIP-368: on a successful authentication, fix the session lifetime the broker
+//! advertises and the deadline after which the client must have re-authenticated.
+//! Apache Kafka caps this by any delegation-token credential expiry; this broker
+//! has no tokens, so the lifetime is exactly connections.max.reauth.ms.
+int64_t beginSession(Session& session) {
+    if (session.reauthMs <= 0) {
+        session.sessionLifetimeMs = 0;
+        return 0;
+    }
+    session.sessionLifetimeMs = session.reauthMs;
+    session.sessionExpiry = std::chrono::steady_clock::now() +
+                            std::chrono::milliseconds(session.reauthMs);
+    return session.sessionLifetimeMs;
+}
+
+//! Kafka's principal-change guard for re-authentication. The message mirrors
+//! SaslServerAuthenticator.ReauthInfo.ensurePrincipalUnchanged.
+std::string principalChangeMessage(const std::string& previous, const std::string& current) {
+    return "Cannot change principals during re-authentication from User." + previous + ": User." +
+           current;
 }
 
 //! Split a SASL/PLAIN initial response the way PlainSaslServer.extractTokens
@@ -3643,12 +3666,34 @@ std::vector<std::string> splitPlainTokens(const std::vector<uint8_t>& token) {
 void handleSASLHandshake(Writer& writer, Reader& reader, Session& session, MQTT::Auth* auth) {
     const std::string mechanism = reader.readString();
     const std::vector<std::string> enabled = enabledSaslMechanisms(auth);
+    // KIP-368: a SaslHandshake on an already-authenticated session starts a
+    // re-authentication. It must reuse the original mechanism; a different one
+    // is Kafka's REAUTH_BAD_MECHANISM: the handshake still answers successfully
+    // (the mechanism is enabled) but the connection is then torn down.
+    const bool reauth = session.authenticated && session.sessionLifetimeMs > 0;
+    if (reauth && mechanism != session.saslMechanism) {
+        MQTT::logDebug("Kafka re-authentication requested with mechanism %s, different from %s",
+                       mechanism.c_str(), session.saslMechanism.c_str());
+        writer.writeInt16(Error::NONE);
+        writer.writeStringArray(enabled);
+        session.saslHandshakeComplete = false;
+        session.authenticationFailed = true;
+        return;
+    }
     // SaslHandshake declares flexibleVersions "none", so v0 and v1 share one
     // schema and never carry tagged fields.
     if (std::find(enabled.begin(), enabled.end(), mechanism) != enabled.end()) {
         session.saslHandshakeComplete = true;
         session.saslMechanism = mechanism;
         session.scram.reset();
+        if (reauth) {
+            // Snapshot the principal now: the completion path compares against it
+            // and rejects a different user (Kafka's ensurePrincipalUnchanged).
+            session.reauthenticating = true;
+            session.reauthPreviousUser = session.user;
+            MQTT::logDebug("Kafka re-authentication started for user %s",
+                           session.user.c_str());
+        }
         writer.writeInt16(Error::NONE);
     } else {
         // Kafka answers with the enabled mechanisms and then closes the
@@ -3698,11 +3743,29 @@ void handleScramStep(Writer& writer, Session& session, MQTT::Auth& auth,
         return;
     }
     if (session.scram->complete()) {
+        const std::string username = session.scram->username();
+        if (session.reauthenticating && username != session.reauthPreviousUser) {
+            // Kafka verifies the principal after the final token and, on a
+            // change, answers SASL_AUTHENTICATION_FAILED with the original text
+            // (rather than the generic "invalid credentials"), then closes.
+            const std::string message =
+                principalChangeMessage(session.reauthPreviousUser, username);
+            session.reauthenticating = false;
+            session.authenticationFailed = true;
+            writeSaslAuthenticate(writer, version, Error::SASL_AUTHENTICATION_FAILED, &message,
+                                  nullptr);
+            return;
+        }
         session.authenticated = true;
-        session.user = session.scram->username();
+        session.user = username;
+        if (session.reauthenticating) {
+            MQTT::logDebug("Kafka re-authentication succeeded for user %s", username.c_str());
+        }
+        session.reauthenticating = false;
     }
     const std::vector<uint8_t> replyBytes(reply.begin(), reply.end());
-    writeSaslAuthenticate(writer, version, Error::NONE, nullptr, &replyBytes);
+    writeSaslAuthenticate(writer, version, Error::NONE, nullptr, &replyBytes,
+                          session.scram->complete() ? beginSession(session) : 0);
 }
 
 void handleSASLAuthenticate(Writer& writer, Reader& reader, MQTT::Auth* auth, Session& session,
@@ -3759,15 +3822,28 @@ void handleSASLAuthenticate(Writer& writer, Reader& reader, MQTT::Auth* auth, Se
     }
     if (!failure.empty()) {
         session.authenticationFailed = true;
+        session.reauthenticating = false;
         writeSaslAuthenticate(writer, version, Error::SASL_AUTHENTICATION_FAILED, &failure,
+                              nullptr);
+        return;
+    }
+    if (session.reauthenticating && identity != session.reauthPreviousUser) {
+        const std::string message = principalChangeMessage(session.reauthPreviousUser, identity);
+        session.reauthenticating = false;
+        session.authenticationFailed = true;
+        writeSaslAuthenticate(writer, version, Error::SASL_AUTHENTICATION_FAILED, &message,
                               nullptr);
         return;
     }
     session.authenticated = true;
     session.user = identity;
+    if (session.reauthenticating) {
+        MQTT::logDebug("Kafka re-authentication succeeded for user %s", identity.c_str());
+    }
+    session.reauthenticating = false;
     // PLAIN completes in one round trip and answers with an empty token.
     const std::vector<uint8_t> empty;
-    writeSaslAuthenticate(writer, version, Error::NONE, nullptr, &empty);
+    writeSaslAuthenticate(writer, version, Error::NONE, nullptr, &empty, beginSession(session));
 }
 
 void writeUnsupported(Writer& writer, const RequestHeader& header) {
@@ -4172,11 +4248,12 @@ void writeUnsupported(Writer& writer, const RequestHeader& header) {
 
 Connection::Connection(int socket, Broker* broker, std::shared_ptr<MQTT::TLSContext> TLS,
                        int writeTimeoutMs, size_t maxRequestBytes, MQTT::Auth* auth,
-                       bool authenticationRequired)
+                       bool authenticationRequired, int64_t reauthMs)
     : descriptor(socket), broker(broker), TLS(std::move(TLS)),
       transport(std::make_unique<MQTT::SecureTransport>(socket, TLS, writeTimeoutMs)),
       maxRequestBytes(maxRequestBytes), auth(auth) {
     session.authenticationRequired = authenticationRequired;
+    session.reauthMs = reauthMs;
 }
 
 Connection::~Connection() {
@@ -4241,6 +4318,9 @@ void Connection::run() {
         }
         if (session.suppressResponse) {
             session.suppressResponse = false;
+            // An expired session is dropped with no response; only a real
+            // acks=0 produce (authenticationFailed == false) keeps the loop.
+            if (session.authenticationFailed) return;
             continue;
         }
         if (response.size() > std::numeric_limits<int32_t>::max()) {
@@ -4291,6 +4371,24 @@ std::vector<uint8_t> handleRequest(Broker& broker, MQTT::Auth* auth, Session& se
         header.apiKey != API_VERSIONS && header.apiKey != SASL_HANDSHAKE &&
         header.apiKey != SASL_AUTHENTICATE) {
         throw ProtocolError("Kafka authentication required");
+    }
+    // KIP-368: once the advertised session lifetime has elapsed, a SaslHandshake -
+    // the re-authentication entry point - is still honoured, and so are the
+    // SaslAuthenticate tokens that follow it while a re-authentication is in
+    // progress (Apache Kafka swaps the authenticator in at the handshake and
+    // never runs the expiry check on the tokens). Every other request makes the
+    // broker drop the connection without a response, as
+    // SocketServer.processCompletedReceives does (close, not an error frame).
+    const bool reauthToken = session.reauthenticating && header.apiKey == SASL_AUTHENTICATE;
+    if (session.authenticated && session.sessionLifetimeMs > 0 &&
+        header.apiKey != SASL_HANDSHAKE && !reauthToken &&
+        std::chrono::steady_clock::now() > session.sessionExpiry) {
+        reader.skipRemaining();
+        session.suppressResponse = true;
+        session.authenticationFailed = true;
+        MQTT::logDebug("Kafka session expired for user %s; closing connection",
+                       session.user.c_str());
+        return {};
     }
     Writer writer;
     writer.writeInt32(header.correlationID);

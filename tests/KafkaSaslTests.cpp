@@ -97,8 +97,8 @@ std::vector<uint8_t> plainToken(const std::string& authzid, const std::string& u
 }
 
 //! The successful SaslAuthenticate body for one version: no error, no message,
-//! an empty (never null) token, no session expiry and no response tags.
-std::vector<uint8_t> expectedSuccess(int16_t version) {
+//! an empty (never null) token, the given session lifetime and no response tags.
+std::vector<uint8_t> expectedSuccess(int16_t version, int64_t sessionLifetimeMs = 0) {
     Writer writer;
     writer.writeInt16(Error::NONE);
     const std::vector<uint8_t> empty;
@@ -109,7 +109,7 @@ std::vector<uint8_t> expectedSuccess(int16_t version) {
         writer.writeNullableString(nullptr);
         writer.writeNullableBytes(&empty);
     }
-    if (version >= 1) writer.writeInt64(0);
+    if (version >= 1) writer.writeInt64(sessionLifetimeMs);
     if (version >= 2) writer.writeUnsignedVarint(0);
     return writer.finish();
 }
@@ -451,6 +451,194 @@ TEST(KafkaConnectionTest, SaslUnsupportedVersionsReturnVersionedErrorFrames)
         EXPECT_EQ(reader.readUnsignedVarint(), 0U);
         EXPECT_EQ(reader.remaining(), 0U);
     }
+}
+
+// --- KIP-368: session lifetime, re-authentication and expiry -----------------
+
+constexpr int16_t API_VERSIONS_API = 18;
+
+//! Authenticate a fresh session with PLAIN against \p auth, returning the
+//! SaslAuthenticate response body (v2). Assumes \p reauthMs is already set.
+std::vector<uint8_t> plainLogin(Broker& broker, MQTT::Auth& auth, Session& session,
+                                const std::string& user, const std::string& password) {
+    exchange(broker, &auth, session, SASL_HANDSHAKE_API, 1, handshakeBody("PLAIN"));
+    return responseBody(SASL_AUTHENTICATE_API, 2,
+                        exchange(broker, &auth, session, SASL_AUTHENTICATE_API, 2,
+                                 tokenBody(plainToken("", user, password), true)));
+}
+
+TEST(KafkaConnectionTest, SaslAdvertisesSessionLifetimeWhenReauthConfigured)
+{
+    Broker broker;
+    const std::string path = writeUsersFile("alice:secret\n");
+    MQTT::Auth auth;
+    std::string error;
+    ASSERT_TRUE(auth.loadUsers(path, &error)) << error;
+    ::remove(path.c_str());
+
+    Session session;
+    session.reauthMs = 5000;
+    const std::vector<uint8_t> response = plainLogin(broker, auth, session, "alice", "secret");
+    // v1+ reports the lifetime; v2 fields are flexible but SessionLifetimeMs is
+    // still the int64 after the token.
+    EXPECT_EQ(response, expectedSuccess(2, 5000));
+    EXPECT_EQ(session.sessionLifetimeMs, 5000);
+    EXPECT_TRUE(session.authenticated);
+    EXPECT_GT(session.sessionExpiry, std::chrono::steady_clock::now());
+
+    // With re-authentication disabled the lifetime stays 0, as before.
+    Session plain;
+    const std::vector<uint8_t> response0 = plainLogin(broker, auth, plain, "alice", "secret");
+    EXPECT_EQ(response0, expectedSuccess(2, 0));
+    EXPECT_EQ(plain.sessionLifetimeMs, 0);
+}
+
+TEST(KafkaConnectionTest, SaslScramAdvertisesLifetimeOnlyOnTheFinalRound)
+{
+    Broker broker;
+    const std::string path = writeUsersFile("alice:secret\n");
+    MQTT::Auth auth;
+    std::string error;
+    ASSERT_TRUE(auth.loadUsers(path, &error)) << error;
+    ::remove(path.c_str());
+
+    Session session;
+    session.reauthMs = 7000;
+    exchange(broker, &auth, session, SASL_HANDSHAKE_API, 1, handshakeBody("SCRAM-SHA-256"));
+
+    auto roundTrip = [&](const std::string& text) {
+        const std::vector<uint8_t> bytes(text.begin(), text.end());
+        return responseBody(SASL_AUTHENTICATE_API, 2,
+                            exchange(broker, &auth, session, SASL_AUTHENTICATE_API, 2,
+                                     tokenBody(bytes, true)));
+    };
+    const std::string clientFirst = "n,,n=alice,r=nonceXYZ";
+    Reader first(roundTrip(clientFirst));
+    EXPECT_EQ(first.readInt16(), Error::NONE);
+    std::string message;
+    EXPECT_FALSE(first.readCompactNullableString(message));
+    const std::vector<uint8_t> serverFirstBytes = first.readCompactNullableBytes();
+    EXPECT_FALSE(serverFirstBytes.empty());
+    // The intermediate round must not advertise a lifetime.
+    EXPECT_EQ(first.readInt64(), 0);
+}
+
+TEST(KafkaConnectionTest, SaslReauthenticationSameMechanismResetsLifetime)
+{
+    Broker broker;
+    const std::string path = writeUsersFile("alice:secret\n");
+    MQTT::Auth auth;
+    std::string error;
+    ASSERT_TRUE(auth.loadUsers(path, &error)) << error;
+    ::remove(path.c_str());
+
+    Session session;
+    session.reauthMs = 4000;
+    ASSERT_EQ(plainLogin(broker, auth, session, "alice", "secret"), expectedSuccess(2, 4000));
+    const auto firstExpiry = session.sessionExpiry;
+
+    // A second handshake on the authenticated session begins re-authentication;
+    // a fresh token completes it and resets the deadline.
+    const std::vector<uint8_t> handshake =
+        exchange(broker, &auth, session, SASL_HANDSHAKE_API, 1, handshakeBody("PLAIN"));
+    Reader hs(responseBody(SASL_HANDSHAKE_API, 1, handshake));
+    EXPECT_EQ(hs.readInt16(), Error::NONE);
+    EXPECT_TRUE(session.reauthenticating);
+    EXPECT_EQ(session.reauthPreviousUser, "alice");
+
+    const std::vector<uint8_t> response =
+        responseBody(SASL_AUTHENTICATE_API, 2,
+                     exchange(broker, &auth, session, SASL_AUTHENTICATE_API, 2,
+                              tokenBody(plainToken("", "alice", "secret"), true)));
+    EXPECT_EQ(response, expectedSuccess(2, 4000));
+    EXPECT_TRUE(session.authenticated);
+    EXPECT_FALSE(session.reauthenticating);
+    EXPECT_EQ(session.user, "alice");
+    EXPECT_GE(session.sessionExpiry, firstExpiry);
+}
+
+TEST(KafkaConnectionTest, SaslReauthenticationRejectsMechanismChange)
+{
+    Broker broker;
+    const std::string path = writeUsersFile("alice:secret\n");
+    MQTT::Auth auth;
+    std::string error;
+    ASSERT_TRUE(auth.loadUsers(path, &error)) << error;
+    ::remove(path.c_str());
+
+    Session session;
+    session.reauthMs = 4000;
+    plainLogin(broker, auth, session, "alice", "secret");
+
+    // Re-authenticating with a different mechanism is Kafka's
+    // REAUTH_BAD_MECHANISM: the handshake still answers success, then the
+    // connection is torn down.
+    const std::vector<uint8_t> handshake =
+        exchange(broker, &auth, session, SASL_HANDSHAKE_API, 1,
+                 handshakeBody("SCRAM-SHA-256"));
+    Reader hs(responseBody(SASL_HANDSHAKE_API, 1, handshake));
+    EXPECT_EQ(hs.readInt16(), Error::NONE);
+    EXPECT_TRUE(session.authenticationFailed);
+    EXPECT_FALSE(session.saslHandshakeComplete);
+}
+
+TEST(KafkaConnectionTest, SaslReauthenticationRejectsPrincipalChange)
+{
+    Broker broker;
+    const std::string path = writeUsersFile("alice:secret\nbob:hunter2\n");
+    MQTT::Auth auth;
+    std::string error;
+    ASSERT_TRUE(auth.loadUsers(path, &error)) << error;
+    ::remove(path.c_str());
+
+    Session session;
+    session.reauthMs = 4000;
+    plainLogin(broker, auth, session, "alice", "secret");
+    exchange(broker, &auth, session, SASL_HANDSHAKE_API, 1, handshakeBody("PLAIN"));
+
+    const std::vector<uint8_t> response =
+        responseBody(SASL_AUTHENTICATE_API, 2,
+                     exchange(broker, &auth, session, SASL_AUTHENTICATE_API, 2,
+                              tokenBody(plainToken("", "bob", "hunter2"), true)));
+    EXPECT_EQ(response,
+              expectedFailure(2, Error::SASL_AUTHENTICATION_FAILED,
+                              "Cannot change principals during re-authentication from User.alice: "
+                              "User.bob"));
+    EXPECT_TRUE(session.authenticationFailed);
+    EXPECT_EQ(session.user, "alice");  // unchanged
+}
+
+TEST(KafkaConnectionTest, SaslExpiredSessionClosesOnAnyNonHandshakeRequest)
+{
+    Broker broker;
+    const std::string path = writeUsersFile("alice:secret\n");
+    MQTT::Auth auth;
+    std::string error;
+    ASSERT_TRUE(auth.loadUsers(path, &error)) << error;
+    ::remove(path.c_str());
+
+    Session session;
+    session.reauthMs = 4000;
+    plainLogin(broker, auth, session, "alice", "secret");
+
+    // Simulate the deadline passing. Any non-SaslHandshake request must drop the
+    // connection with no response (SocketServer closes the expired channel).
+    session.sessionExpiry = std::chrono::steady_clock::now() - std::chrono::seconds(1);
+    const std::vector<uint8_t> response =
+        exchange(broker, &auth, session, API_VERSIONS_API, 0, {});
+    EXPECT_TRUE(response.empty());
+    EXPECT_TRUE(session.suppressResponse);
+    EXPECT_TRUE(session.authenticationFailed);
+
+    // A SaslHandshake is still honoured: it is the re-authentication entry
+    // point, so an expired client can recover.
+    session.authenticationFailed = false;
+    session.suppressResponse = false;
+    const std::vector<uint8_t> handshake =
+        exchange(broker, &auth, session, SASL_HANDSHAKE_API, 1, handshakeBody("PLAIN"));
+    Reader hs(responseBody(SASL_HANDSHAKE_API, 1, handshake));
+    EXPECT_EQ(hs.readInt16(), Error::NONE);
+    EXPECT_FALSE(session.authenticationFailed);
 }
 
 } // namespace Kafka

@@ -30,6 +30,11 @@ public:
 
     void run();
     void stop();
+    //! connections.max.reauth.ms (KIP-368). 0 (the default) disables
+    //! re-authentication; a positive value makes authenticated sessions
+    //! advertise that lifetime and require periodic re-authentication. Set
+    //! before run().
+    void setReauthMs(int64_t ms) { reauthMs = ms; }
     static void installSignalHandlers();
     static volatile std::sig_atomic_t stopRequested;
 
@@ -58,6 +63,7 @@ private:
     std::unique_ptr<MQTT::Listener> listener;
     std::unique_ptr<Reactor> reactor;
     size_t workerThreads = 0;
+    int64_t reauthMs = 0;
     std::shared_ptr<MQTT::TLSContext> TLS;
     std::unique_ptr<MQTT::Auth> auth;
     size_t maxRequestBytes;

@@ -44,6 +44,10 @@ int main() {
             integer("UMQ_KAFKA_MAX_CONNECTIONS", 1024, 1, 1000000));
         const int writeTimeoutMs = static_cast<int>(
             integer("UMQ_KAFKA_WRITE_TIMEOUT_MS", 30000, 1, 2147483647));
+        // connections.max.reauth.ms (KIP-368). 0 disables re-authentication,
+        // which is the Apache Kafka default; a positive value caps how long an
+        // authenticated session may live before the client must re-authenticate.
+        const int64_t reauthMs = integer("UMQ_KAFKA_REAUTH_MS", 0, 0, 2147483647);
 
         const int connectPort = static_cast<int>(
             integer("UMQ_KAFKA_CONNECT_PORT", 0, 0, 65535));
@@ -83,6 +87,7 @@ int main() {
                              maxMessageBytes, maxLogBytes, maxRequestBytes, maxConnections,
                              writeTimeoutMs, TLS, std::move(auth), connectPort,
                              allowTopicAutoCreate);
+        server.setReauthMs(reauthMs);
         server.run();
     } catch (const std::exception& error) {
         std::cerr << "Error: " << error.what() << '\n';

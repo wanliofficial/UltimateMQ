@@ -52,7 +52,7 @@ namespace Kafka {
 class Reactor {
 public:
     Reactor(Broker& broker, MQTT::Auth* auth, size_t maxRequestBytes, size_t maxConnections,
-            size_t workerCount = 0);
+            size_t workerCount = 0, int64_t reauthMs = 0);
     ~Reactor();
     Reactor(const Reactor&) = delete;
     Reactor& operator=(const Reactor&) = delete;
@@ -135,6 +135,9 @@ private:
     size_t maxRequestBytes = 0;
     size_t maxConnections = 0;
     size_t workerCount = 0;
+    //! connections.max.reauth.ms (KIP-368): copied into every new peer's
+    //! session; 0 disables re-authentication, the Kafka default.
+    int64_t reauthMs = 0;
 
     int listenDescriptor = -1;
     //! epoll instance (Linux) or kqueue descriptor (BSD/macOS).

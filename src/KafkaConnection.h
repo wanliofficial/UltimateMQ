@@ -6,6 +6,7 @@
 #include "Scram.h"
 #include "TLS.h"
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -44,6 +45,20 @@ struct Session {
     //! SCRAM state for this connection, created on the first token and reset by
     //! every SaslHandshake.
     std::unique_ptr<ScramServer> scram;
+    //! KIP-368. The session lifetime the broker advertised in the last
+    //! successful authentication (0 = no expiry, the default). When positive, the
+    //! client must re-authenticate before \p sessionExpiry or the broker drops the
+    //! connection on its next non-handshake request.
+    int64_t sessionLifetimeMs = 0;
+    std::chrono::steady_clock::time_point sessionExpiry;
+    //! Broker's connections.max.reauth.ms (0 = re-authentication disabled). A
+    //! non-zero value is what makes the broker advertise a session lifetime.
+    int64_t reauthMs = 0;
+    //! A SaslHandshake on an already-authenticated session began a
+    //! re-authentication. By completion the principal must be unchanged
+    //! (Kafka's "Cannot change principals during re-authentication").
+    bool reauthenticating = false;
+    std::string reauthPreviousUser;
     //! Produce with acks=0: the request is applied but no response is sent.
     bool suppressResponse = false;
 };
@@ -66,7 +81,7 @@ class Connection : public std::enable_shared_from_this<Connection> {
 public:
     Connection(int socket, Broker* broker, std::shared_ptr<MQTT::TLSContext> TLS,
                int writeTimeoutMs, size_t maxRequestBytes, MQTT::Auth* auth = nullptr,
-               bool authenticationRequired = false);
+               bool authenticationRequired = false, int64_t reauthMs = 0);
     ~Connection();
     Connection(const Connection&) = delete;
     Connection& operator=(const Connection&) = delete;

@@ -61,7 +61,7 @@ void Server::run() {
 
 void Server::runReactor() {
     reactor = std::make_unique<Reactor>(*broker, auth.get(), maxRequestBytes, maxConnections,
-                                        workerThreads);
+                                        workerThreads, reauthMs);
     reactor->start(port);
     MQTT::logInfo("Kafka broker %d listening on port %d (%s reactor, %zu request workers)",
                   broker->brokerID(), port, Reactor::backendName(), reactor->workers());
@@ -108,7 +108,7 @@ void Server::acceptClient() {
     }
     auto connection = std::make_shared<Connection>(
         socket, broker.get(), TLS, writeTimeoutMs, maxRequestBytes, auth.get(),
-        auth->authRequired());
+        auth->authRequired(), reauthMs);
     connections[socket] = connection;
     auto finished = std::make_shared<std::atomic<bool>>(false);
     clients.push_back({connection, {}, finished});

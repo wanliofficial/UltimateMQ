@@ -83,10 +83,10 @@ bool Reactor::makeNonBlocking(int descriptor) {
 }
 
 Reactor::Reactor(Broker& broker, MQTT::Auth* auth, size_t maxRequestBytes,
-                 size_t maxConnections, size_t workerCount)
+                 size_t maxConnections, size_t workerCount, int64_t reauthMs)
     : broker(broker), auth(auth), maxRequestBytes(maxRequestBytes),
       maxConnections(maxConnections == 0 ? 1024 : maxConnections),
-      workerCount(workerCount == 0 ? defaultWorkers() : workerCount) {}
+      workerCount(workerCount == 0 ? defaultWorkers() : workerCount), reauthMs(reauthMs) {}
 
 Reactor::~Reactor() {
     stop();
@@ -389,6 +389,7 @@ void Reactor::acceptPeers() {
         peer->descriptor = descriptor;
         peer->id = nextPeerID++;
         peer->session.authenticationRequired = auth != nullptr && auth->authRequired();
+        peer->session.reauthMs = reauthMs;
 #if defined(UMQ_KQUEUE_REACTOR)
         struct kevent change;
         EV_SET(&change, descriptor, EVFILT_READ, EV_ADD, 0, 0,
@@ -635,6 +636,9 @@ void Reactor::worker() {
                 handleRequest(broker, auth, completion.peer->session,
                               completion.peer->descriptor, header, reader);
             if (reader.remaining() != 0) throw ProtocolError("trailing request data");
+            // A failed or expired SASL session is closed after the (possibly
+            // empty) response is flushed, exactly like the blocking path.
+            if (completion.peer->session.authenticationFailed) completion.closeAfter = true;
             if (!completion.peer->session.suppressResponse) {
                 if (response.size() > static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
                     throw ProtocolError("Kafka response is too large");
