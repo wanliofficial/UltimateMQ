@@ -451,7 +451,7 @@ public:
     std::map<std::pair<std::string, int32_t>, OffsetResult>
     fetchOffsets(const std::string& group,
                  const std::vector<std::pair<std::string, int32_t>>& partitions,
-                 const std::string& username) const;
+                 const std::string& username, bool requireStable = false);
     //! Group-level status for OffsetFetch v8+, which reports a bad group id or
     //! a denied DESCRIBE once per group instead of on every partition. Returns
     //! Error::NONE when the group may be described.

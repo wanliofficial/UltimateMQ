@@ -1133,11 +1133,8 @@ void handleOffsetFetch(Writer& writer, Broker& broker, Reader& reader,
         group.requested = readTopics();
         groups.push_back(std::move(group));
     }
-    // KIP-1022 (v7+): hold back offsets from offsets that are not stable yet.
-    // Every offset this broker stores is already final (transactional offsets
-    // are applied when the transaction commits), so there is nothing to hold
-    // back and the flag is parsed for framing only.
-    if (version >= 7) (void)reader.readInt8();                  // require_stable
+    // KIP-447, OffsetFetch v7+: withhold partitions with pending offset commits.
+    const bool requireStable = version >= 7 && reader.readBoolean();
     if (flexible) skipTags(reader, "offset fetch request");
     struct GroupResult {
         std::string group;
@@ -1155,10 +1152,11 @@ void handleOffsetFetch(Writer& writer, Broker& broker, Reader& reader,
         const int16_t status = version >= 8 ? broker.groupFetchStatus(group.group, username)
                                             : Error::NONE;
         result.error = status;
-        if (status == Error::NONE) {
+        // Null Topics enumerates committed keys; an explicit empty list asks for none.
+        if (status == Error::NONE && (!group.requested || !group.requested->empty())) {
             const auto offsets = broker.fetchOffsets(group.group, group.requested.value_or(
                                                                       RequestedPartitions{}),
-                                                     username);
+                                                     username, requireStable);
             for (const auto& entry : offsets) {
                 result.topics[entry.first.first].push_back({entry.first.second, entry.second});
             }

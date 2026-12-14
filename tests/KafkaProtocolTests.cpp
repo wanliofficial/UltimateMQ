@@ -1,5 +1,5 @@
 #include <gtest/gtest.h>
-#include "../src/KafkaBroker.h"
+#include "../src/KafkaConnection.h"
 #include "../src/KafkaErrors.h"
 #include "../src/KafkaProtocol.h"
 #include "../src/KafkaWire.h"
@@ -160,6 +160,97 @@ TEST(KafkaProtocolTest, EncodesSingleRecordControlBatchesWithV0Key) {
         EXPECT_THROW(decodeProduceRecords(batch, 3, 1024, true), BrokerError);
     }
     EXPECT_EQ(encodeMessageSet({abort, commit}, 1).size(), 0U);
+}
+
+// Drive the production OffsetFetch handler and decode its flexible response.
+// nullopt requests all committed partitions; an empty vector requests none.
+using OffsetRows = std::map<int32_t, std::pair<int64_t, int16_t>>;
+static OffsetRows fetchOffsetRows(Broker& broker, int16_t version, bool requireStable,
+                                  const std::string& group,
+                                  const std::optional<std::vector<int32_t>>& partitions) {
+    Writer w;
+    if (version >= 8) w.writeCompactArrayLength(1);
+    w.writeCompactString(group);
+    if (version >= 9) { w.writeCompactNullableString(nullptr); w.writeInt32(-1); }
+    if (!partitions || partitions->empty()) {
+        w.writeUnsignedVarint(partitions ? 1 : 0); // compact empty vs null
+    } else {
+        w.writeCompactArrayLength(1);
+        w.writeCompactString("events");
+        w.writeCompactArrayLength(partitions->size());
+        for (int32_t partition : *partitions) w.writeInt32(partition);
+        w.writeUnsignedVarint(0); // topic tags
+    }
+    if (version >= 8) w.writeUnsignedVarint(0); // group tags
+    if (version >= 7) w.writeBoolean(requireStable);
+    w.writeUnsignedVarint(0);
+    Reader in(w.finish());
+    Session session;
+    Reader r(handleRequest(broker, nullptr, session, -1, {9, version, 17, "test"}, in));
+    EXPECT_EQ(in.remaining(), 0U);
+    EXPECT_EQ(r.readInt32(), 17);
+    EXPECT_EQ(r.readUnsignedVarint(), 0U); // header tags
+    EXPECT_EQ(r.readInt32(), 0); // throttle
+    if (version >= 8) {
+        EXPECT_EQ(r.readCompactArrayLength(), 1);
+        EXPECT_EQ(r.readCompactString(), group);
+    }
+    OffsetRows rows;
+    const int32_t topics = r.readCompactArrayLength();
+    for (int32_t i = 0; i < topics; ++i) {
+        EXPECT_EQ(r.readCompactString(), "events");
+        const int32_t count = r.readCompactArrayLength();
+        for (int32_t j = 0; j < count; ++j) {
+            const int32_t partition = r.readInt32();
+            const int64_t offset = r.readInt64();
+            const int32_t epoch = r.readInt32();
+            (void)r.readCompactNullableString();
+            const int16_t error = r.readInt16();
+            if (error != 0) EXPECT_EQ(epoch, -1);
+            EXPECT_TRUE(rows.emplace(partition, std::make_pair(offset, error)).second);
+            EXPECT_EQ(r.readUnsignedVarint(), 0U);
+        }
+        EXPECT_EQ(r.readUnsignedVarint(), 0U);
+    }
+    EXPECT_EQ(r.readInt16(), 0); // partition errors are not group errors
+    if (version >= 8) EXPECT_EQ(r.readUnsignedVarint(), 0U);
+    EXPECT_EQ(r.readUnsignedVarint(), 0U);
+    EXPECT_EQ(r.remaining(), 0U);
+    return rows;
+}
+
+TEST(KafkaProtocolTest, OffsetFetchRequiresStableTransactionalOffsets) {
+    Broker broker;
+    broker.createTopic("events", 3, 1, {}, {});
+    broker.commitOffset("g", -1, "", "events", 0, 7, "", 0);
+    broker.commitOffset("g", -1, "", "events", 1, 9, "");
+    broker.commitOffset("other", -1, "", "events", 0, 42, "");
+    const auto producer = broker.initProducerID("tx", 60000, "client");
+    const std::vector<int32_t> requested{0, 1, 2};
+    const OffsetRows committed{{0, {7, 0}}, {1, {9, 0}}, {2, {-1, 0}}};
+    const OffsetRows unstable{{0, {-1, 88}}, {1, {9, 0}}, {2, {-1, 88}}};
+    for (bool commit : {false, true}) {
+        broker.addOffsetsToTxn("tx", producer.producerID, producer.producerEpoch, "g", "");
+        for (int32_t p : {0, 2}) {
+            broker.txnOffsetCommit("tx", producer.producerID, producer.producerEpoch, -1, "", "",
+                                   "g", "events", p, 12, "");
+        }
+        EXPECT_EQ(fetchOffsetRows(broker, 6, false, "g", requested), committed);
+        for (int16_t version : {7, 8, 9}) {
+            SCOPED_TRACE(version);
+            EXPECT_EQ(fetchOffsetRows(broker, version, false, "g", requested), committed);
+            EXPECT_EQ(fetchOffsetRows(broker, version, true, "g", requested), unstable);
+            // Classic coordinator: null Topics enumerates previously committed keys.
+            EXPECT_EQ(fetchOffsetRows(broker, version, true, "g", std::nullopt),
+                      (OffsetRows{{0, {-1, 88}}, {1, {9, 0}}}));
+            EXPECT_TRUE(fetchOffsetRows(broker, version, true, "g", std::vector<int32_t>{}).empty());
+            EXPECT_EQ(fetchOffsetRows(broker, version, true, "other", std::nullopt),
+                      (OffsetRows{{0, {42, 0}}}));
+        }
+        broker.endTxn("tx", producer.producerID, producer.producerEpoch, commit, "");
+        EXPECT_EQ(fetchOffsetRows(broker, 7, true, "g", requested),
+                  commit ? (OffsetRows{{0, {12, 0}}, {1, {9, 0}}, {2, {12, 0}}}) : committed);
+    }
 }
 
 } // namespace Kafka
