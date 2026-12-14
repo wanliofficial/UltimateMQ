@@ -26,6 +26,7 @@ set(TEST_SOURCES
     KafkaBrokerTests.cpp
     KafkaProtocolTests.cpp
     KafkaCodecTests.cpp
+    KafkaSaslTests.cpp
 )
 
 # Create the test executable

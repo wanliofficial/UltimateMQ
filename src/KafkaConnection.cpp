@@ -100,7 +100,7 @@ const std::vector<APIRange>& apiRanges() {
         {CREATE_PARTITIONS, 0, 3},
         {DESCRIBE_LOG_DIRS, 0, 4},
         {SASL_HANDSHAKE, 0, 1},
-        {SASL_AUTHENTICATE, 0, 0},
+        {SASL_AUTHENTICATE, 0, 2},
         {INIT_PRODUCER_ID, 0, 5},  {ADD_PARTITIONS_TO_TXN, 0, 5},
         {ADD_OFFSETS_TO_TXN, 0, 4}, {END_TXN, 0, 4},
         {WRITE_TXN_MARKERS, 0, 1}, {TXN_OFFSET_COMMIT, 0, 4},
@@ -214,6 +214,10 @@ bool isFlexible(int16_t apiKey, int16_t apiVersion) {
         return apiVersion >= 2;
     case ELECT_LEADERS:
         // KIP-482: ElectLeaders became flexible in v2.
+        return apiVersion >= 2;
+    case SASL_AUTHENTICATE:
+        // KIP-482: SaslAuthenticate became flexible in v2 (SaslHandshake has
+        // flexibleVersions "none", so it stays non-flexible at every version).
         return apiVersion >= 2;
     default:
         return false;
@@ -3588,50 +3592,114 @@ void handleListTransactions(Writer& writer, Broker& broker, Reader& reader,
     writer.writeUnsignedVarint(0); // response tagged fields
 }
 
-void handleSASLHandshake(Writer& writer, Reader& reader) {
-    const std::string mechanism = reader.readString();
-    writer.writeInt16(mechanism == "PLAIN" ? Error::NONE : Error::UNSUPPORTED_SASL_MECHANISM);
-    writer.writeStringArray({"PLAIN"});
+//! The mechanisms this listener can authenticate with. Kafka answers a
+//! SaslHandshake with the enabled list on both the success and failure path.
+std::vector<std::string> enabledSaslMechanisms() { return {"PLAIN"}; }
+
+//! One SaslAuthenticate response body. v0 ends after AuthBytes, v1 appends
+//! SessionLifetimeMs (KIP-368) and v2 makes every field compact and adds the
+//! KIP-482 tagged fields. A failed exchange carries no token, and a session
+//! lifetime of 0 means "no expiry", which is what this broker reports because
+//! it does not implement re-authentication.
+void writeSaslAuthenticate(Writer& writer, int16_t version, int16_t error,
+                           const std::string* message, const std::vector<uint8_t>* token) {
+    writer.writeInt16(error);
+    if (version >= 2) {
+        writer.writeCompactNullableString(message);
+        writer.writeCompactNullableBytes(token);
+    } else {
+        writer.writeNullableString(message);
+        writer.writeNullableBytes(token);
+    }
+    if (version >= 1) writer.writeInt64(0);
+    if (version >= 2) writer.writeUnsignedVarint(0);
 }
 
-void handleSASLAuthenticate(Writer& writer, Reader& reader, MQTT::Auth& auth,
-                            bool& authenticated, std::string& username,
-                            bool& authenticationFailed) {
-    const std::vector<uint8_t> token = reader.readNullableBytes();
-    const std::vector<size_t> separators = [&token]() {
-        std::vector<size_t> positions;
-        for (size_t i = 0; i < token.size(); ++i) {
-            if (token[i] == 0) positions.push_back(i);
+//! Split a SASL/PLAIN initial response the way PlainSaslServer.extractTokens
+//! does: up to three NUL-separated tokens (authzid, authcid, passwd). A
+//! trailing NUL yields a fourth empty token instead of being ignored, so
+//! "user\0pass\0" fails exactly as it does in Apache Kafka.
+std::vector<std::string> splitPlainTokens(const std::vector<uint8_t>& token) {
+    std::vector<std::string> tokens;
+    const char* base = token.empty() ? "" : reinterpret_cast<const char*>(token.data());
+    size_t start = 0;
+    for (int i = 0; i < 4; ++i) {
+        size_t end = start;
+        while (end < token.size() && token[end] != 0) ++end;
+        tokens.emplace_back(base + start, end - start);
+        if (end == token.size()) break;
+        start = end + 1;
+    }
+    return tokens;
+}
+
+void handleSASLHandshake(Writer& writer, Reader& reader, Session& session) {
+    const std::string mechanism = reader.readString();
+    // SaslHandshake declares flexibleVersions "none", so v0 and v1 share one
+    // schema and never carry tagged fields.
+    if (mechanism == "PLAIN") {
+        session.saslHandshakeComplete = true;
+        writer.writeInt16(Error::NONE);
+    } else {
+        // Kafka answers with the enabled mechanisms and then closes the
+        // connection: the client has no way to recover on this connection.
+        session.authenticationFailed = true;
+        writer.writeInt16(Error::UNSUPPORTED_SASL_MECHANISM);
+    }
+    writer.writeStringArray(enabledSaslMechanisms());
+}
+
+void handleSASLAuthenticate(Writer& writer, Reader& reader, MQTT::Auth* auth, Session& session,
+                            int16_t version) {
+    // The request schema is read first, in every state, so a rejected token
+    // never leaves unread body bytes behind.
+    const std::vector<uint8_t> token =
+        version >= 2 ? reader.readCompactNullableBytes() : reader.readNullableBytes();
+    if (version >= 2) skipTags(reader, "sasl authenticate request");
+    if (!session.saslHandshakeComplete) {
+        // SaslServerAuthenticator only accepts SASL_AUTHENTICATE once a
+        // SaslHandshake named a mechanism; anything else is ILLEGAL_SASL_STATE
+        // and ends the connection after the error frame.
+        const std::string message = "Unexpected SASL_AUTHENTICATE before SASL_HANDSHAKE";
+        session.authenticationFailed = true;
+        writeSaslAuthenticate(writer, version, Error::ILLEGAL_SASL_STATE, &message, nullptr);
+        return;
+    }
+
+    std::string failure;
+    std::string identity;
+    const std::vector<std::string> tokens = splitPlainTokens(token);
+    if (tokens.size() != 3) {
+        failure = "Invalid SASL/PLAIN response: expected 3 tokens, got " +
+                  std::to_string(tokens.size());
+    } else if (tokens[1].empty()) {
+        failure = "Authentication failed: username not specified";
+    } else if (tokens[2].empty()) {
+        failure = "Authentication failed: password not specified";
+    } else {
+        identity = tokens[1];
+        // A null Auth means SASL is not configured for this listener; like the
+        // rest of the broker that is an open door, so every credential passes.
+        if (auth != nullptr && !auth->authenticate(identity, tokens[2])) {
+            // Same text for an unknown user and a wrong password, so the
+            // message cannot be used to enumerate accounts.
+            failure = "Authentication failed: Invalid username or password";
+        } else if (!tokens[0].empty() && tokens[0] != identity) {
+            failure = "Authentication failed: Client requested an authorization id that is "
+                      "different from username";
         }
-        return positions;
-    }();
-    if (separators.size() != 2) {
-        const std::string message = "invalid PLAIN token";
-        authenticationFailed = true;
-        writer.writeInt16(Error::ILLEGAL_SASL_STATE);
-        writer.writeNullableString(&message);
-        writer.writeNullableBytes(nullptr);
+    }
+    if (!failure.empty()) {
+        session.authenticationFailed = true;
+        writeSaslAuthenticate(writer, version, Error::SASL_AUTHENTICATION_FAILED, &failure,
+                              nullptr);
         return;
     }
-    username.assign(reinterpret_cast<const char*>(token.data()), separators[0]);
-    (void)username;
-    const std::string identity(reinterpret_cast<const char*>(token.data() + separators[0] + 1),
-                               separators[1] - separators[0] - 1);
-    username = identity;
-    const std::string password(reinterpret_cast<const char*>(token.data() + separators[1] + 1),
-                               token.size() - separators[1] - 1);
-    if (!auth.authenticate(identity, password)) {
-        const std::string message = "authentication failed";
-        authenticationFailed = true;
-        writer.writeInt16(Error::SASL_AUTHENTICATION_FAILED);
-        writer.writeNullableString(&message);
-        writer.writeNullableBytes(nullptr);
-        return;
-    }
-    authenticated = true;
-    writer.writeInt16(Error::NONE);
-    writer.writeNullableString(nullptr);
-    writer.writeNullableBytes(nullptr);
+    session.authenticated = true;
+    session.user = identity;
+    // PLAIN completes in one round trip and answers with an empty token.
+    const std::vector<uint8_t> empty;
+    writeSaslAuthenticate(writer, version, Error::NONE, nullptr, &empty);
 }
 
 void writeUnsupported(Writer& writer, const RequestHeader& header) {
@@ -4010,6 +4078,19 @@ void writeUnsupported(Writer& writer, const RequestHeader& header) {
         writer.writeCompactArrayLength(0);
         writer.writeUnsignedVarint(0);
         break;
+    case SASL_HANDSHAKE:
+        // SaslHandshakeResponse: error code plus the enabled mechanisms, which
+        // Kafka leaves empty for an unsupported version. Non-flexible at every
+        // version.
+        writer.writeInt16(Error::UNSUPPORTED_VERSION);
+        writer.writeArrayLength(0);
+        break;
+    case SASL_AUTHENTICATE:
+        // SaslAuthenticateResponse: no token, no error message, and the same
+        // field set the requested version would carry.
+        writeSaslAuthenticate(writer, header.apiVersion, Error::UNSUPPORTED_VERSION, nullptr,
+                              nullptr);
+        break;
     default:
         // Unknown API key or an API whose supported range is version-gated
         // elsewhere: there is no response schema to fill, so the error code
@@ -4267,12 +4348,10 @@ std::vector<uint8_t> handleRequest(Broker& broker, MQTT::Auth* auth, Session& se
         handleCreatePartitions(writer, broker, reader, header.apiVersion, session.user);
         break;
     case SASL_HANDSHAKE:
-        handleSASLHandshake(writer, reader);
+        handleSASLHandshake(writer, reader, session);
         break;
     case SASL_AUTHENTICATE:
-        if (!auth) throw ProtocolError("SASL is not configured");
-        handleSASLAuthenticate(writer, reader, *auth, session.authenticated, session.user,
-                               session.authenticationFailed);
+        handleSASLAuthenticate(writer, reader, auth, session, header.apiVersion);
         break;
     case INIT_PRODUCER_ID:
         handleInitProducerID(writer, broker, reader, header.apiVersion, header.clientID, session.user);
