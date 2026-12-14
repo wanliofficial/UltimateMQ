@@ -66,6 +66,14 @@ struct TransactionAcknowledgement {
     bool requeue = false;
 };
 
+// AMQP 0-9-1 basic.ack: delivery tags are scoped to a channel on one connection.
+// The commit snapshot must settle these deliveries, not every copy of their message.
+struct TransactionAcknowledgements {
+    Connection& connection;
+    uint16_t channel;
+    std::map<uint64_t, TransactionAcknowledgement> byTag;
+};
+
 struct Exchange {
     std::string name;
     std::string type;
@@ -198,7 +206,7 @@ public:
     void dispatch();
     bool flush();
     bool commitTransaction(const std::vector<TransactionPublish>& publishes,
-                           const std::vector<TransactionAcknowledgement>& acknowledgements,
+                           const TransactionAcknowledgements* settled,
                            const std::string& username,
                            std::vector<PublishResult>& results);
     void failNextFlushForTest() { failNextFlush = true; }
@@ -262,8 +270,8 @@ private:
     bool hasImmediateConsumerLocked(const std::string& queue, const Message& message) const;
     bool removeImmediateLocked(const std::shared_ptr<Message>& message,
                                const std::set<std::string>& routed);
-    bool flushLocked(const std::set<const Message*>* excludedUnacked = nullptr);
-    PersistedState snapshotStateLocked(const std::set<const Message*>* excludedUnacked = nullptr) const;
+    bool flushLocked(const TransactionAcknowledgements* settled = nullptr);
+    PersistedState snapshotStateLocked(const TransactionAcknowledgements* settled = nullptr) const;
     void requeueLocked(const Delivery& delivery);
     void removeBindingsLocked(const std::string& queue);
     void eraseConsumersLocked(const std::string& queue);

@@ -447,7 +447,7 @@ TEST(AMQPBrokerTests, TransactionPublishFailureRollsBackQueueAndSnapshot) {
         std::vector<PublishResult> results;
 
         broker.failNextFlushForTest();
-        EXPECT_FALSE(broker.commitTransaction(publishes, {}, "", results));
+        EXPECT_FALSE(broker.commitTransaction(publishes, nullptr, "", results));
         EXPECT_EQ(broker.queueMessageCount("durable.tx"), 0u);
         PersistedState loaded;
         std::string error;
@@ -456,7 +456,7 @@ TEST(AMQPBrokerTests, TransactionPublishFailureRollsBackQueueAndSnapshot) {
         restored.restoreState(loaded);
         EXPECT_EQ(restored.queueMessageCount("durable.tx"), 0u);
 
-        ASSERT_TRUE(broker.commitTransaction(publishes, {}, "", results));
+        ASSERT_TRUE(broker.commitTransaction(publishes, nullptr, "", results));
         ASSERT_EQ(results.size(), 1u);
         EXPECT_TRUE(results[0].routed);
         EXPECT_EQ(broker.queueMessageCount("durable.tx"), 1u);
@@ -484,32 +484,48 @@ TEST(AMQPBrokerTests, TransactionAcknowledgementFailureKeepsDeliveryAndSnapshot)
         broker.declareQueue("durable.ack", false, true, false, false, connectionID);
         broker.consume(connection, 1, "durable.ack", "consumer", false, false, false,
                        connectionID);
+        broker.declareQueue("durable.peer", false, true, false, false, connectionID);
+        connection->openChannelForTest(2, "peer", "durable.peer");
+        broker.consume(connection, 2, "durable.peer", "peer", false, false, false, connectionID);
+        broker.bindQueue("durable.ack", "amq.fanout", "", connectionID);
+        broker.bindQueue("durable.peer", "amq.fanout", "", connectionID);
         Message message;
-        message.routingKey = "durable.ack";
+        message.exchange = "amq.fanout";
         message.body = {'x'};
         ASSERT_TRUE(broker.publish(message, "", false, false, connectionID).routed);
         const auto unacked = connection->snapshotUnacked();
-        ASSERT_EQ(unacked.size(), 1u);
+        ASSERT_EQ(unacked.size(), 2u);
+        ASSERT_EQ(unacked.front().queue, "durable.ack");
+        ASSERT_EQ(unacked.front().deliveryTag, unacked.back().deliveryTag);
         ASSERT_TRUE(broker.flush());
-        const std::vector<TransactionAcknowledgement> acknowledgements{
-            TransactionAcknowledgement{unacked.front(), false}};
+        TransactionAcknowledgements settled{*connection, 1, {}};
+        settled.byTag.emplace(unacked.front().deliveryTag,
+                              TransactionAcknowledgement{unacked.front(), false});
         std::vector<PublishResult> results;
 
         broker.failNextFlushForTest();
-        EXPECT_FALSE(broker.commitTransaction({}, acknowledgements, "", results));
-        EXPECT_EQ(connection->snapshotUnacked().size(), 1u);
+        EXPECT_FALSE(broker.commitTransaction({}, &settled, "", results));
+        EXPECT_EQ(connection->snapshotUnacked().size(), 2u);
         PersistedState loaded;
         std::string error;
         ASSERT_TRUE(store.load(loaded, &error)) << error;
         Broker restored(nullptr, 4096, 1024 * 1024, &store);
         restored.restoreState(loaded);
         EXPECT_EQ(restored.queueMessageCount("durable.ack"), 1u);
+        EXPECT_EQ(restored.queueMessageCount("durable.peer"), 1u);
 
-        ASSERT_TRUE(broker.commitTransaction({}, acknowledgements, "", results));
-        EXPECT_TRUE(connection->discardDelivery(1, unacked.front().deliveryTag).has_value());
+        ASSERT_TRUE(broker.commitTransaction({}, &settled, "", results));
+        const auto remaining = connection->snapshotUnacked();
+        ASSERT_EQ(remaining.size(), 1u);
+        EXPECT_EQ(remaining.front().queue, "durable.peer");
         ASSERT_TRUE(store.load(loaded, &error)) << error;
         restored.restoreState(loaded);
         EXPECT_EQ(restored.queueMessageCount("durable.ack"), 0u);
+        ASSERT_EQ(restored.queueMessageCount("durable.peer"), 1u);
+        const auto recovered = restored.get("durable.peer", connectionID, true);
+        ASSERT_NE(recovered, nullptr);
+        EXPECT_TRUE(recovered->redelivered);
+        EXPECT_EQ(recovered->body, message.body);
     }
     ::close(sockets[1]);
     std::remove(path.c_str());

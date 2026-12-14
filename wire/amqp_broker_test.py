@@ -6,6 +6,7 @@ SASL PLAIN handshake, channel negotiation, topology, direct/fanout/topic routing
 empty and multi-frame content, mandatory/immediate Basic.Return, prefetch,
 acknowledgement, redelivery after disconnect, and reserved-bit rejection.
 """
+from contextlib import closing
 import os
 import select
 import signal
@@ -458,6 +459,22 @@ def run():
         assert client.get(fanout_a)[2] == b"fanout"
         assert client.get(fanout_b)[2] == b"fanout"
 
+        # queue.bind: overlapping bindings must not duplicate a publication in a queue.
+        for target in (fanout_a, fanout_b):
+            client.bind(target, "wire.topic", "audit.*")
+        client.bind(fanout_a, "wire.topic", "audit.#")
+        client.open_channel(3)
+        for in_transaction in (False, True):
+            if in_transaction:
+                client.tx_select(channel=3)
+            client.publish("wire.topic", "audit.event", b"same payload", channel=3)
+            if in_transaction:
+                client.tx_commit(channel=3)
+            for target in (fanout_a, fanout_b):
+                delivery = client.get(target)
+                assert delivery and delivery[2] == b"same payload", "missing routed copy"
+                assert client.get(target) is None, "overlapping bindings duplicated the publication"
+
         client.publish("", "wire.missing", b"mandatory", mandatory=True)
         args, _properties, body = read_content(client.sock, 60, 50)
         assert parse_return(args, body) == (312, "NO_ROUTE", "", "wire.missing", b"mandatory")
@@ -806,6 +823,50 @@ def run_persistence():
             err.close()
 
 
+def run_fanout_transaction_restart():
+    # basic.ack.delivery-tag identifies a channel-local delivery, not a publication.
+    port = AMQP_PORT  # Other probes have stopped; reuse the same listener pair.
+    with tempfile.TemporaryDirectory(prefix="flowmq-amqp-fanout-tx-") as workdir:
+        proc, _, err = start_broker(port, workdir=workdir)
+        try:
+            with closing(Client(port)) as a, closing(Client(port)) as b:
+                a.declare_exchange("tx.fanout", "fanout", durable=True)
+                for queue in ("tx.a", "tx.b"):
+                    a.declare_queue(queue, durable=True)
+                    a.bind(queue, "tx.fanout", "")
+                body = b"fanout transaction"
+                a.publish("tx.fanout", "", body, properties=struct.pack("!HB", 0x1000, 2))
+                first = a.get("tx.a", no_ack=False)
+                second = b.get("tx.b", no_ack=False)
+                assert first and second and first[1:] == second[1:] == (False, body)
+                assert first[0] == second[0], "first delivery tags should coincide on separate connections"
+                a.tx_select()
+                a.ack(first[0])
+                a.tx_commit()  # Wait for tx.commit-ok, which promises a durable snapshot.
+                # Keep B connected until the crash: normal disconnect or shutdown
+                # would requeue it and could mask a missing entry in the commit snapshot.
+                proc.kill()
+                proc.wait(timeout=5)
+        finally:
+            if proc.poll() is None:
+                stop_broker(proc, err)
+            else:
+                err.close()
+
+        proc, _, err = start_broker(port, workdir=workdir)
+        try:
+            with closing(Client(port)) as client:
+                assert client.get("tx.a") is None, "transactionally acknowledged A was resurrected"
+                recovered = client.get("tx.b", no_ack=False)
+                assert recovered and recovered[1:] == (True, body), \
+                    "unacknowledged fanout copy in B was not redelivered: %r" % (recovered,)
+                client.ack(recovered[0])
+                assert client.get("tx.b") is None, "B was recovered more than once"
+        finally:
+            stop_broker(proc, err)
+    print("PASS AMQP fanout transaction: only the unacknowledged queue redelivers after a crash")
+
+
 def run_heartbeat():
     port = AMQP_PORT + 5
     proc, _workdir, err = start_broker(port)
@@ -913,6 +974,7 @@ if __name__ == "__main__":
     run_auth_acl()
     run_features()
     run_persistence()
+    run_fanout_transaction_restart()
     run_heartbeat()
     run_immediate_restart()
     print("PASS AMQP password authentication, ACLs, and channel-scoped refusal")

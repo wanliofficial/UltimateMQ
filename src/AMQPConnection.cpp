@@ -1306,7 +1306,7 @@ void Connection::handleTX(const Method& method, uint16_t channel) {
     case 20: {
         reader.requireEnd();
         std::vector<TransactionPublish> publishes;
-        std::vector<TransactionAcknowledgement> acknowledgements;
+        TransactionAcknowledgements settled{*this, channel, {}};
         {
             std::lock_guard<std::mutex> lock(stateMutex);
             Channel& state = requireChannel(channel, CLASS_TX, method.methodID);
@@ -1321,21 +1321,13 @@ void Connection::handleTX(const Method& method, uint16_t channel) {
                 publishes.push_back(TransactionPublish{publish.message, publish.mandatory,
                                                         publish.immediate});
             }
-            acknowledgements.reserve(state.transactionAcks.size());
-            for (const auto& [tag, acknowledgement] : state.transactionAcks) {
-                (void)tag;
-                acknowledgements.push_back(TransactionAcknowledgement{
-                    acknowledgement.delivery, acknowledgement.requeue});
-            }
+            settled.byTag = state.transactionAcks;
         }
         std::vector<PublishResult> results;
-        if (!broker->commitTransaction(publishes, acknowledgements, user, results)) {
+        if (!broker->commitTransaction(publishes, &settled, user, results)) {
             failChannel(channel, ChannelError(RESOURCE_ERROR, "failed to persist transaction",
                                               CLASS_TX, method.methodID));
             return;
-        }
-        for (const TransactionAcknowledgement& acknowledgement : acknowledgements) {
-            (void)discardDelivery(channel, acknowledgement.delivery.deliveryTag);
         }
         {
             std::lock_guard<std::mutex> lock(stateMutex);
@@ -1405,7 +1397,7 @@ void Connection::handleAcknowledgement(uint16_t channel, uint64_t tag, bool mult
     Channel& state = requireChannel(channel, CLASS_BASIC, 80);
     for (const Delivery& delivery : deliveries) {
         if (!state.transactionAcks.emplace(delivery.deliveryTag,
-                                           TransactionAck{delivery, requeue}).second) {
+                                           TransactionAcknowledgement{delivery, requeue}).second) {
             throw ChannelError(PRECONDITION_FAILED, "delivery tag already acknowledged",
                                CLASS_BASIC, 80);
         }
@@ -1580,13 +1572,13 @@ std::vector<Delivery> Connection::peekUnacked(uint16_t channel, uint64_t tag,
     return result;
 }
 
-std::vector<Delivery> Connection::snapshotUnacked() const {
+std::vector<Delivery> Connection::snapshotUnacked(const TransactionAcknowledgements* settled) const {
     std::lock_guard<std::mutex> lock(stateMutex);
     std::vector<Delivery> result;
     for (const auto& [channelID, state] : channels) {
-        (void)channelID;
+        const bool committingChannel = settled && &settled->connection == this && settled->channel == channelID;
         for (const auto& [tag, delivery] : state.unacked) {
-            (void)tag;
+            if (committingChannel && settled->byTag.count(tag)) continue;
             result.push_back(delivery);
         }
     }
