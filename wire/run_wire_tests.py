@@ -105,6 +105,7 @@ PROBES = [
     ("qos2_unknown_id_test", "MQTT-4.3.3-5: a PUBREL/PUBREC for an identifier that started no QoS 2 flow is answered PUBCOMP/PUBREL 0x92 (PACKET_IDENTIFIER_NOT_FOUND), not silently accepted"),
     ("session_resume_test", "session resume: an unacked QoS 1 message is retransmitted with DUP on reconnect (sessionPresent=1), and a fresh session is not"),
     ("recvmax_window_test", "MQTT-4.9 Receive Maximum window (QoS 2 / QoS 1)"),
+    ("qos0_qos2_matrix_test", "QoS 0/2 matrix: no packet id or ack for QoS 0, the offline buffer is memory-only, outbound QoS is min(publish, subscription) in both directions, downgraded QoS 2 is delivered once, and MQTT 3.1.1 QoS 2 works with no property section"),
     ("websocket_framing_test", "WebSocket framing: cap-before-buffer + no fragmented control frames"),
     ("websocket_upgrade_token_test", "WebSocket upgrade: the |Upgrade| token is matched exactly, not as a substring"),
     ("websocket_length_msb_test", "WebSocket: a 64-bit frame length with the MSB set is rejected with CLOSE 1002, not 1009"),
