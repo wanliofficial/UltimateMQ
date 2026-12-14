@@ -311,6 +311,15 @@ QoS 0 messages are at-most-once and are not persisted. The offline queue of a
 session is not stored separately: QoS>0 messages already live in its
 unacknowledged set and are re-queued on reconnect, which avoids duplicates.
 
+A QoS 0 message that arrives while a durable session is offline is still
+buffered in memory and replayed on resume, at QoS 0 and with no packet
+identifier. Keeping it is a policy choice, not a requirement: §3.1.2.4 lists
+"Optionally, QoS 0 messages pending transmission to the Client" among the
+server's session state, so a server may equally drop it. This broker keeps it,
+because the offline queue is the same buffer QoS>0 uses and a resumed session
+should see the traffic it missed. The buffer is memory-only — a restart loses
+it, which is the "not persisted" half of the same rule.
+
 #### Inbound QoS 2 packet identifiers
 
 An in-flight QoS 2 flow is tied to its packet identifier until the client's
