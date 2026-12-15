@@ -40,3 +40,10 @@ build/
 # Python bytecode (wire/ probes import each other for coverage experiments)
 __pycache__/
 *.pyc
+
+# Runtime state and logs produced by ultimated
+run/
+log/
+
+# Local software-copyright filing materials, not part of the codebase
+软著申报/

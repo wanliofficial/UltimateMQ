@@ -1,0 +1,399 @@
+#!/usr/bin/env bash
+#
+# ultimated - service controller for the UltimateMQ (umq) broker.
+#
+#   ultimated start      start the broker in the background
+#   ultimated stop       stop it (SIGTERM, then SIGKILL after a timeout)
+#   ultimated restart    stop, then start
+#   ultimated status     report pid/uptime/port; exit 0 when running, 3 when not
+#   ultimated logs [N]   show the last N log lines (default 50); -f to follow
+#   ultimated help       show this help
+#
+# The broker runs from this script's directory, appends its output to
+# $ULTIMATED_LOG_DIR/umq.log and records its pid in
+# $ULTIMATED_RUN_DIR/umq.pid.
+#
+# Broker settings (MQTT_PORT and every UMQ_* variable) are read from the
+# config file - ultimated.conf next to this script, or $ULTIMATED_CONF - and
+# exported to the broker. Values already present in the calling environment
+# win over the config file, so a one-off override works:
+#
+#   UMQ_DEBUG=1 ./ultimated restart
+#
+# Manager settings (config file or environment, all optional):
+#   ULTIMATED_BIN            broker binary (default: ./umq, ./build/umq
+#                            or umq on PATH)
+#   ULTIMATED_RUN_DIR        pid-file directory (default: ./run)
+#   ULTIMATED_LOG_DIR        log directory (default: ./log)
+#   ULTIMATED_START_TIMEOUT  seconds to wait for the listener (default: 15)
+#   ULTIMATED_STOP_TIMEOUT   seconds to wait for a clean exit (default: 15)
+#   ULTIMATED_LOG_MAX_BYTES  rotate the log past this size (default: 10 MiB;
+#                            one .1 backup is kept)
+
+set -uo pipefail
+
+PROG=${0##*/}
+SCRIPT_DIR=$(cd -- "$(dirname -- "$0")" && pwd -P) || {
+    echo "$PROG: cannot resolve the script directory" >&2
+    exit 1
+}
+
+err() {
+    printf '%s: %s\n' "$PROG" "$*" >&2
+}
+
+usage() {
+    cat <<EOF
+Usage: $PROG <command> [args]
+
+Commands:
+  start              start the broker in the background
+  stop               stop the broker gracefully (SIGTERM, then SIGKILL)
+  restart            stop the broker, then start it again
+  status             show whether the broker runs (exit 0 running, 3 stopped)
+  logs [N]           show the last N log lines (default 50)
+  logs -f [N]        follow the log
+  help               show this help
+
+Broker settings (MQTT_PORT, UMQ_*) come from $ULTIMATED_CONF
+when it exists, or from the environment (environment wins).
+EOF
+}
+
+is_uint() {
+    case ${1:-} in
+        '' | *[!0-9]*) return 1 ;;
+    esac
+    return 0
+}
+
+# --- configuration -----------------------------------------------------------
+# $ULTIMATED_CONF defaults next to the script; the environment may point it
+# elsewhere. Broker/manager variables from the environment are snapshotted so
+# the config file can supply defaults without overriding the caller.
+CONF_EXPLICIT=0
+[ -n "${ULTIMATED_CONF:-}" ] && CONF_EXPLICIT=1
+: "${ULTIMATED_CONF:=$SCRIPT_DIR/ultimated.conf}"
+
+SAVED_NAMES=$(compgen -v | grep -E '^(MQTT_PORT|UMQ_[A-Za-z0-9_]+|ULTIMATED_[A-Za-z0-9_]+)$' || true)
+for _name in $SAVED_NAMES; do
+    printf -v "_ultimated_saved_${_name}" '%s' "${!_name}"
+done
+
+if [ -r "$ULTIMATED_CONF" ]; then
+    set -a
+    # shellcheck source=/dev/null
+    . "$ULTIMATED_CONF"
+    _conf_status=$?
+    set +a
+    if [ "$_conf_status" -ne 0 ]; then
+        err "cannot load config file: $ULTIMATED_CONF"
+        exit 1
+    fi
+elif [ "$CONF_EXPLICIT" -eq 1 ] && [ -n "${ULTIMATED_CONF:-}" ]; then
+    err "config file not found: $ULTIMATED_CONF"
+    exit 1
+fi
+
+for _name in $SAVED_NAMES; do
+    _saved="_ultimated_saved_${_name}"
+    printf -v "$_name" '%s' "${!_saved}"
+    unset "$_saved"
+done
+unset _saved 2>/dev/null || true
+unset _name _conf_status SAVED_NAMES CONF_EXPLICIT
+
+: "${ULTIMATED_RUN_DIR:=$SCRIPT_DIR/run}"
+: "${ULTIMATED_LOG_DIR:=$SCRIPT_DIR/log}"
+: "${ULTIMATED_START_TIMEOUT:=15}"
+: "${ULTIMATED_STOP_TIMEOUT:=15}"
+: "${ULTIMATED_LOG_MAX_BYTES:=10485760}"
+
+is_uint "$ULTIMATED_START_TIMEOUT" || ULTIMATED_START_TIMEOUT=15
+is_uint "$ULTIMATED_STOP_TIMEOUT" || ULTIMATED_STOP_TIMEOUT=15
+is_uint "$ULTIMATED_LOG_MAX_BYTES" || ULTIMATED_LOG_MAX_BYTES=10485760
+
+# Relative paths are interpreted against the script directory, not the caller's
+# working directory, so start and stop always agree on pid file and log.
+case $ULTIMATED_RUN_DIR in
+    /*) ;;
+    *) ULTIMATED_RUN_DIR="$SCRIPT_DIR/$ULTIMATED_RUN_DIR" ;;
+esac
+case $ULTIMATED_LOG_DIR in
+    /*) ;;
+    *) ULTIMATED_LOG_DIR="$SCRIPT_DIR/$ULTIMATED_LOG_DIR" ;;
+esac
+
+if [ -z "${ULTIMATED_BIN:-}" ]; then
+    if [ -f "$SCRIPT_DIR/umq" ] && [ -x "$SCRIPT_DIR/umq" ]; then
+        ULTIMATED_BIN=$SCRIPT_DIR/umq
+    elif [ -f "$SCRIPT_DIR/build/umq" ] && [ -x "$SCRIPT_DIR/build/umq" ]; then
+        ULTIMATED_BIN=$SCRIPT_DIR/build/umq
+    elif command -v umq >/dev/null 2>&1; then
+        ULTIMATED_BIN=$(command -v umq)
+    else
+        ULTIMATED_BIN=$SCRIPT_DIR/build/umq
+    fi
+else
+    case $ULTIMATED_BIN in
+        /*) ;;
+        */*) ULTIMATED_BIN="$SCRIPT_DIR/${ULTIMATED_BIN#./}" ;;
+        *) ULTIMATED_BIN=$(command -v "$ULTIMATED_BIN" 2>/dev/null || printf '%s' "$ULTIMATED_BIN") ;;
+    esac
+fi
+
+PID_FILE=$ULTIMATED_RUN_DIR/umq.pid
+LOG_FILE=$ULTIMATED_LOG_DIR/umq.log
+
+PORT=${MQTT_PORT:-1883}
+if ! is_uint "$PORT" || [ "$PORT" -lt 1 ] || [ "$PORT" -gt 65535 ]; then
+    err "invalid MQTT_PORT: $PORT"
+    exit 2
+fi
+
+# --- process helpers ---------------------------------------------------------
+pid_is_broker() {
+    local pid=$1 cmd name
+    is_uint "$pid" || return 1
+    kill -0 "$pid" 2>/dev/null || return 1
+    # Guard against a recycled pid: only treat a process as the broker when its
+    # command line looks like it. Keeps stop/status from touching an unrelated
+    # process that inherited the number.
+    cmd=$(ps -p "$pid" -o command= 2>/dev/null) || return 1
+    name=${ULTIMATED_BIN##*/}
+    case $cmd in
+        *"$name"*) return 0 ;;
+        *umq*) return 0 ;;
+    esac
+    return 1
+}
+
+read_pid() {
+    [ -r "$PID_FILE" ] || return 1
+    local pid
+    pid=$(head -n 1 "$PID_FILE" 2>/dev/null | tr -cd '0-9')
+    [ -n "$pid" ] || return 1
+    printf '%s\n' "$pid"
+}
+
+running_pid() {
+    local pid
+    pid=$(read_pid) || return 1
+    pid_is_broker "$pid" || return 1
+    printf '%s\n' "$pid"
+}
+
+port_listener_pid() {
+    command -v lsof >/dev/null 2>&1 || return 1
+    lsof -nP -iTCP:"$PORT" -sTCP:LISTEN -t 2>/dev/null | head -n 1 | tr -d '[:space:]'
+}
+
+listener_ready() {
+    local offset=${1:-0}
+    if command -v lsof >/dev/null 2>&1; then
+        lsof -nP -iTCP:"$PORT" -sTCP:LISTEN -t >/dev/null 2>&1
+        return $?
+    fi
+    # Without lsof, fall back to the broker's own startup line. The log may
+    # already contain it from an earlier run, hence the offset.
+    [ -f "$LOG_FILE" ] || return 1
+    tail -c "+$((offset + 1))" "$LOG_FILE" 2>/dev/null | grep -q 'MQTT server started'
+}
+
+wait_for_listener() {
+    local pid=$1 offset=${2:-0}
+    local waited=0 limit=$((ULTIMATED_START_TIMEOUT * 10))
+    while [ "$waited" -lt "$limit" ]; do
+        kill -0 "$pid" 2>/dev/null || return 1
+        listener_ready "$offset" && return 0
+        sleep 0.1
+        waited=$((waited + 1))
+    done
+    return 1
+}
+
+tail_log() {
+    local lines=${1:-20}
+    [ -f "$LOG_FILE" ] || return 0
+    printf '%s: last %s log lines (%s):\n' "$PROG" "$lines" "$LOG_FILE" >&2
+    tail -n "$lines" "$LOG_FILE" 2>/dev/null | sed 's/^/  /' >&2
+}
+
+rotate_log() {
+    [ -f "$LOG_FILE" ] || return 0
+    local size
+    size=$(wc -c <"$LOG_FILE" 2>/dev/null | tr -d '[:space:]')
+    is_uint "$size" || return 0
+    if [ "$size" -ge "$ULTIMATED_LOG_MAX_BYTES" ]; then
+        mv -f "$LOG_FILE" "$LOG_FILE.1" || return 1
+    fi
+    return 0
+}
+
+# --- commands ----------------------------------------------------------------
+cmd_start() {
+    local pid other offset
+    if pid=$(running_pid); then
+        printf 'umq is already running (pid %s)\n' "$pid"
+        return 0
+    fi
+    if [ -f "$PID_FILE" ]; then
+        printf 'removing stale pid file %s\n' "$PID_FILE"
+        rm -f "$PID_FILE"
+    fi
+    if [ ! -f "$ULTIMATED_BIN" ] || [ ! -x "$ULTIMATED_BIN" ]; then
+        err "broker binary is missing or not executable: $ULTIMATED_BIN"
+        err "build it first (cmake --build build) or set ULTIMATED_BIN"
+        return 1
+    fi
+
+    mkdir -p "$ULTIMATED_RUN_DIR" "$ULTIMATED_LOG_DIR" || return 1
+
+    other=$(port_listener_pid || true)
+    if [ -n "$other" ]; then
+        err "TCP port $PORT is already in use by pid $other:"
+        ps -p "$other" -o pid=,command= 2>/dev/null | sed 's/^/  /' >&2
+        err "stop that process (or set MQTT_PORT) before starting umq"
+        return 1
+    fi
+
+    rotate_log || return 1
+    offset=0
+    [ -f "$LOG_FILE" ] && offset=$(wc -c <"$LOG_FILE" | tr -d '[:space:]')
+    printf '\n=== umq starting %s (binary: %s, port: %s) ===\n' \
+        "$(date '+%Y-%m-%d %H:%M:%S')" "$ULTIMATED_BIN" "$PORT" >>"$LOG_FILE"
+
+    # nohup + a subshell so the broker survives this script exiting; exec keeps
+    # the pid we record, so stop/status address the broker itself.
+    (cd "$SCRIPT_DIR" && exec nohup "$ULTIMATED_BIN") </dev/null >>"$LOG_FILE" 2>&1 &
+    pid=$!
+    printf '%s\n' "$pid" >"$PID_FILE"
+
+    if wait_for_listener "$pid" "$offset"; then
+        printf 'umq started (pid %s, port %s)\n' "$pid" "$PORT"
+        printf '  log: %s\n' "$LOG_FILE"
+        return 0
+    fi
+
+    err "umq did not become ready within ${ULTIMATED_START_TIMEOUT}s"
+    if kill -0 "$pid" 2>/dev/null; then
+        kill -TERM "$pid" 2>/dev/null
+        local waited=0
+        while kill -0 "$pid" 2>/dev/null && [ "$waited" -lt 50 ]; do
+            sleep 0.1
+            waited=$((waited + 1))
+        done
+        kill -KILL "$pid" 2>/dev/null
+    fi
+    rm -f "$PID_FILE"
+    tail_log 20
+    return 1
+}
+
+cmd_stop() {
+    local pid waited=0 limit
+    if ! pid=$(running_pid); then
+        if [ -f "$PID_FILE" ]; then
+            printf 'umq is not running (removing stale pid file %s)\n' "$PID_FILE"
+            rm -f "$PID_FILE"
+        else
+            printf 'umq is not running\n'
+        fi
+        return 0
+    fi
+
+    printf 'stopping umq (pid %s)...\n' "$pid"
+    kill -TERM "$pid" 2>/dev/null
+    limit=$((ULTIMATED_STOP_TIMEOUT * 10))
+    while kill -0 "$pid" 2>/dev/null; do
+        if [ "$waited" -ge "$limit" ]; then
+            err "no clean exit after ${ULTIMATED_STOP_TIMEOUT}s; sending SIGKILL"
+            kill -KILL "$pid" 2>/dev/null
+            sleep 0.2
+            break
+        fi
+        sleep 0.1
+        waited=$((waited + 1))
+    done
+
+    rm -f "$PID_FILE"
+    if kill -0 "$pid" 2>/dev/null; then
+        err "process $pid is still alive after SIGKILL"
+        return 1
+    fi
+    printf 'umq stopped\n'
+    return 0
+}
+
+cmd_restart() {
+    cmd_stop || return 1
+    cmd_start
+}
+
+cmd_status() {
+    local pid saved
+    if pid=$(running_pid); then
+        printf 'umq is running\n'
+        printf '  pid:     %s\n' "$pid"
+        printf '  uptime:  %s\n' "$(ps -p "$pid" -o etime= 2>/dev/null | tr -d '[:space:]')"
+        printf '  port:    %s/tcp\n' "$PORT"
+        printf '  binary:  %s\n' "$ULTIMATED_BIN"
+        printf '  log:     %s\n' "$LOG_FILE"
+        if [ -r "$ULTIMATED_CONF" ]; then
+            printf '  config:  %s\n' "$ULTIMATED_CONF"
+        else
+            printf '  config:  %s (not found)\n' "$ULTIMATED_CONF"
+        fi
+        return 0
+    fi
+
+    if [ -f "$PID_FILE" ] && saved=$(read_pid); then
+        printf 'umq is not running (stale pid file, pid %s)\n' "$saved"
+    else
+        printf 'umq is not running\n'
+    fi
+    return 3
+}
+
+cmd_logs() {
+    local arg=${1:-}
+    if [ "$arg" = '-f' ]; then
+        shift || true
+        arg=${1:-50}
+        is_uint "$arg" || arg=50
+        if [ ! -f "$LOG_FILE" ]; then
+            printf 'no log file yet: %s\n' "$LOG_FILE"
+            return 0
+        fi
+        tail -n "$arg" -f "$LOG_FILE"
+        return $?
+    fi
+    is_uint "$arg" || arg=50
+    if [ ! -f "$LOG_FILE" ]; then
+        printf 'no log file yet: %s\n' "$LOG_FILE"
+        return 0
+    fi
+    tail -n "$arg" "$LOG_FILE"
+}
+
+# --- dispatch ----------------------------------------------------------------
+if [ $# -eq 0 ]; then
+    usage >&2
+    exit 2
+fi
+
+command=$1
+shift
+case $command in
+    start) cmd_start "$@" ;;
+    stop) cmd_stop "$@" ;;
+    restart) cmd_restart "$@" ;;
+    status) cmd_status "$@" ;;
+    logs) cmd_logs "$@" ;;
+    help | -h | --help) usage ;;
+    *)
+        err "unknown command: $command"
+        usage >&2
+        exit 2
+        ;;
+esac
